@@ -1,50 +1,60 @@
-//! SQLite registry — **OWNER: storage lane**.
+//! SQLite registry and Phase 2 work model — **OWNER: storage lane**.
 //!
-//! Schema v1 holds exactly four tables: the repository registry
-//! (`repositories`, `repository_remotes`), the worktree registry (`worktrees`)
-//! and the global idempotency receipt table (`idempotency_keys`). Workflow DDL
-//! is deliberately absent; work items, tasks, stages, claims and findings
-//! arrive with their own milestone and their own migration.
+//! Schema v1 holds the repository registry (`repositories`,
+//! `repository_remotes`), the worktree registry (`worktrees`) and the global
+//! idempotency receipt table (`idempotency_keys`). Schema v2 is additive and
+//! holds the Phase 2 core work model: `work_items`, the explicit
+//! `work_item_repositories` association, `tasks`, `task_editors`, `stages` and
+//! the task-local `stage_dependencies` graph. Both are frozen in
+//! `docs/implementation-contract.md` §10.3 and `docs/phase-2-contract.md` §3.
 //!
-//! Guarantees implemented here (frozen by `docs/implementation-contract.md`
-//! §10 and by the "Integration freeze" corrections at its top):
+//! Guarantees implemented here (frozen by those documents):
 //!
 //! * `open_read_only` never creates a file or a directory, never migrates, and
 //!   opens the connection read-only with `PRAGMA query_only = ON`; foreign-key
 //!   enforcement is enabled locally, outside any transaction, and the journal
 //!   mode is never touched.
 //! * `open_read_write` is the only creation/migration path: it creates parent
-//!   directories, enables foreign keys and a bounded busy timeout, applies
-//!   schema v1 inside one `BEGIN IMMEDIATE` transaction, and only afterwards
-//!   switches the database to WAL. An existing database that is not ours
-//!   (partial or foreign tables), is incomplete, or is newer than this binary is
-//!   refused without being modified.
-//! * Every mutation runs inside one `BEGIN IMMEDIATE` transaction that writes
-//!   both the domain rows and the idempotency receipt; any error rolls the whole
-//!   registration back, leaving no partial success.
-//! * Replay is decided by the explicit operation plus a canonical fingerprint of
-//!   the actor and the local Git target identity — never by observed HEAD,
-//!   branch, remotes or `input_path` — and a replay returns the stored original
-//!   outcome, whose wire JSON is byte-identical to the first response.
+//!   directories, enables foreign keys and a bounded busy timeout, applies the
+//!   schema inside one `BEGIN IMMEDIATE` transaction (`0 → 1 → 2`, or the
+//!   additive `1 → 2`), and only afterwards switches the database to WAL. An
+//!   existing database that is not ours (partial, colliding or foreign), is
+//!   incomplete, or is newer than this binary is refused without being
+//!   modified, and without touching its journal mode.
+//! * Every mutation runs through [`Database::mutate_idempotent`]: one
+//!   `BEGIN IMMEDIATE` transaction that checks the idempotency receipt first,
+//!   writes both the domain rows and the receipt, and rolls everything back on
+//!   any error.
+//! * Replay is decided by the explicit operation plus canonical request bytes,
+//!   and returns the stored original outcome, whose wire JSON is byte-identical
+//!   to the first response. `repo.register` keeps the exact v1 encoding and
+//!   response schema it shipped with.
 //! * Invalid persisted values are reported as
 //!   [`crate::error::ErrorCode::InvalidPersistedData`], never as a panic and
 //!   never as a partial success.
 //! * Registration is an explicit local registry act. It never binds a worktree
 //!   to a work item, never merges clones, and never rewrites a stored identity.
+//!   `work create` references only repositories the caller named explicitly and
+//!   that are already registered.
 //!
 //! Ordering guarantees: repositories by canonical common dir, worktrees by
-//! canonical path. `list_repositories` issues two statements and groups in
-//! memory, so listing N repositories is never N+1 queries.
+//! canonical path, work items by creation time then id, a work item's
+//! repositories by canonical common dir. `list_repositories` and
+//! `list_work_items` issue two statements and group in memory, so listing N rows
+//! is never N+1 queries.
 
 mod codec;
 mod conn;
 mod schema;
+mod work;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, TransactionBehavior, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
@@ -56,7 +66,7 @@ use crate::models::{
 use crate::time::Timestamp;
 
 /// Schema version this binary writes and requires.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Frozen command id stored with every registration receipt. It is the
 /// standalone operation discriminator compared on replay.
@@ -204,7 +214,7 @@ impl Database {
             }
         }
         let mut conn = conn::open_read_write_connection(db_path)?;
-        schema::ensure_v1(db_path, &mut conn)?;
+        schema::ensure_schema(db_path, &mut conn)?;
         conn::enable_wal(db_path, &conn)?;
         Ok(Self {
             conn,
@@ -270,99 +280,142 @@ impl Database {
         let key = IdempotencyKey::parse(request.idempotency_key.as_str())
             .map_err(|error| OlorError::usage(error.message().to_owned()))?;
         let target = codec::Target::from_context(&request.context)?;
+        // The v1 canonical bytes are part of the frozen contract and are not
+        // touched by the shared mutation path.
+        let request_bytes = codec::canonical_request_bytes(REGISTER_OPERATION, &actor, &target)?;
+        let remotes = request.context.remotes.as_slice();
+
+        let outcome = self.mutate_idempotent(
+            REGISTER_OPERATION,
+            key.as_str(),
+            &request_bytes,
+            |conn, db_path, now| {
+                // 3-6. Identity is the canonical common dir; nothing observed is
+                //      merged.
+                let repository =
+                    match repository_by_common_dir(conn, db_path, target.git_common_dir)? {
+                        Some(record) => record,
+                        None => {
+                            let record = RepositoryRecord {
+                                id: RepositoryId::generate(),
+                                canonical_git_common_dir: target.git_common_dir.to_owned(),
+                                created_at_ms: now,
+                            };
+                            insert_repository(conn, db_path, &record, &actor, remotes)?;
+                            record
+                        }
+                    };
+
+                // 7. One worktree row per (repository, canonical path); existing
+                //    rows are never rewritten, and a bare repository gets no
+                //    worktree row.
+                if let Some(root) = target.worktree_root
+                    && worktree_at(conn, db_path, repository.id, root)?.is_none()
+                {
+                    let record = WorktreeRecord {
+                        id: WorktreeId::generate(),
+                        repository_id: repository.id,
+                        canonical_path: root.to_owned(),
+                        git_dir: target.git_dir.to_owned(),
+                        linked: target.linked,
+                        branch: target.branch.map(str::to_owned),
+                        head_commit: target.head_commit.map(str::to_owned),
+                        registered_at_ms: now,
+                    };
+                    insert_worktree(conn, db_path, &record)?;
+                }
+
+                let worktrees = worktrees_of(conn, db_path, repository.id)?;
+                Ok(RegistrationOutcome {
+                    repository,
+                    worktrees,
+                    replayed: false,
+                })
+            },
+        )?;
+        let Mutation {
+            mut value,
+            replayed,
+        } = outcome;
+        value.replayed = replayed;
+        Ok(value)
+    }
+
+    /// The single idempotent mutation path shared by every write verb.
+    ///
+    /// Order (frozen by `docs/phase-2-contract.md` §3.3): open `BEGIN IMMEDIATE`,
+    /// look up the receipt **before** any ownership, state or version check,
+    /// replay or conflict, capture one `now`, run the operation closure, write the
+    /// response receipt, commit. Any error rolls the whole transaction back, so a
+    /// failure never leaves domain rows or a success receipt behind.
+    ///
+    /// The closure receives the transaction's connection (never a second
+    /// connection), the database path for error details, and the operation's one
+    /// `now`.
+    fn mutate_idempotent<T, A>(
+        &mut self,
+        operation: &str,
+        key: &str,
+        request_bytes: &[u8],
+        action: A,
+    ) -> Result<Mutation<T>, OlorError>
+    where
+        T: Serialize + DeserializeOwned,
+        A: FnOnce(&Connection, &Path, Timestamp) -> Result<T, OlorError>,
+    {
         if !self.writable {
             return Err(OlorError::internal(
-                "register_repository requires a read-write database handle",
+                "mutations require a read-write database handle",
             ));
         }
-        let request_bytes = codec::canonical_request_bytes(REGISTER_OPERATION, &actor, &target)?;
-
         let db_path = self.db_path.clone();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| conn::sql_failure(&db_path, "begin repository registration", error))?;
+            .map_err(|error| conn::sql_failure(&db_path, "begin an idempotent mutation", error))?;
 
-        // 2. Idempotency receipt before any registry state check.
-        if let Some(stored) = receipt(&tx, &db_path, key.as_str())? {
-            if stored.operation != REGISTER_OPERATION || stored.request_bytes != request_bytes {
+        // Receipt before state: the same key with equal canonical bytes replays
+        // the original outcome even when the current state would now fail.
+        if let Some(stored) = receipt(&tx, &db_path, key)? {
+            if stored.operation != operation || stored.request_bytes != request_bytes {
                 let _ = tx.rollback();
                 return Err(OlorError::idempotency_conflict(
-                    key.as_str(),
+                    key,
                     &stored.operation,
-                    REGISTER_OPERATION,
+                    operation,
                 ));
             }
-            let outcome = replay(&stored)?;
+            let value = decode_receipt(&stored)?;
             let _ = tx.rollback();
-            return Ok(outcome);
+            return Ok(Mutation {
+                value,
+                replayed: true,
+            });
         }
 
         let now = Timestamp::now()?;
-
-        // 3-6. Identity is the canonical common dir; nothing observed is merged.
-        let repository = match repository_by_common_dir(&tx, &db_path, target.git_common_dir)? {
-            Some(record) => record,
-            None => {
-                let record = RepositoryRecord {
-                    id: RepositoryId::generate(),
-                    canonical_git_common_dir: target.git_common_dir.to_owned(),
-                    created_at_ms: now,
-                };
-                insert_repository(
-                    &tx,
-                    &db_path,
-                    &record,
-                    &actor,
-                    request.context.remotes.as_slice(),
-                )?;
-                record
-            }
-        };
-
-        // 7. One worktree row per (repository, canonical path); existing rows are
-        //    never rewritten, and a bare repository gets no worktree row.
-        if let Some(root) = target.worktree_root
-            && worktree_at(&tx, &db_path, repository.id, root)?.is_none()
-        {
-            let record = WorktreeRecord {
-                id: WorktreeId::generate(),
-                repository_id: repository.id,
-                canonical_path: root.to_owned(),
-                git_dir: target.git_dir.to_owned(),
-                linked: target.linked,
-                branch: target.branch.map(str::to_owned),
-                head_commit: target.head_commit.map(str::to_owned),
-                registered_at_ms: now,
-            };
-            insert_worktree(&tx, &db_path, &record)?;
-        }
-
-        let worktrees = worktrees_of(&tx, &db_path, repository.id)?;
-        let outcome = RegistrationOutcome {
-            repository,
-            worktrees,
-            replayed: false,
-        };
-        let response_json = serde_json::to_vec(&outcome).map_err(|error| {
+        let value = action(&tx, &db_path, now)?;
+        let response_json = serde_json::to_vec(&value).map_err(|error| {
             OlorError::internal(format!(
-                "registration outcome could not be serialized: {error}"
+                "mutation response could not be serialized: {error}"
             ))
         })?;
 
-        // 8. The receipt is written in the same transaction as the data.
         insert_receipt(
             &tx,
             &db_path,
-            key.as_str(),
-            &request_bytes,
+            key,
+            operation,
+            request_bytes,
             &response_json,
             now.unix_millis(),
         )?;
-        tx.commit().map_err(|error| {
-            conn::sql_failure(&db_path, "commit repository registration", error)
-        })?;
-        Ok(outcome)
+        tx.commit()
+            .map_err(|error| conn::sql_failure(&db_path, "commit a mutation", error))?;
+        Ok(Mutation {
+            value,
+            replayed: false,
+        })
     }
 
     /// Look up a repository by canonical `git-common-dir`.
@@ -472,19 +525,23 @@ impl Database {
     }
 }
 
-/// Decode a stored receipt into the original outcome, marked as a replay.
-fn replay(stored: &StoredReceipt) -> Result<RegistrationOutcome, OlorError> {
-    let mut outcome: RegistrationOutcome =
-        serde_json::from_slice(&stored.response_json).map_err(|error| {
-            OlorError::invalid_persisted_data(format!(
-                "stored idempotency receipt cannot be decoded: {error}"
-            ))
-            .with_detail("table", serde_json::json!("idempotency_keys"))
-            .with_detail("column", serde_json::json!("response_json"))
-            .with_detail("reason", serde_json::json!("undecodable_receipt"))
-        })?;
-    outcome.replayed = true;
-    Ok(outcome)
+/// Result of one idempotent mutation: the response value plus its replay flag.
+/// A replay wrote nothing; the original transaction already committed.
+pub(crate) struct Mutation<T> {
+    pub(crate) value: T,
+    pub(crate) replayed: bool,
+}
+
+/// Decode a stored receipt into the original response, for a replay.
+fn decode_receipt<T: DeserializeOwned>(stored: &StoredReceipt) -> Result<T, OlorError> {
+    serde_json::from_slice(&stored.response_json).map_err(|error| {
+        OlorError::invalid_persisted_data(format!(
+            "stored idempotency receipt cannot be decoded: {error}"
+        ))
+        .with_detail("table", serde_json::json!("idempotency_keys"))
+        .with_detail("column", serde_json::json!("response_json"))
+        .with_detail("reason", serde_json::json!("undecodable_receipt"))
+    })
 }
 
 fn receipt(
@@ -515,6 +572,7 @@ fn insert_receipt(
     conn: &Connection,
     db_path: &Path,
     key: &str,
+    operation: &str,
     request_bytes: &[u8],
     response_json: &[u8],
     created_at_ms: i64,
@@ -523,7 +581,7 @@ fn insert_receipt(
         SQL_INSERT_RECEIPT,
         params![
             key,
-            REGISTER_OPERATION,
+            operation,
             request_bytes.to_vec(),
             response_json.to_vec(),
             created_at_ms

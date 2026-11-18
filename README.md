@@ -4,7 +4,7 @@ Durable, repository-aware execution state for coding agents. Olorin stores facts
 validates operations and reports state; it never runs agents, never chooses the
 next step, and never mutates state from a read.
 
-## Status: Foundation implemented
+## Status: Foundation and Phase 2 work items implemented
 
 The Foundation milestone is implemented on top of the frozen contract in
 [`docs/implementation-contract.md`](docs/implementation-contract.md): shared
@@ -12,14 +12,22 @@ types, the SQLite registry with schema v1, read-only Git discovery, explicit
 repository registration, and read-only status/inspection. Every command emits
 one JSON document, and the exit code carries the error class.
 
-Not implemented, and deliberately not faked: work items, tasks, stages, DAGs,
+Phase 2 slice 1 adds the core work model's first vertical: schema v2 (additive
+on v1), and `work create` / `work list` / `work show` with typed `work_` ids,
+validated text, explicit zero-or-more registered repository associations, stable
+ordering, a read-only per-repository filter, and the shared idempotent mutation
+path. Schema v2 also freezes the Phase 2 task, stage and dependency tables and
+the contract in [`docs/phase-2-contract.md`](docs/phase-2-contract.md); no
+command uses them yet.
+
+Not implemented, and deliberately not faked: task and stage verbs, DAG editing,
 claims, attempts, reviews, findings, evidence, execution verbs, human-readable
 output and packaging. `status` reports `workflow.implemented = false` and no
 invented counts.
 
-The Foundation gates (`fmt`, `clippy`, `test`, real CLI smoke) passed. Independent
-validation confirmed 104 tests passing with none ignored, including the targeted
-regressions from review. The 15 release invariants are outside this milestone.
+The Foundation gates (`fmt`, `clippy` with warnings as errors, the full suite and
+a real CLI smoke) pass with 123 tests and none ignored. The 15 release invariants
+are outside this milestone.
 
 ## Requirements
 
@@ -49,6 +57,11 @@ olor repo list         [--db-path PATH]
 olor repo show         <REPOSITORY_ID> [--db-path PATH]
 olor repo inspect      [--path PATH] [--db-path PATH]
 olor worktree inspect  [--path PATH]
+olor work create       --idempotency-key KEY --actor NAME --title TITLE
+                       [--description TEXT] [--repository REPOSITORY_ID]...
+                       [--session ID] [--harness ID] [--db-path PATH]
+olor work list         [--repository REPOSITORY_ID] [--db-path PATH]
+olor work show         <WORK_ITEM_ID> [--db-path PATH]
 ```
 
 Output is exactly one JSON document on stdout, with nothing else on stdout and
@@ -61,8 +74,9 @@ for every storage command; without it the state database is
 `$XDG_STATE_HOME/olorin/olorin.sqlite3`, else
 `$HOME/.local/state/olorin/olorin.sqlite3`. An empty or relative
 `XDG_STATE_HOME` is ignored, and if neither variable names an absolute path the
-command fails with `usage` instead of guessing. `repo register` is the only write
-command, and it never binds a worktree to a work item.
+command fails with `usage` instead of guessing. `repo register` and
+`work create` are the write commands; neither binds a worktree to a work item,
+and `work create` never registers or infers a repository.
 
 ## Using it
 
@@ -95,7 +109,32 @@ $ olor repo register --idempotency-key setup-1 --actor me --path ~/src/project \
 
 $ olor status --path ~/src/project --db-path /tmp/state/olorin.sqlite3
 # context.state = "registered", storage.state = "current" with real counts
+
+# A work item names only repositories that are already registered. Zero is
+# valid; order and duplicates carry no meaning.
+$ olor work create --idempotency-key w-1 --actor me --title "Ship the work model" \
+    --description "phase 2, slice 1" \
+    --repository repo_01a1eca4-6d97-723b-9de1-32280a55933d \
+    --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"work.create","result":{"work_item":{"id":"work_01a1ecb2-4a55-7c3e-9a10-6b3f8c2d1e47","title":"Ship the work model","description":"phase 2, slice 1","version":1,"created_at_ms":1794971600000},"repositories":[{"id":"repo_01a1eca4-6d97-723b-9de1-32280a55933d","canonical_git_common_dir":"/home/me/src/project/.git","created_at_ms":1794971561367}]}}
+
+# An unregistered repository id fails the whole creation (exit 3); nothing is
+# created or bound. The same key with the same request replays byte for byte.
+$ olor work list --repository repo_01a1eca4-6d97-723b-9de1-32280a55933d \
+    --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"work.list","result":{"work_items":[{…}]}}
+
+$ olor work show work_01a1ecb2-4a55-7c3e-9a10-6b3f8c2d1e47 \
+    --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"work.show","result":{…}}
 ```
+
+`work list` orders by `created_at_ms` then id; a work item's repositories are
+ordered by `canonical_git_common_dir`. An existing v1 database is migrated to v2
+by the first write command, additively: every v1 row and idempotency receipt
+stays exactly as it was, and a v1 `repo register` receipt still replays byte for
+byte. Reads never migrate: a v0/v1 database is `migration_required` and a v3+
+database is `schema_too_new` (both exit 6).
 
 A linked worktree (`git worktree add`) is a separate worktree row with
 `linked: true` and the same `git_common_dir` identity as its main checkout. A
@@ -125,6 +164,7 @@ pretending the database is absent or empty.
 | [`docs/spec/olorin.md`](docs/spec/olorin.md) | product specification (authoritative) |
 | [`docs/architecture.md`](docs/architecture.md) | architecture decisions and rationale |
 | [`docs/implementation-contract.md`](docs/implementation-contract.md) | frozen Foundation contract: types, schema v1, signatures, errors, CLI |
+| [`docs/phase-2-contract.md`](docs/phase-2-contract.md) | frozen Phase 2 contract: schema v2, work/task/stage/DAG names, versions, reasons |
 | `docs/research/` | reference review and architecture discussion behind the design |
 | `.agents/plans/` | approved plans and execution notes |
 
@@ -148,8 +188,13 @@ pretending the database is absent or empty.
   keeps its path, so treat registry output as potentially sensitive.
 * **Single local store, no coordination guarantees yet.** SQLite locking covers a
   single database file; multi-process claim/lease semantics arrive with the
-  execution milestone. Records are insert-only in Foundation: registration does
-  not synchronize branch, HEAD or remote drift for existing rows.
+  execution milestone. Registry records are insert-only: registration does not
+  synchronize branch, HEAD or remote drift for existing rows, and a work item is
+  create-only in this slice (its `version` column is already 1, but no edit verb
+  exists yet).
+* **The work model is partial by design.** Work items exist; tasks, stages and
+  DAG editing are named and frozen in the Phase 2 contract but have no command
+  yet. Their tables are created by schema v2 and stay empty.
 * **No human-readable output**, no `--json` flag, no environment overrides beyond
   the state-directory rule. JSON plus exit codes are the contract.
 

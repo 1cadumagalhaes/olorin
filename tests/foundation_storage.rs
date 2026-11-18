@@ -154,7 +154,7 @@ fn reasons(error: &OlorError) -> &serde_json::Value {
 }
 
 #[test]
-fn migration_creates_schema_v1_atomically_and_idempotently() {
+fn migration_creates_schema_v2_atomically_and_idempotently() {
     let scratch = Scratch::new("migrate");
     let db_path = scratch.db_path();
     assert_eq!(
@@ -176,6 +176,12 @@ fn migration_creates_schema_v1_atomically_and_idempotently() {
             "idempotency_keys".to_owned(),
             "repositories".to_owned(),
             "repository_remotes".to_owned(),
+            "stage_dependencies".to_owned(),
+            "stages".to_owned(),
+            "task_editors".to_owned(),
+            "tasks".to_owned(),
+            "work_item_repositories".to_owned(),
+            "work_items".to_owned(),
             "worktrees".to_owned()
         ]
     );
@@ -183,29 +189,32 @@ fn migration_creates_schema_v1_atomically_and_idempotently() {
     // A second open is a no-op: no duplicate DDL, same version.
     drop(Database::open_read_write(&db_path).expect("second open"));
     assert_eq!(user_version(&db_path), SCHEMA_VERSION);
-    assert_eq!(table_names(&db_path).len(), 4);
+    assert_eq!(table_names(&db_path).len(), 10);
 }
 
 #[test]
-fn migration_rolls_back_when_a_v1_statement_fails() {
+fn a_colliding_object_at_version_zero_is_refused_without_changes() {
     let scratch = Scratch::new("rollback-ddl");
     let db_path = scratch.db_path();
     {
         let conn = raw(&db_path);
-        // A view occupies the same namespace as the last v1 table, so the
-        // earlier `CREATE TABLE` statements must be rolled back.
+        // A view whose name this binary owns: the database declares no schema
+        // version but already holds something of ours, so it is partial, not
+        // adoptable. Refusing before any DDL is what keeps the version behind.
         conn.execute_batch("CREATE VIEW idempotency_keys AS SELECT 1 AS n;")
             .expect("conflicting view");
     }
 
-    let error = Database::open_read_write(&db_path).expect_err("v1 DDL cannot succeed");
+    let error = Database::open_read_write(&db_path).expect_err("a partial schema is refused");
     assert_eq!(error.code(), ErrorCode::Storage);
+    assert_eq!(reasons(&error), &json!("partial_schema"));
+    assert_eq!(error.details()["name"], json!("idempotency_keys"));
 
     assert_eq!(user_version(&db_path), 0, "the version must not advance");
     assert_eq!(
         table_names(&db_path),
         Vec::<String>::new(),
-        "no partially created v1 table may survive"
+        "no table may be created beside a foreign object"
     );
     let views: i64 = raw(&db_path)
         .query_row(
@@ -215,6 +224,8 @@ fn migration_rolls_back_when_a_v1_statement_fails() {
         )
         .expect("view count");
     assert_eq!(views, 1, "the pre-existing object is untouched");
+    // A rollback at the DDL level (a view colliding only once the migration has
+    // begun) is proven in `tests/phase2_work.rs`.
 }
 
 #[test]
@@ -285,7 +296,7 @@ fn a_future_schema_is_reported_and_never_modified() {
     let error = Database::open_read_write(&db_path).expect_err("future schema is refused");
     assert_eq!(error.code(), ErrorCode::SchemaTooNew);
     assert_eq!(error.details()["found_version"], json!(7));
-    assert_eq!(error.details()["supported_version"], json!(1));
+    assert_eq!(error.details()["supported_version"], json!(SCHEMA_VERSION));
 
     assert_eq!(user_version(&db_path), 7, "the version is untouched");
     assert_eq!(journal_mode(&db_path).to_lowercase(), "delete");
@@ -1485,7 +1496,7 @@ fn concurrent_fresh_opens_migrate_once_and_every_registration_succeeds() {
     assert_eq!(
         user_version(&db_path),
         SCHEMA_VERSION,
-        "schema v1 must be recorded exactly once"
+        "the current schema version must be recorded exactly once"
     );
     assert_eq!(
         journal_mode(&db_path).to_lowercase(),
@@ -1498,6 +1509,12 @@ fn concurrent_fresh_opens_migrate_once_and_every_registration_succeeds() {
             "idempotency_keys".to_owned(),
             "repositories".to_owned(),
             "repository_remotes".to_owned(),
+            "stage_dependencies".to_owned(),
+            "stages".to_owned(),
+            "task_editors".to_owned(),
+            "tasks".to_owned(),
+            "work_item_repositories".to_owned(),
+            "work_items".to_owned(),
             "worktrees".to_owned(),
         ],
         "concurrent initialisers must not leave a partial or duplicated schema"

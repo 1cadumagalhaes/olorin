@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Value, json};
 
+use olorin::storage::SCHEMA_VERSION;
+
 /// Variables the child process must never inherit from the test session.
 const ISOLATED_ENV: [&str; 9] = [
     "XDG_STATE_HOME",
@@ -274,7 +276,7 @@ fn status_reports_the_current_schema_with_real_counts() {
     let result = &document["result"];
 
     assert_eq!(result["storage"]["state"], json!("current"));
-    assert_eq!(result["storage"]["schema_version"], json!(1));
+    assert_eq!(result["storage"]["schema_version"], json!(SCHEMA_VERSION));
     assert_eq!(result["storage"]["repositories"], json!(1));
     assert_eq!(result["storage"]["worktrees"], json!(1));
     assert_eq!(
@@ -294,8 +296,11 @@ fn status_and_reads_refuse_older_and_newer_schemas_without_migrating() {
     let sandbox = Sandbox::new("schema-gate");
     let repository = sandbox.git_repo("repository");
 
-    for (user_version, expected_code) in [(0_i64, "migration_required"), (99_i64, "schema_too_new")]
-    {
+    for (user_version, expected_code) in [
+        (0_i64, "migration_required"),
+        (1_i64, "migration_required"),
+        (99_i64, "schema_too_new"),
+    ] {
         let db_path = sandbox
             .scratch_dir()
             .join(format!("schema-{user_version}.sqlite3"));
@@ -321,6 +326,19 @@ fn status_and_reads_refuse_older_and_newer_schemas_without_migrating() {
             document["error"]["details"]["found_version"],
             json!(user_version)
         );
+        if expected_code == "migration_required" {
+            assert_eq!(
+                document["error"]["details"]["required_version"],
+                json!(SCHEMA_VERSION),
+                "an older database must name the version this binary requires"
+            );
+        } else {
+            assert_eq!(
+                document["error"]["details"]["supported_version"],
+                json!(SCHEMA_VERSION),
+                "a newer database must name the version this binary supports"
+            );
+        }
         assert_eq!(
             document["error"]["details"]["db_path"],
             json!(text(&db_path))
@@ -849,4 +867,260 @@ fn status_offers_remote_matches_as_candidates_only() {
         own_document["result"]["context"]["worktree"]["canonical_path"],
         json!(text(&registered_repo))
     );
+}
+
+// ---------------------------------------------------------------------------
+// `work create` / `work list` / `work show`
+// ---------------------------------------------------------------------------
+
+/// `work create` against an explicit database path.
+fn work_create(
+    sandbox: &Sandbox,
+    key: &str,
+    title: &str,
+    repositories: &[&str],
+    description: Option<&str>,
+) -> Run {
+    let db_binding = sandbox.db_path();
+    let db_path = text(&db_binding);
+    let mut args = vec![
+        "work",
+        "create",
+        "--idempotency-key",
+        key,
+        "--actor",
+        "agent-1",
+        "--title",
+        title,
+        "--db-path",
+        db_path,
+    ];
+    for repository in repositories {
+        args.push("--repository");
+        args.push(repository);
+    }
+    if let Some(description) = description {
+        args.push("--description");
+        args.push(description);
+    }
+    sandbox.run(&args)
+}
+
+#[test]
+fn work_create_list_and_show_use_the_frozen_envelope() {
+    let sandbox = Sandbox::new("work-crud");
+    let alpha = sandbox.git_repo("alpha");
+    let beta = sandbox.git_repo("beta");
+    let alpha_registered = register(&sandbox, &alpha, "register-alpha", "agent-1");
+    assert_eq!(alpha_registered.exit, 0, "{}", alpha_registered.stdout);
+    let beta_registered = register(&sandbox, &beta, "register-beta", "agent-1");
+    assert_eq!(beta_registered.exit, 0, "{}", beta_registered.stdout);
+    let alpha_id = alpha_registered.json()["result"]["repository"]["id"]
+        .as_str()
+        .expect("alpha id")
+        .to_owned();
+    let beta_id = beta_registered.json()["result"]["repository"]["id"]
+        .as_str()
+        .expect("beta id")
+        .to_owned();
+
+    let created = work_create(
+        &sandbox,
+        "work-1",
+        "Ship the work model",
+        &[&beta_id, &alpha_id],
+        Some("first vertical slice"),
+    );
+    assert_eq!(created.exit, 0, "{}", created.stdout);
+    let document = created.json();
+    assert_eq!(document["schema_version"], json!(1));
+    assert_eq!(document["ok"], json!(true));
+    assert_eq!(document["command"], json!("work.create"));
+    let result = &document["result"];
+    assert_eq!(result["work_item"]["title"], json!("Ship the work model"));
+    assert_eq!(
+        result["work_item"]["description"],
+        json!("first vertical slice")
+    );
+    assert_eq!(result["work_item"]["version"], json!(1));
+    let work_item_id = result["work_item"]["id"]
+        .as_str()
+        .expect("work item id")
+        .to_owned();
+    assert!(work_item_id.starts_with("work_"));
+    assert_eq!(
+        result["repositories"].as_array().map(Vec::len),
+        Some(2),
+        "both explicitly named repositories are associated"
+    );
+    assert_eq!(
+        result["repositories"][0]["canonical_git_common_dir"],
+        json!(format!("{}/.git", text(&alpha)))
+    );
+
+    // Replay: same key and request, identical document, nothing new.
+    let replayed = work_create(
+        &sandbox,
+        "work-1",
+        "Ship the work model",
+        &[&alpha_id, &beta_id, &alpha_id],
+        Some("first vertical slice"),
+    );
+    assert_eq!(replayed.exit, 0, "{}", replayed.stdout);
+    assert_eq!(replayed.json()["result"], created.json()["result"]);
+
+    let listed = sandbox.run(&["work", "list", "--db-path", text(&sandbox.db_path())]);
+    assert_eq!(listed.exit, 0, "{}", listed.stdout);
+    let listed_document = listed.json();
+    assert_eq!(listed_document["command"], json!("work.list"));
+    assert_eq!(
+        listed_document["result"]["work_items"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        listed_document["result"]["work_items"][0]["work_item"]["id"],
+        json!(work_item_id)
+    );
+
+    let filtered = sandbox.run(&[
+        "work",
+        "list",
+        "--repository",
+        &beta_id,
+        "--db-path",
+        text(&sandbox.db_path()),
+    ]);
+    assert_eq!(filtered.exit, 0, "{}", filtered.stdout);
+    assert_eq!(
+        filtered.json()["result"]["work_items"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let shown = sandbox.run(&[
+        "work",
+        "show",
+        &work_item_id,
+        "--db-path",
+        text(&sandbox.db_path()),
+    ]);
+    assert_eq!(shown.exit, 0, "{}", shown.stdout);
+    let shown_document = shown.json();
+    assert_eq!(shown_document["command"], json!("work.show"));
+    assert_eq!(shown_document["result"], *result);
+    assert_eq!(
+        shown_document["result"]["work_item"]["created_at_ms"],
+        result["work_item"]["created_at_ms"]
+    );
+
+    // `work list` writes nothing, and `status` still reports the real counts it
+    // owns instead of inventing workflow numbers.
+    let status = sandbox.run(&["status", "--path", text(&alpha)]);
+    assert_eq!(status.exit, 0, "{}", status.stdout);
+    assert_eq!(
+        status.json()["result"]["storage"]["schema_version"],
+        json!(SCHEMA_VERSION)
+    );
+    assert_eq!(
+        status.json()["result"]["workflow"],
+        json!({ "implemented": false })
+    );
+}
+
+#[test]
+fn work_commands_report_structured_errors_and_never_create_storage() {
+    let sandbox = Sandbox::new("work-errors");
+    let db_path = sandbox.db_path();
+
+    // Missing database: a read refuses, creates nothing.
+    let missing = sandbox.run(&["work", "list", "--db-path", text(&db_path)]);
+    assert_eq!(missing.exit, 6, "{}", missing.stdout);
+    assert_eq!(missing.json()["error"]["code"], json!("storage"));
+    assert_eq!(
+        missing.json()["error"]["details"]["reason"],
+        json!("missing")
+    );
+    assert!(!db_path.exists(), "work list must not create the database");
+
+    // Write path initialises, then an unknown repository id is `not_found`.
+    let created = work_create(&sandbox, "work-1", "First", &[], None);
+    assert_eq!(created.exit, 0, "{}", created.stdout);
+    let work_item_id = created.json()["result"]["work_item"]["id"]
+        .as_str()
+        .expect("work item id")
+        .to_owned();
+
+    let unknown = format!("repo_{}", uuid_like());
+    let rejected = work_create(&sandbox, "work-2", "Second", &[&unknown], None);
+    assert_eq!(rejected.exit, 3, "{}", rejected.stdout);
+    let document = rejected.json();
+    assert_eq!(document["command"], json!("work.create"));
+    assert_eq!(document["error"]["code"], json!("not_found"));
+    assert_eq!(
+        document["error"]["details"]["reason"],
+        json!("unknown_repository")
+    );
+    assert_eq!(document["error"]["details"]["id"], json!(unknown));
+
+    // A malformed positional id is `usage`, not `not_found`.
+    let bad_id = sandbox.run(&[
+        "work",
+        "show",
+        "not-a-work-item",
+        "--db-path",
+        text(&db_path),
+    ]);
+    assert_eq!(bad_id.exit, 2, "{}", bad_id.stdout);
+    assert_eq!(bad_id.json()["error"]["code"], json!("usage"));
+
+    let absent = sandbox.run(&[
+        "work",
+        "show",
+        &format!("work_{}", uuid_like()),
+        "--db-path",
+        text(&db_path),
+    ]);
+    assert_eq!(absent.exit, 3, "{}", absent.stdout);
+    assert_eq!(
+        absent.json()["error"]["details"]["entity"],
+        json!("work item")
+    );
+
+    // Invalid text is `usage` with the offending field.
+    let empty_title = work_create(&sandbox, "work-3", " ", &[], None);
+    assert_eq!(empty_title.exit, 2, "{}", empty_title.stdout);
+    assert_eq!(
+        empty_title.json()["error"]["details"]["field"],
+        json!("title")
+    );
+
+    // A bad `--repository` value is `usage` before storage is touched.
+    let bad_repository = work_create(&sandbox, "work-4", "Third", &["repo_nope"], None);
+    assert_eq!(bad_repository.exit, 2, "{}", bad_repository.stdout);
+    assert_eq!(
+        bad_repository.json()["error"]["details"]["id"],
+        json!("repo_nope")
+    );
+
+    // Exactly one work item exists: every failure above wrote nothing.
+    let listed = sandbox.run(&["work", "list", "--db-path", text(&db_path)]);
+    assert_eq!(listed.exit, 0, "{}", listed.stdout);
+    assert_eq!(
+        listed.json()["result"]["work_items"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        listed.json()["result"]["work_items"][0]["work_item"]["id"],
+        json!(work_item_id)
+    );
+}
+
+/// A canonical-looking but unused UUID payload for negative id cases.
+fn uuid_like() -> &'static str {
+    "01234567-89ab-7cde-8f01-23456789abcd"
 }

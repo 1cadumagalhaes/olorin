@@ -12,11 +12,13 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::error::OlorError;
-use crate::ids::{RepositoryId, WorktreeId};
+use crate::ids::{RepositoryId, WorkItemId, WorktreeId};
 use crate::models::{
-    ActorMetadata, GitLocation, PhysicalGitContext, RepositoryRecord, WorktreeRecord,
+    ActorMetadata, GitLocation, PhysicalGitContext, RepositoryRecord, WorkItemRecord,
+    WorktreeRecord,
 };
 use crate::time::Timestamp;
+use crate::version::Version;
 
 /// Canonical identity of the registration target.
 ///
@@ -195,6 +197,35 @@ fn worktree_id(row: &Row<'_>, table: &str, column: &str) -> Result<WorktreeId, O
     })
 }
 
+pub(crate) fn work_item_id(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<WorkItemId, OlorError> {
+    let bytes = blob(row, table, column)?;
+    WorkItemId::from_blob(&bytes).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "id_blob_length",
+            format!("stored {table}.{column} is not a 16-byte work item id: {error}"),
+        )
+    })
+}
+
+/// Decode a stored `Version` column, rejecting `0` and negative values.
+fn version(row: &Row<'_>, table: &str, column: &str) -> Result<Version, OlorError> {
+    let value = integer(row, table, column)?;
+    Version::from_db(value).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "invalid_version",
+            format!("stored {table}.{column} is not a positive version: {error}"),
+        )
+    })
+}
+
 fn required_text(row: &Row<'_>, table: &str, column: &str) -> Result<String, OlorError> {
     let value = text(row, table, column)?;
     if value.is_empty() {
@@ -243,5 +274,15 @@ pub(crate) fn worktree_record(row: &Row<'_>) -> Result<WorktreeRecord, OlorError
             "worktrees",
             "registered_at_ms",
         )?),
+    })
+}
+
+pub(crate) fn work_item_record(row: &Row<'_>) -> Result<WorkItemRecord, OlorError> {
+    Ok(WorkItemRecord {
+        id: work_item_id(row, "work_items", "id")?,
+        title: required_text(row, "work_items", "title")?,
+        description: optional_text(row, "work_items", "description")?,
+        version: version(row, "work_items", "version")?,
+        created_at_ms: Timestamp::from_unix_millis(integer(row, "work_items", "created_at_ms")?),
     })
 }

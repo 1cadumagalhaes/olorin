@@ -157,6 +157,27 @@ entity_id!(
     "worktree"
 );
 
+entity_id!(
+    /// Identity of a work item: an objective spanning tasks and repositories.
+    WorkItemId,
+    "work_",
+    "work item"
+);
+
+entity_id!(
+    /// Identity of a task inside one work item.
+    TaskId,
+    "task_",
+    "task"
+);
+
+entity_id!(
+    /// Identity of one stage in a task's dependency graph.
+    StageId,
+    "stage_",
+    "stage"
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +256,32 @@ mod tests {
         assert_ne!(RepositoryId::PREFIX, WorktreeId::PREFIX);
         assert_eq!(RepositoryId::ENTITY, "repository");
         assert_eq!(WorktreeId::ENTITY, "worktree");
+    }
+
+    #[test]
+    fn phase_two_ids_have_their_own_prefixes_and_never_cross_parse() {
+        let work_item = WorkItemId::generate();
+        let task = TaskId::generate();
+        let stage = StageId::generate();
+
+        assert!(work_item.to_string().starts_with("work_"));
+        assert!(task.to_string().starts_with("task_"));
+        assert!(stage.to_string().starts_with("stage_"));
+        assert_eq!(work_item.to_string().len(), "work_".len() + 36);
+        assert_eq!(task.to_string().len(), "task_".len() + 36);
+        assert_eq!(stage.to_string().len(), "stage_".len() + 36);
+
+        assert_eq!(WorkItemId::parse(&work_item.to_string()), Ok(work_item));
+        assert_eq!(TaskId::parse(&task.to_string()), Ok(task));
+        assert_eq!(StageId::parse(&stage.to_string()), Ok(stage));
+
+        // A task id is never a work item id, and vice versa.
+        assert!(WorkItemId::parse(&task.to_string()).is_err());
+        assert!(TaskId::parse(&stage.to_string()).is_err());
+        assert!(StageId::parse(&work_item.to_string()).is_err());
+        assert_eq!(
+            TaskId::parse(&task.to_string()).map(|id| id.to_blob()),
+            Ok(task.to_blob())
+        );
     }
 }

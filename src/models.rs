@@ -13,11 +13,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
-use crate::ids::{RepositoryId, WorktreeId};
+use crate::ids::{RepositoryId, WorkItemId, WorktreeId};
 use crate::time::Timestamp;
+use crate::version::Version;
 
 /// Maximum accepted length for advisory identity fields (actor/session/harness).
 pub const MAX_IDENTITY_FIELD_BYTES: usize = 200;
+
+/// Maximum accepted length of a work item title or task title, in bytes.
+pub const MAX_TITLE_BYTES: usize = 200;
+
+/// Maximum accepted length of a work item description, in bytes.
+pub const MAX_DESCRIPTION_BYTES: usize = 8192;
 
 /// Advisory caller identity. Olorin records it; it never authenticates anyone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +199,126 @@ impl PhysicalGitContext {
     pub fn remote_urls(&self) -> impl Iterator<Item = &str> {
         self.remotes.iter().map(|remote| remote.url.as_str())
     }
+}
+
+/// One work item: an objective that spans zero or more registered repositories.
+///
+/// `version` is the optimistic-concurrency version of the work item row. Phase 2
+/// records no verb that edits a work item, so it is always `Version::INITIAL`
+/// when read; the column exists so the first edit verb does not need new DDL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItemRecord {
+    pub id: WorkItemId,
+    pub title: String,
+    pub description: Option<String>,
+    pub version: Version,
+    pub created_at_ms: Timestamp,
+}
+
+/// Request for one explicit `olor work create` call.
+///
+/// `repository_ids` are ids of repositories that are **already registered**.
+/// Order and duplicates carry no meaning: the canonical request sorts and
+/// deduplicates them. An unknown id is rejected; nothing is created or bound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorkItemRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub title: String,
+    pub description: Option<String>,
+    pub repository_ids: Vec<RepositoryId>,
+}
+
+/// Result of an explicit work item creation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorkItemOutcome {
+    pub work_item: WorkItemRecord,
+    /// Associated repositories, sorted by `canonical_git_common_dir`.
+    pub repositories: Vec<RepositoryRecord>,
+    /// Internal marker, excluded from JSON so replay returns the same result.
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// One work item together with its associated repositories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItemDetail {
+    pub work_item: WorkItemRecord,
+    /// Associated repositories, sorted by `canonical_git_common_dir`.
+    pub repositories: Vec<RepositoryRecord>,
+}
+
+/// Payload of `olor work list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItemList {
+    /// Ordered by `created_at_ms`, then by id.
+    pub work_items: Vec<WorkItemDetail>,
+}
+
+/// Validate a work item or task title.
+///
+/// Non-empty, at most [`MAX_TITLE_BYTES`] bytes, no control characters, and no
+/// leading or trailing whitespace. Returns the value unchanged so callers can
+/// store exactly what was validated.
+pub fn validate_title(title: &str) -> Result<String, OlorError> {
+    validate_text("title", title, MAX_TITLE_BYTES, false)?;
+    Ok(title.to_owned())
+}
+
+/// Validate an optional description.
+///
+/// `None` stays `None`. Otherwise non-empty, at most
+/// [`MAX_DESCRIPTION_BYTES`] bytes, newlines and tabs allowed, no other control
+/// characters, and no leading or trailing whitespace.
+pub fn validate_description(description: Option<&str>) -> Result<Option<String>, OlorError> {
+    match description {
+        None => Ok(None),
+        Some(text) => {
+            validate_text("description", text, MAX_DESCRIPTION_BYTES, true)?;
+            Ok(Some(text.to_owned()))
+        }
+    }
+}
+
+fn validate_text(
+    field: &str,
+    value: &str,
+    max_bytes: usize,
+    allow_line_breaks: bool,
+) -> Result<(), OlorError> {
+    if value.is_empty() {
+        return Err(usage_field(field, format!("{field} must not be empty")));
+    }
+    if value.len() > max_bytes {
+        return Err(usage_field(
+            field,
+            format!(
+                "{field} must be at most {max_bytes} bytes, found {}",
+                value.len()
+            ),
+        ));
+    }
+    let has_forbidden_control = value.chars().any(|character| {
+        let allowed = allow_line_breaks && matches!(character, '\n' | '\t');
+        character.is_control() && !allowed
+    });
+    if has_forbidden_control {
+        return Err(usage_field(
+            field,
+            format!("{field} must not contain control characters"),
+        ));
+    }
+    if value.trim() != value {
+        return Err(usage_field(
+            field,
+            format!("{field} must not start or end with whitespace"),
+        ));
+    }
+    Ok(())
+}
+
+fn usage_field(field: &str, message: String) -> OlorError {
+    OlorError::usage(message).with_detail("field", serde_json::json!(field))
 }
 
 /// One registered logical repository: a local Git storage instance.
