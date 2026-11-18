@@ -50,7 +50,7 @@ answers, human-readable output and packaging. `status` reports
 task accepted.
 
 The Foundation gates (`fmt`, `clippy` with warnings as errors, the full suite and
-a real CLI smoke) pass with 200 tests and none ignored. The 15 release invariants
+a real CLI smoke) pass with 202 tests and none ignored. The 15 release invariants
 are outside this milestone.
 
 ## Requirements
