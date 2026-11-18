@@ -74,12 +74,13 @@ const SQL_DELETE_STAGE: &str = "DELETE FROM stages WHERE id = ?1";
 const SQL_DEPENDENT_STAGE_IDS: &str = "SELECT stage_id FROM stage_dependencies \
      WHERE task_id = ?1 AND depends_on_stage_id = ?2 ORDER BY stage_id";
 
+// Stage IDs are globally unique, and the composite FK ties each edge to its
+// stage's task. Seeking just the dependent ID uses the leading PK column.
 const SQL_PREDECESSOR_STAGE_IDS: &str = "SELECT depends_on_stage_id FROM stage_dependencies \
-     WHERE task_id = ?1 AND stage_id = ?2 ORDER BY depends_on_stage_id";
+     WHERE stage_id = ?1 ORDER BY depends_on_stage_id";
 
 const SQL_OUTGOING_EDGES: &str = "SELECT stage_id, depends_on_stage_id, created_at_ms \
-     FROM stage_dependencies WHERE task_id = ?1 AND stage_id = ?2 \
-     ORDER BY stage_id, depends_on_stage_id";
+     FROM stage_dependencies WHERE stage_id = ?1";
 
 const SQL_INCOMING_EDGES: &str = "SELECT stage_id, depends_on_stage_id, created_at_ms \
      FROM stage_dependencies WHERE task_id = ?1 AND depends_on_stage_id = ?2 \
@@ -437,8 +438,7 @@ impl Database {
                 )?;
 
                 let dependent_ids = dependent_stage_ids(conn, db_path, task.id, request.stage_id)?;
-                let predecessor_ids =
-                    predecessor_stage_ids(conn, db_path, task.id, request.stage_id)?;
+                let predecessor_ids = predecessor_stage_ids(conn, db_path, request.stage_id)?;
                 if !dependent_ids.is_empty() || !predecessor_ids.is_empty() {
                     return Err(OlorError::conflict(
                         "stage has dependency edges; remove them before removing the stage",
@@ -776,14 +776,13 @@ fn dependent_stage_ids(
 fn predecessor_stage_ids(
     conn: &Connection,
     db_path: &Path,
-    task: TaskId,
     stage: StageId,
 ) -> Result<Vec<StageId>, OlorError> {
     let mut statement = conn.prepare(SQL_PREDECESSOR_STAGE_IDS).map_err(|error| {
         super::conn::sql_failure(db_path, "prepare a predecessor-stage lookup", error)
     })?;
     let mut rows = statement
-        .query(params![task.to_blob().to_vec(), stage.to_blob().to_vec()])
+        .query(params![stage.to_blob().to_vec()])
         .map_err(|error| {
             super::conn::sql_failure(db_path, "read the predecessors of one stage", error)
         })?;
@@ -818,13 +817,13 @@ fn incident_edges(
     db_path: &Path,
     stage: &StageRecord,
 ) -> Result<Vec<StageDependency>, OlorError> {
-    let mut incident = edges(conn, db_path, SQL_OUTGOING_EDGES, stage.task_id, stage.id)?;
+    let stage_id = stage.id.to_blob().to_vec();
+    let mut incident = edges(conn, db_path, SQL_OUTGOING_EDGES, params![stage_id])?;
     incident.extend(edges(
         conn,
         db_path,
         SQL_INCOMING_EDGES,
-        stage.task_id,
-        stage.id,
+        params![stage.task_id.to_blob().to_vec(), stage_id],
     )?);
     incident.sort_by_key(|edge| (edge.stage_id.to_blob(), edge.depends_on_stage_id.to_blob()));
     Ok(incident)
@@ -834,17 +833,14 @@ fn edges(
     conn: &Connection,
     db_path: &Path,
     sql: &str,
-    task: TaskId,
-    stage: StageId,
+    values: impl rusqlite::Params,
 ) -> Result<Vec<StageDependency>, OlorError> {
     let mut statement = conn.prepare(sql).map_err(|error| {
         super::conn::sql_failure(db_path, "prepare an incident-edge listing", error)
     })?;
-    let mut rows = statement
-        .query(params![task.to_blob().to_vec(), stage.to_blob().to_vec()])
-        .map_err(|error| {
-            super::conn::sql_failure(db_path, "read the edges incident to a stage", error)
-        })?;
+    let mut rows = statement.query(values).map_err(|error| {
+        super::conn::sql_failure(db_path, "read the edges incident to a stage", error)
+    })?;
     let mut edges = Vec::new();
     while let Some(row) = rows.next().map_err(|error| {
         super::conn::sql_failure(db_path, "read the edges incident to a stage", error)
@@ -852,4 +848,30 @@ fn edges(
         edges.push(codec::stage_dependency_record(row)?);
     }
     Ok(edges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_edge_reads_seek_by_stage_id() {
+        let mut conn = Connection::open_in_memory().expect("test database");
+        crate::storage::schema::ensure_schema(Path::new(":memory:"), &mut conn)
+            .expect("initialize schema");
+        let stage_id = StageId::generate().to_blob().to_vec();
+        for sql in [SQL_OUTGOING_EDGES, SQL_PREDECESSOR_STAGE_IDS] {
+            let plan: String = conn
+                .query_row(
+                    &format!("EXPLAIN QUERY PLAN {sql}"),
+                    params![stage_id],
+                    |r| r.get(3),
+                )
+                .expect("read the query plan");
+            assert!(
+                plan.contains("SEARCH stage_dependencies") && plan.contains("(stage_id=?)"),
+                "expected a seek by stage id, got {plan}"
+            );
+        }
+    }
 }

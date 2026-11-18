@@ -634,8 +634,7 @@ fn only_the_owner_or_an_editor_edits_the_graph_and_a_reader_learns_no_version() 
     assert!(error.details().get("expected_version").is_none());
     assert_eq!(count(&db_path, "stage_dependencies"), 1);
 
-    // The effective approver alone holds no edit right: the task default and a
-    // stage override both stay read-only for the graph.
+    // The task's default approver alone holds no graph edit right.
     db.set_task_approver(&SetTaskApproverRequest {
         idempotency_key: IdempotencyKey::parse("a-1").expect("key"),
         actor: actor("owner-1"),

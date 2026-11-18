@@ -285,9 +285,11 @@ fn ensure_tables_present(
     expected: &[&str],
 ) -> Result<(), OlorError> {
     let existing = existing_objects(conn, db_path)?;
-    let missing = expected
-        .iter()
-        .find(|table| !existing.iter().any(|(_, name)| name == *table));
+    let missing = expected.iter().find(|table| {
+        !existing
+            .iter()
+            .any(|(kind, name)| kind == "table" && name == *table)
+    });
     match missing {
         None => Ok(()),
         Some(table) => Err(OlorError::storage(format!(

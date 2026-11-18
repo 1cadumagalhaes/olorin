@@ -319,7 +319,7 @@ fn load_graph(conn: &Connection, db_path: &Path, task: TaskId) -> Result<TaskGra
         .next()
         .map_err(|error| super::conn::sql_failure(db_path, "read the stage ids of a task", error))?
     {
-        stage_ids.push(decode_stage_id(row, "id")?);
+        stage_ids.push(codec::stage_id(row, "stages", "id")?);
     }
 
     let mut statement = conn
@@ -336,25 +336,13 @@ fn load_graph(conn: &Connection, db_path: &Path, task: TaskId) -> Result<TaskGra
         .map_err(|error| super::conn::sql_failure(db_path, "read the edges of a task", error))?
     {
         edges.push((
-            decode_stage_id(row, "stage_id")?,
-            decode_stage_id(row, "depends_on_stage_id")?,
+            codec::stage_id(row, "stage_dependencies", "stage_id")?,
+            codec::stage_id(row, "stage_dependencies", "depends_on_stage_id")?,
         ));
     }
     Ok(TaskGraph {
         stages: stage_ids,
         edges,
-    })
-}
-
-fn decode_stage_id(row: &rusqlite::Row<'_>, column: &str) -> Result<StageId, OlorError> {
-    let bytes = codec::blob(row, "stage_dependencies", column)?;
-    StageId::from_blob(&bytes).map_err(|error| {
-        OlorError::invalid_persisted_data(format!(
-            "stored stage id column {column} is not a 16-byte stage id: {error}"
-        ))
-        .with_detail("table", json!("stages"))
-        .with_detail("column", json!(column))
-        .with_detail("reason", json!("id_blob_length"))
     })
 }
 
@@ -444,6 +432,35 @@ mod tests {
 
     fn actor(name: &str) -> ActorMetadata {
         ActorMetadata::parse(name, None, None).expect("valid actor")
+    }
+
+    #[test]
+    fn invalid_graph_ids_identify_their_source_table() {
+        let conn = Connection::open_in_memory().expect("test database");
+        conn.execute_batch(
+            "CREATE TABLE stages(task_id, id);
+             CREATE TABLE stage_dependencies(task_id, stage_id, depends_on_stage_id);",
+        )
+        .expect("fixture schema for decoding invalid rows");
+        let task = TaskId::generate();
+        let task_blob = task.to_blob().to_vec();
+        for (sql, table, column) in [
+            ("INSERT INTO stages VALUES (?1, 'bad')", "stages", "id"),
+            (
+                "INSERT INTO stage_dependencies VALUES (?1, zeroblob(1), zeroblob(16))",
+                "stage_dependencies",
+                "stage_id",
+            ),
+        ] {
+            conn.execute(sql, params![task_blob]).expect("fixture row");
+            let error = load_graph(&conn, Path::new(":memory:"), task)
+                .err()
+                .expect("reject invalid stage id");
+            assert_eq!(error.details()["table"], json!(table));
+            assert_eq!(error.details()["column"], json!(column));
+            conn.execute_batch("DELETE FROM stages; DELETE FROM stage_dependencies;")
+                .expect("reset fixture");
+        }
     }
 
     #[test]

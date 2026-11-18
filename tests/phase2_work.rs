@@ -561,6 +561,14 @@ fn a_current_database_missing_a_v2_table_is_refused() {
     assert_eq!(error.code(), ErrorCode::Storage);
     assert_eq!(reasons(&error), &json!("schema_incomplete"));
     assert_eq!(error.details()["table"], json!("stage_dependencies"));
+
+    raw(&db_path)
+        .execute_batch("CREATE VIEW stage_dependencies AS SELECT 1;")
+        .expect("substitute a view without restoring the missing table");
+    let error = Database::open_read_write(&db_path).expect_err("a view is not a table");
+    assert_eq!(error.code(), ErrorCode::Storage);
+    assert_eq!(reasons(&error), &json!("schema_incomplete"));
+    assert_eq!(error.details()["table"], json!("stage_dependencies"));
     assert_eq!(user_version(&db_path), 2);
     assert_eq!(count(&db_path, "work_items"), 0);
 }
