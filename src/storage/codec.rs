@@ -12,10 +12,10 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::error::OlorError;
-use crate::ids::{RepositoryId, WorkItemId, WorktreeId};
+use crate::ids::{RepositoryId, StageId, TaskId, WorkItemId, WorktreeId};
 use crate::models::{
-    ActorMetadata, GitLocation, PhysicalGitContext, RepositoryRecord, WorkItemRecord,
-    WorktreeRecord,
+    ActorMetadata, GitLocation, PhysicalGitContext, RepositoryRecord, StageDependency, StageRecord,
+    TaskRecord, WorkItemRecord, WorktreeRecord,
 };
 use crate::time::Timestamp;
 use crate::version::Version;
@@ -213,6 +213,30 @@ pub(crate) fn work_item_id(
     })
 }
 
+pub(crate) fn task_id(row: &Row<'_>, table: &str, column: &str) -> Result<TaskId, OlorError> {
+    let bytes = blob(row, table, column)?;
+    TaskId::from_blob(&bytes).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "id_blob_length",
+            format!("stored {table}.{column} is not a 16-byte task id: {error}"),
+        )
+    })
+}
+
+pub(crate) fn stage_id(row: &Row<'_>, table: &str, column: &str) -> Result<StageId, OlorError> {
+    let bytes = blob(row, table, column)?;
+    StageId::from_blob(&bytes).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "id_blob_length",
+            format!("stored {table}.{column} is not a 16-byte stage id: {error}"),
+        )
+    })
+}
+
 /// Decode a stored `Version` column, rejecting `0` and negative values.
 fn version(row: &Row<'_>, table: &str, column: &str) -> Result<Version, OlorError> {
     let value = integer(row, table, column)?;
@@ -284,5 +308,53 @@ pub(crate) fn work_item_record(row: &Row<'_>) -> Result<WorkItemRecord, OlorErro
         description: optional_text(row, "work_items", "description")?,
         version: version(row, "work_items", "version")?,
         created_at_ms: Timestamp::from_unix_millis(integer(row, "work_items", "created_at_ms")?),
+    })
+}
+
+/// Decode one `tasks` row. The editor list is read from `task_editors` in the
+/// same snapshot and passed in, so a record never carries a half-read role set.
+pub(crate) fn task_record(row: &Row<'_>, editors: Vec<String>) -> Result<TaskRecord, OlorError> {
+    Ok(TaskRecord {
+        id: task_id(row, "tasks", "id")?,
+        work_item_id: work_item_id(row, "tasks", "work_item_id")?,
+        title: required_text(row, "tasks", "title")?,
+        description: optional_text(row, "tasks", "description")?,
+        owner: required_text(row, "tasks", "owner_actor")?,
+        default_approver: optional_text(row, "tasks", "default_approver_actor")?,
+        editors,
+        version: version(row, "tasks", "version")?,
+        created_at_ms: Timestamp::from_unix_millis(integer(row, "tasks", "created_at_ms")?),
+    })
+}
+
+/// Decode one `stages` row.
+///
+/// The task slice reads this table so `task show` can report the rows that
+/// exist; it never writes it. The stage slice owns every stage mutation and
+/// reuses this decoder.
+pub(crate) fn stage_record(row: &Row<'_>) -> Result<StageRecord, OlorError> {
+    Ok(StageRecord {
+        id: stage_id(row, "stages", "id")?,
+        task_id: task_id(row, "stages", "task_id")?,
+        title: required_text(row, "stages", "title")?,
+        description: optional_text(row, "stages", "description")?,
+        required: boolean(row, "stages", "required")?,
+        approver: optional_text(row, "stages", "approver_actor")?,
+        definition_revision: version(row, "stages", "definition_revision")?,
+        version: version(row, "stages", "version")?,
+        created_at_ms: Timestamp::from_unix_millis(integer(row, "stages", "created_at_ms")?),
+    })
+}
+
+/// Decode one `stage_dependencies` row.
+pub(crate) fn stage_dependency_record(row: &Row<'_>) -> Result<StageDependency, OlorError> {
+    Ok(StageDependency {
+        stage_id: stage_id(row, "stage_dependencies", "stage_id")?,
+        depends_on_stage_id: stage_id(row, "stage_dependencies", "depends_on_stage_id")?,
+        created_at_ms: Timestamp::from_unix_millis(integer(
+            row,
+            "stage_dependencies",
+            "created_at_ms",
+        )?),
     })
 }

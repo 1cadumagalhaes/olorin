@@ -295,7 +295,9 @@ fn work_items(
     Ok(records)
 }
 
-fn work_item_by_id(
+/// Load one work item row; shared with the task slice, which refuses to create a
+/// task under a work item that does not exist.
+pub(super) fn work_item_by_id(
     conn: &Connection,
     db_path: &Path,
     work_item: WorkItemId,

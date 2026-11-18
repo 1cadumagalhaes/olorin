@@ -28,6 +28,17 @@ boundaries and no-op semantics (§10), authorization and approver resolution
 (§11), ordering and defaults (§12), and the stable diagnostic reason codes
 (§13).
 
+**Sequencing revision (slice 2, task).** The draft of this document listed
+`task edit` and `task create --simple` under microcommit 2. The approved plan
+does not include a task title/description edit verb (it names creation, query
+and role metadata), and it puts the implicit-stage shortcut in the stage
+composite. This revision therefore removes `task edit` from Phase 2 and moves
+`--simple` to microcommit 3; §1, §5, §7, §10 and §13 below are the corrected
+text. Nothing else changed: DDL, ids, exit codes and every other command are
+untouched. The task slice also declares the `StageRecord`/`StageDependency`
+record types and read-only decoders so `task show` can print the rows that
+really exist; stage and DAG **mutations** stay in their own slices.
+
 **Decisions confirmed by the user before this slice** (restated so no slice
 reinterprets them):
 
@@ -59,9 +70,9 @@ reinterprets them):
 
 | Landed by | Slice | Content |
 |---|---|---|
-| Microcommit 1 (this slice) | work | v2 schema (all Phase 2 tables), shared idempotent mutation runner, `work create`, `work list`, `work show`, migration guarantees, v1 preservation |
-| Microcommit 2 | task | `task create [--simple]`, `task show`, `task edit`, `task editors set`, `task approver set`, `src/roles.rs` |
-| Microcommit 3 | stage | `stage add/show/edit/remove`, `stage approver set`, atomic simple-task composition |
+| Microcommit 1 (landed) | work | v2 schema (all Phase 2 tables), shared idempotent mutation runner, `work create`, `work list`, `work show`, migration guarantees, v1 preservation |
+| Microcommit 2 | task | `task create` (normal form), `task show`, `task editors set`, `task approver set`, `src/roles.rs`, `src/storage/task.rs` |
+| Microcommit 3 | stage | `stage add/show/edit/remove`, `stage approver set`, `task create --simple` and its atomic simple-task composition |
 | Microcommit 4 | dag | `stage depends add/remove`, `src/dag.rs`, cycle/duplicate/cross-task diagnostics |
 
 The v2 DDL in §3 is the **final** DDL of Phase 2 and is written by microcommit 1
@@ -81,7 +92,8 @@ boundary.
 | `src/storage/schema.rs` | work (1) | v1 DDL (unchanged), v2 DDL, migration |
 | `src/storage/mod.rs` | work (1) | `Database`, connection policy, **shared idempotent mutation runner**, registry reads |
 | `src/storage/work.rs` | work (1) | work item SQL, decoding, request canonicalisation |
-| `src/storage/task.rs` | task (2) | task SQL, editors, approver default |
+| `src/storage/task.rs` | task (2) | task SQL, editors, approver default; read-only helpers `load_task`, `editors_of`, `stages_of`, `dependencies_of`, `require_expected_version` (`pub(super)`, reusable by slices 3–4) |
+| `src/storage/codec.rs` | work (1) + additive decoders | row decoding for every v2 table: `task_record`, `stage_record`, `stage_dependency_record` |
 | `src/storage/stage.rs` | stage (3) | stage SQL, definition revision, approver override |
 | `src/storage/dag.rs` | dag (4) | persisting edges, transactional graph validation |
 | `src/roles.rs` | task (2) | pure role/authorization/approver functions, no SQL |
@@ -306,14 +318,10 @@ olor work show   <WORK_ITEM_ID> [--db-path PATH]
                                               → "work.show"
 
 olor task create --idempotency-key KEY --actor NAME --work WORK_ITEM_ID
-                 --title TITLE [--description TEXT] [--simple]
+                 --title TITLE [--description TEXT]
                  [--session ID] [--harness ID] [--db-path PATH]
                                               → "task.create"        (slice 2)
 olor task show   <TASK_ID> [--db-path PATH]   → "task.show"         (slice 2)
-olor task edit   <TASK_ID> --expected-version N [--title TITLE]
-                 [--description TEXT | --clear-description]
-                 --idempotency-key KEY --actor NAME
-                                              → "task.edit"          (slice 2)
 olor task editors set <TASK_ID> --expected-version N
                  [--add ACTOR]... [--remove ACTOR]...
                  --idempotency-key KEY --actor NAME
@@ -349,9 +357,19 @@ olor stage depends remove <STAGE_ID> --on PREDECESSOR_STAGE_ID
                                               → "stage.depends.remove" (slice 4)
 ```
 
+`task create --simple` lands with the stage slice (microcommit 3): the task
+slice must not expose a flag whose behaviour is not implemented, so the flag is
+absent there. There is no `task edit` verb in Phase 2 (see the sequencing
+revision above).
+
 `--required`/`--optional` are a mutually exclusive pair; omitting either on
 `stage add` is `usage` (no implicit default). On `stage edit` omitting both means
 "unchanged". `--description` and `--clear-description` together are `usage`.
+
+On `task approver set` exactly one of `--approver ACTOR` and `--clear-approver`
+is required: the verb sets an approver, so silence is `usage`, not "unchanged".
+An actor listed in both `--add` and `--remove` of one `task editors set` is
+`usage` with `details.reason = "conflicting_role_change"` (see §7 and §13).
 Positional ids are parsed with their typed `parse`; a bad prefix or
 non-canonical UUID is `usage` (exit 2), never `not_found`.
 
@@ -479,25 +497,12 @@ pub struct CreateTaskRequest {
     pub work_item_id: WorkItemId,
     pub title: String,
     pub description: Option<String>,
-    /// Add one implicit required stage in the same transaction.
-    pub simple: bool,
 }
 
 pub struct CreateTaskOutcome {
     pub task: TaskRecord,
-    pub stages: Vec<StageRecord>,   // empty unless simple
     #[serde(skip)]
     pub replayed: bool,
-}
-
-pub struct EditTaskRequest {
-    pub idempotency_key: IdempotencyKey,
-    pub actor: ActorMetadata,
-    pub task_id: TaskId,
-    pub title: Option<String>,          // None = unchanged
-    pub description: Option<String>,    // None = unchanged
-    pub clear_description: bool,
-    pub expected_version: Version,
 }
 
 pub struct TaskEditOutcome { pub task: TaskRecord, pub applied: bool, #[serde(skip)] pub replayed: bool }
@@ -522,7 +527,6 @@ pub struct SetTaskApproverRequest {
 impl Database {
     pub fn create_task(&mut self, request: &CreateTaskRequest) -> Result<CreateTaskOutcome, OlorError>;
     pub fn describe_task(&self, task: TaskId) -> Result<TaskDetail, OlorError>;
-    pub fn edit_task(&mut self, request: &EditTaskRequest) -> Result<TaskEditOutcome, OlorError>;
     pub fn set_task_editors(&mut self, request: &SetTaskEditorsRequest) -> Result<TaskEditOutcome, OlorError>;
     pub fn set_task_approver(&mut self, request: &SetTaskApproverRequest) -> Result<TaskEditOutcome, OlorError>;
 }
@@ -530,14 +534,37 @@ impl Database {
 
 `TaskDetail { task: TaskRecord, stages: Vec<StageRecord>, dependencies: Vec<StageDependency> }`,
 ordered by §12. Creation makes the acting caller the initial owner; an editor
-list is empty and there is no default approver until one is set. `--simple`
-creates exactly one required stage whose title is the task title, description
-the task description, `definition_revision = version = 1`, approver unset, in
-the **same** SQLite transaction and with the same receipt as the task; the
-owner is the effective approver by fallback, no claim is created and nothing is
-marked accepted. Setting `add`/`remove` for the same actor, or adding an actor
-already present / removing an absent one, is a no-op in the sense of §10.4
-(`applied = false`, no version bump).
+list is empty and there is no default approver until one is set. No stage,
+claim, acceptance or execution state is created and nothing is marked accepted.
+
+`task show` is a real graph read: four statements inside one read snapshot (task
+row, editor list, stages, dependency edges), never one query per stage. The
+task slice only **reads** `stages` and `stage_dependencies` — the v2 DDL is
+published and frozen, so reporting the rows that exist is not a stub; no code
+path here writes either table. Its decoders (`codec::stage_record`,
+`codec::stage_dependency_record`) and the read helpers in `src/storage/task.rs`
+are reused by the stage and DAG slices.
+
+`--simple` (microcommit 3) creates exactly one required stage whose title is the
+task title, description the task description, `definition_revision = version
+= 1`, approver unset, in the **same** SQLite transaction and with the same
+receipt as the task; the owner is the effective approver by fallback, no claim is
+created and nothing is marked accepted. When it lands, `CreateTaskRequest` gains
+`simple: bool` and `CreateTaskOutcome` gains `stages: Vec<StageRecord>` — an
+additive DTO change, recorded here before it is written.
+
+Editor changes are set semantics: the resulting editor set is
+`((stored ∪ add) \ remove)`, minus the owner, which is never stored as an
+editor. Adding an actor already present, removing an absent one, or naming the
+owner changes nothing by itself, and the request is a successful no-op
+(`applied = false`, no version bump) once the resulting set equals the stored
+set — a productive addition or removal in the same request is always applied.
+The owner is never removable through `--remove`: ownership already carries the
+edit right, so a stored entry could only drift. An actor named in **both**
+`--add` and `--remove` of one request is ambiguous: neither "add wins" nor
+"remove wins" was approved, so it is rejected as `usage` with
+`details.reason = "conflicting_role_change"` and `details.actor`, and nothing is
+applied.
 
 ## 8. Stages (implemented by microcommit 3)
 
@@ -612,7 +639,9 @@ Semantics:
   version untouched. `definition_revision` advances only when `title`,
   `description` or `required` changes; an approver-only change bumps `version`
   and not `definition_revision`.
-* `stage remove` compares **both** versions (user decision), then requires zero
+* `stage remove` compares **both** versions (a contract choice, not a user
+  decision: a task-version bump alone can destroy a stage definition edit the
+  caller has not seen), then requires zero
   incident edges: otherwise `conflict`, `details.reason =
   "stage_has_dependencies"`, with sorted `dependent_stage_ids` and
   `predecessor_stage_ids` so the caller knows exactly what to remove first.
@@ -668,7 +697,7 @@ Phase 2 claims otherwise.
 | Mutation | Protected version | Also revalidated in the transaction |
 |---|---|---|
 | work item metadata/associations | `WorkItem.version` (initial 1) | referenced repositories exist |
-| task title/description, editors, default approver | `Task.version` | actor role, target actors |
+| task editors, default approver | `Task.version` | actor role, target actors |
 | stage add / stage remove / edge add / edge remove | `Task.version` | graph validity, both stage versions when removing |
 | stage definition (`title`, `description`, `required`) | `Stage.version` | actor role, task ownership unchanged |
 | stage approver override | `Stage.version` | actor role |
@@ -710,8 +739,7 @@ idempotency purposes (different bytes than the mutating one). Concretely:
 
 | Verb | No-op case |
 |---|---|
-| `task edit` | supplied title/description equal the stored values |
-| `task editors set` | the resulting editor set equals the stored set |
+| `task editors set` | the resulting editor set (§7) equals the stored set |
 | `task approver set` | the stored default approver already equals the request |
 | `stage edit` | supplied definition fields equal the stored values |
 | `stage approver set` | the stored override already equals the request |
@@ -735,7 +763,10 @@ pub enum TaskRole { Owner, Editor, Reader }
 pub fn effective_approver<'a>(stage: Option<&'a str>, task: Option<&'a str>, owner: &'a str) -> &'a str;
 
 /// Owner and editors may edit the graph and stage definitions.
-pub fn task_role(actor: &str, owner: &str, editors: &[String], effective_approver: &str) -> TaskRole;
+//
+// The effective approver is deliberately not an input: it cannot change the
+// authorization answer, and taking it would invite the opposite assumption.
+pub fn task_role(actor: &str, owner: &str, editors: &[String]) -> TaskRole;
 
 pub fn may_edit(role: TaskRole) -> bool;          // Owner | Editor
 pub fn may_manage_roles(role: TaskRole) -> bool;  // Owner only
@@ -744,12 +775,13 @@ pub fn may_manage_roles(role: TaskRole) -> bool;  // Owner only
 Resolution order for "who may accept" is: stage override, then the task's
 explicit default, then the owner. The role function only distinguishes
 owner/editor/reader for mutation authorization; being the effective approver
-alone grants **no** edit right. Ownership transfer, account/group management and
+alone grants **no** edit right, which is why it is not a parameter. The two
+reason codes are exported as `roles::REASON_ACTOR_NOT_OWNER` and
+`roles::REASON_ACTOR_NOT_OWNER_OR_EDITOR` so only the pure module names them. Ownership transfer, account/group management and
 an independent-review policy are out of scope.
 
-Task title/description edits are metadata, not role management: owner or editor.
-Flagged for the parent because the approved plan names only role metadata,
-graph and stage definitions explicitly.
+There is no task title/description edit verb in Phase 2 (sequencing revision
+above); if one is added later it is metadata, edited by owner or editor.
 
 Authorization failures are `invalid_transition` (exit 5), because the command is
 structurally valid but not allowed in the current ownership state, with
@@ -800,6 +832,7 @@ the rest belong to the slices named in §1.
 | `dependency_cycle` | `invalid_transition` | 5 | the edge would close a cycle; `details.cycle` lists the path |
 | `actor_not_owner` | `invalid_transition` | 5 | role metadata changed by a non-owner |
 | `actor_not_owner_or_editor` | `invalid_transition` | 5 | graph/definition changed by a reader |
+| `conflicting_role_change` | `usage` | 2 | one request adds and removes the same actor; nothing is applied |
 
 `schema_collision` (`storage`, exit 6) is the v2 counterpart of
 `partial_schema`: a v1 database already contains a **table** whose name v2

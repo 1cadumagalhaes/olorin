@@ -21,6 +21,7 @@ pub mod idempotency;
 pub mod ids;
 pub mod models;
 pub mod output;
+pub mod roles;
 pub mod status;
 pub mod storage;
 pub mod time;

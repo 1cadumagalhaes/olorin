@@ -39,13 +39,15 @@
 //!
 //! Ordering guarantees: repositories by canonical common dir, worktrees by
 //! canonical path, work items by creation time then id, a work item's
-//! repositories by canonical common dir. `list_repositories` and
-//! `list_work_items` issue two statements and group in memory, so listing N rows
-//! is never N+1 queries.
+//! repositories by canonical common dir, a task's editors by byte order and its
+//! stages by creation time then id, dependency edges by both stage ids.
+//! `list_repositories` and `list_work_items` issue two statements and group in
+//! memory, so listing N rows is never N+1 queries; `describe_task` issues four.
 
 mod codec;
 mod conn;
 mod schema;
+mod task;
 mod work;
 
 use std::cell::Cell;

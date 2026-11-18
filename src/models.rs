@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
-use crate::ids::{RepositoryId, WorkItemId, WorktreeId};
+use crate::ids::{RepositoryId, StageId, TaskId, WorkItemId, WorktreeId};
 use crate::time::Timestamp;
 use crate::version::Version;
 
@@ -319,6 +319,134 @@ fn validate_text(
 
 fn usage_field(field: &str, message: String) -> OlorError {
     OlorError::usage(message).with_detail("field", serde_json::json!(field))
+}
+
+/// One task: a unit of work inside a work item, with a task-local stage graph.
+///
+/// The acting caller of `task create` is the initial owner. `editors` never
+/// contains the owner: ownership already carries edit rights, so a stored editor
+/// entry would be redundant state that could drift.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: TaskId,
+    pub work_item_id: WorkItemId,
+    pub title: String,
+    pub description: Option<String>,
+    pub owner: String,
+    /// Explicit default approver; `None` means "fall back to the owner".
+    pub default_approver: Option<String>,
+    /// Additional editors, sorted by byte order; never contains the owner.
+    pub editors: Vec<String>,
+    pub version: Version,
+    pub created_at_ms: Timestamp,
+}
+
+/// One stage definition of a task-local graph.
+///
+/// The task slice only reads and decodes this type, so `task show` reports the
+/// rows that really exist. Every mutation of a stage belongs to the stage slice
+/// (`docs/phase-2-contract.md` §8); no stub for it lives here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRecord {
+    pub id: StageId,
+    pub task_id: TaskId,
+    pub title: String,
+    pub description: Option<String>,
+    pub required: bool,
+    /// Explicit approver override; `None` inherits task default, then owner.
+    pub approver: Option<String>,
+    pub definition_revision: Version,
+    pub version: Version,
+    pub created_at_ms: Timestamp,
+}
+
+/// One stored edge of a task-local dependency graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageDependency {
+    pub stage_id: StageId,
+    pub depends_on_stage_id: StageId,
+    pub created_at_ms: Timestamp,
+}
+
+/// Request for one explicit `olor task create` call.
+///
+/// The caller of creation becomes the owner; nothing about acceptance, claims or
+/// execution is created. The approved plan keeps `--simple` (one implicit
+/// required stage in the same transaction) in the stage slice, so this request
+/// has no such flag yet: an unimplemented flag would be a stub, not a contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub work_item_id: WorkItemId,
+    pub title: String,
+    pub description: Option<String>,
+}
+
+/// Result of an explicit task creation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskOutcome {
+    pub task: TaskRecord,
+    /// Internal marker, excluded from JSON so replay returns the same result.
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Result of a task role-metadata mutation.
+///
+/// `applied = false` is the successful no-op of `docs/phase-2-contract.md`
+/// §10.4: the effective state did not change, so no version advanced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEditOutcome {
+    pub task: TaskRecord,
+    pub applied: bool,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Request for `olor task editors set`.
+///
+/// `add` and `remove` are validated actor names. Adding an actor that is already
+/// an editor, or removing one that is not, changes nothing by itself; an actor in
+/// both lists is ambiguous intent and is rejected rather than guessed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetTaskEditorsRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub task_id: TaskId,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub expected_version: Version,
+}
+
+/// Request for `olor task approver set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetTaskApproverRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub task_id: TaskId,
+    /// `None` clears the default approver, so resolution falls back to the owner.
+    pub approver: Option<String>,
+    pub expected_version: Version,
+}
+
+/// One task with its graph, read from one SQLite snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDetail {
+    pub task: TaskRecord,
+    /// Ordered by `created_at_ms`, then id.
+    pub stages: Vec<StageRecord>,
+    /// Ordered by `stage_id`, then `depends_on_stage_id`.
+    pub dependencies: Vec<StageDependency>,
+}
+
+/// Validate an advisory actor name (task owner, editor, approver).
+///
+/// Same rules as every advisory identity field: non-empty, at most
+/// [`MAX_IDENTITY_FIELD_BYTES`] bytes, no control characters, no leading or
+/// trailing whitespace. Olorin records responsibility; it never authenticates.
+pub fn validate_actor(actor: &str) -> Result<String, OlorError> {
+    validate_identity_field("actor", actor)
 }
 
 /// One registered logical repository: a local Git storage instance.

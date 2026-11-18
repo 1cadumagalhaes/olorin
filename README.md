@@ -4,7 +4,7 @@ Durable, repository-aware execution state for coding agents. Olorin stores facts
 validates operations and reports state; it never runs agents, never chooses the
 next step, and never mutates state from a read.
 
-## Status: Foundation and Phase 2 work items implemented
+## Status: Foundation and Phase 2 work items and tasks implemented
 
 The Foundation milestone is implemented on top of the frozen contract in
 [`docs/implementation-contract.md`](docs/implementation-contract.md): shared
@@ -16,17 +16,24 @@ Phase 2 slice 1 adds the core work model's first vertical: schema v2 (additive
 on v1), and `work create` / `work list` / `work show` with typed `work_` ids,
 validated text, explicit zero-or-more registered repository associations, stable
 ordering, a read-only per-repository filter, and the shared idempotent mutation
-path. Schema v2 also freezes the Phase 2 task, stage and dependency tables and
-the contract in [`docs/phase-2-contract.md`](docs/phase-2-contract.md); no
-command uses them yet.
+path.
 
-Not implemented, and deliberately not faked: task and stage verbs, DAG editing,
-claims, attempts, reviews, findings, evidence, execution verbs, human-readable
-output and packaging. `status` reports `workflow.implemented = false` and no
-invented counts.
+Phase 2 slice 2 adds tasks: `task create` (the caller becomes the owner),
+`task show` (the task with its real stages and dependency edges, read from one
+snapshot), `task editors set` and `task approver set` (owner-only role metadata,
+versioned, with successful no-ops), a pure `roles` module for the
+owner/editor/reader decision and the approver fallback, and typed `task_` ids.
+Schema v2 also freezes the Phase 2 stage and dependency tables; the task slice
+only reads them.
+
+Not implemented, and deliberately not faked: stage verbs, DAG editing,
+`task create --simple`, a task title/description edit verb, claims, attempts,
+reviews, findings, evidence, execution verbs, human-readable output and
+packaging. `status` reports `workflow.implemented = false` and no invented
+counts, and no command marks a task accepted.
 
 The Foundation gates (`fmt`, `clippy` with warnings as errors, the full suite and
-a real CLI smoke) pass with 123 tests and none ignored. The 15 release invariants
+a real CLI smoke) pass with 146 tests and none ignored. The 15 release invariants
 are outside this milestone.
 
 ## Requirements
@@ -62,21 +69,32 @@ olor work create       --idempotency-key KEY --actor NAME --title TITLE
                        [--session ID] [--harness ID] [--db-path PATH]
 olor work list         [--repository REPOSITORY_ID] [--db-path PATH]
 olor work show         <WORK_ITEM_ID> [--db-path PATH]
+olor task create       --idempotency-key KEY --actor NAME --work WORK_ITEM_ID
+                       --title TITLE [--description TEXT]
+                       [--session ID] [--harness ID] [--db-path PATH]
+olor task show         <TASK_ID> [--db-path PATH]
+olor task editors set  <TASK_ID> --expected-version N
+                       [--add ACTOR]... [--remove ACTOR]...
+                       --idempotency-key KEY --actor NAME [--db-path PATH]
+olor task approver set <TASK_ID> --expected-version N
+                       [--approver ACTOR | --clear-approver]
+                       --idempotency-key KEY --actor NAME [--db-path PATH]
 ```
 
 Output is exactly one JSON document on stdout, with nothing else on stdout and
 an empty stderr. Exit codes: `0` success, `2` usage, `3` not found, `4`
-conflict/ambiguous, `5` invalid transition (later milestones), `6` storage or
-schema problem, `7` not implemented, `8` internal.
+conflict/ambiguous, `5` invalid transition (a valid command refused by ownership
+state), `6` storage or schema problem, `7` not implemented, `8` internal.
 
 `--path` defaults to the current directory. `--db-path` is an optional override
 for every storage command; without it the state database is
 `$XDG_STATE_HOME/olorin/olorin.sqlite3`, else
 `$HOME/.local/state/olorin/olorin.sqlite3`. An empty or relative
 `XDG_STATE_HOME` is ignored, and if neither variable names an absolute path the
-command fails with `usage` instead of guessing. `repo register` and
-`work create` are the write commands; neither binds a worktree to a work item,
-and `work create` never registers or infers a repository.
+command fails with `usage` instead of guessing. `repo register`, `work create`,
+`task create`, `task editors set` and `task approver set` are the write
+commands; none binds a worktree to a work item, and a work item never registers
+or infers a repository.
 
 ## Using it
 
@@ -127,10 +145,45 @@ $ olor work list --repository repo_01a1eca4-6d97-723b-9de1-32280a55933d \
 $ olor work show work_01a1ecb2-4a55-7c3e-9a10-6b3f8c2d1e47 \
     --db-path /tmp/state/olorin.sqlite3
 {"schema_version":1,"ok":true,"command":"work.show","result":{…}}
+
+# A task belongs to one existing work item. The caller becomes the owner; no
+# stage, claim or acceptance is created.
+$ olor task create --idempotency-key t-1 --actor me \
+    --work work_01a1ecb2-4a55-7c3e-9a10-6b3f8c2d1e47 \
+    --title "Write the task vertical" --description "phase 2, slice 2" \
+    --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"task.create","result":{"task":{"id":"task_01a1ecd4-ebbf-724a-bb0a-589be7584c77","work_item_id":"work_01a1ecb2-4a55-7c3e-9a10-6b3f8c2d1e47","title":"Write the task vertical","description":"phase 2, slice 2","owner":"me","default_approver":null,"editors":[],"version":1,"created_at_ms":1794974739391}}}
+
+# `task show` prints the rows that exist: stages and dependency edges are real
+# rows, empty lists mean there are none. One snapshot backs the whole answer.
+$ olor task show task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
+    --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"task.show","result":{"task":{…},"stages":[],"dependencies":[]}}
+
+# Only the owner manages role metadata; `applied: false` is a successful no-op.
+$ olor task editors set task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
+    --expected-version 1 --add reviewer \
+    --idempotency-key e-1 --actor me --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"task.editors.set","result":{"task":{…,"editors":["reviewer"],"version":2},"applied":true}}
+
+$ olor task approver set task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
+    --expected-version 2 --approver reviewer \
+    --idempotency-key a-1 --actor me --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"task.approver.set","result":{"task":{…,"default_approver":"reviewer","version":3},"applied":true}}
+
+# An editor may edit the graph later, never the roles: exit 5, and the error
+# carries no version.
+$ olor task editors set task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
+    --expected-version 3 --add carol \
+    --idempotency-key e-2 --actor reviewer --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":false,"command":"task.editors.set","error":{"code":"invalid_transition","message":"only the task owner may change editors or the approver","details":{"reason":"actor_not_owner","task_id":"task_01a1ecd4-ebbf-724a-bb0a-589be7584c77"},"next_actions":[]}}
+# exit 5
 ```
 
 `work list` orders by `created_at_ms` then id; a work item's repositories are
-ordered by `canonical_git_common_dir`. An existing v1 database is migrated to v2
+ordered by `canonical_git_common_dir`. A task's editors are sorted, its stages
+are ordered by `created_at_ms` then id, and its dependency edges by both stage
+ids. An existing v1 database is migrated to v2
 by the first write command, additively: every v1 row and idempotency receipt
 stays exactly as it was, and a v1 `repo register` receipt still replays byte for
 byte. Reads never migrate: a v0/v1 database is `migration_required` and a v3+
@@ -192,9 +245,16 @@ pretending the database is absent or empty.
   synchronize branch, HEAD or remote drift for existing rows, and a work item is
   create-only in this slice (its `version` column is already 1, but no edit verb
   exists yet).
-* **The work model is partial by design.** Work items exist; tasks, stages and
-  DAG editing are named and frozen in the Phase 2 contract but have no command
-  yet. Their tables are created by schema v2 and stay empty.
+* **The work model is partial by design.** Work items and tasks exist; stage
+  definitions and DAG editing are named and frozen in the Phase 2 contract but
+  have no command yet, so the stage and dependency tables stay empty unless a
+  later slice writes them. There is no `--simple` shortcut and no task
+  title/description edit verb: neither is in this slice's approved scope.
+* **Role metadata is advisory, not access control.** The owner, editor and
+  approver names are recorded responsibilities supplied by the caller. There is
+  no authentication, no account management, no ownership transfer and no
+  independent-review policy, and being the effective approver grants no edit
+  right.
 * **No human-readable output**, no `--json` flag, no environment overrides beyond
   the state-directory rule. JSON plus exit codes are the contract.
 

@@ -21,13 +21,28 @@
 //!                        [--session ID] [--harness ID] [--db-path PATH]
 //! olor work list         [--repository REPOSITORY_ID] [--db-path PATH]
 //! olor work show         <WORK_ITEM_ID> [--db-path PATH]
+//! olor task create       --idempotency-key KEY --actor NAME --work WORK_ITEM_ID
+//!                        --title TITLE [--description TEXT]
+//!                        [--session ID] [--harness ID] [--db-path PATH]
+//! olor task show         <TASK_ID> [--db-path PATH]
+//! olor task editors set  <TASK_ID> --expected-version N
+//!                        [--add ACTOR]... [--remove ACTOR]...
+//!                        --idempotency-key KEY --actor NAME [--db-path PATH]
+//! olor task approver set <TASK_ID> --expected-version N
+//!                        [--approver ACTOR | --clear-approver]
+//!                        --idempotency-key KEY --actor NAME [--db-path PATH]
 //! ```
+//!
+//! `--simple` and `task edit` are deliberately absent: the approved plan keeps
+//! the implicit-stage shortcut in the stage slice, and never asked for a task
+//! title/description edit verb (`docs/phase-2-contract.md` §1, §7).
 //!
 //! `--db-path` is an optional override for every command that uses storage. It
 //! defaults to `$XDG_STATE_HOME/olorin/olorin.sqlite3`, else
 //! `$HOME/.local/state/olorin/olorin.sqlite3`; an empty or relative
 //! `XDG_STATE_HOME` is ignored. Write intent comes from an explicit write verb
-//! (`repo register`, `work create`), never from naming a database path.
+//! (`repo register`, `work create`, `task create`, `task editors set`,
+//! `task approver set`), never from naming a database path.
 //!
 //! Exactly one JSON document is written to stdout per invocation; the process
 //! exit code carries the error class.
@@ -43,14 +58,16 @@ use serde_json::json;
 use crate::discovery;
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
-use crate::ids::{RepositoryId, WorkItemId};
+use crate::ids::{RepositoryId, TaskId, WorkItemId};
 use crate::models::{
-    ActorMetadata, CreateWorkItemRequest, RegisterRepositoryRequest, RepositoryList, WorkItemList,
+    ActorMetadata, CreateTaskRequest, CreateWorkItemRequest, RegisterRepositoryRequest,
+    RepositoryList, SetTaskApproverRequest, SetTaskEditorsRequest, WorkItemList, validate_actor,
     validate_description, validate_title,
 };
 use crate::output::{ErrorDocument, SuccessDocument, render};
 use crate::status;
 use crate::storage::Database;
+use crate::version::Version;
 
 /// Frozen `command` ids used in the JSON envelope.
 pub const COMMAND_STATUS: &str = "status";
@@ -62,6 +79,10 @@ pub const COMMAND_WORKTREE_INSPECT: &str = "worktree.inspect";
 pub const COMMAND_WORK_CREATE: &str = "work.create";
 pub const COMMAND_WORK_LIST: &str = "work.list";
 pub const COMMAND_WORK_SHOW: &str = "work.show";
+pub const COMMAND_TASK_CREATE: &str = "task.create";
+pub const COMMAND_TASK_SHOW: &str = "task.show";
+pub const COMMAND_TASK_EDITORS_SET: &str = "task.editors.set";
+pub const COMMAND_TASK_APPROVER_SET: &str = "task.approver.set";
 
 /// Directory created under the state root for Olorin's own storage.
 const STATE_DIR_NAME: &str = "olorin";
@@ -110,6 +131,11 @@ pub enum Command {
     Work {
         #[command(subcommand)]
         command: WorkCommand,
+    },
+    /// Tasks: create and query a task and manage its role metadata.
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
     },
 }
 
@@ -191,6 +217,108 @@ pub enum WorkCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// Create one task under an existing work item (the write verb).
+    ///
+    /// The acting caller becomes the owner. No stage, claim or acceptance is
+    /// created: an implicit stage belongs to `--simple`, which the stage slice
+    /// adds, and nothing here is ever marked accepted.
+    Create {
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; becomes the task owner.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Existing work item id in canonical text form.
+        #[arg(long, value_name = "WORK_ITEM_ID")]
+        work: String,
+        /// Task title.
+        #[arg(long, value_name = "TITLE")]
+        title: String,
+        /// Optional task description.
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        /// Advisory session recorded with the task.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the task.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Show one task with its stages and dependency edges (read-only).
+    Show {
+        /// Task id in canonical text form.
+        task: String,
+    },
+    /// Role metadata: who besides the owner may edit the task.
+    Editors {
+        #[command(subcommand)]
+        command: TaskEditorsCommand,
+    },
+    /// The explicit default approver of a task.
+    Approver {
+        #[command(subcommand)]
+        command: TaskApproverCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskEditorsCommand {
+    /// Add or remove editors (owner only).
+    ///
+    /// Adding an actor that is already an editor, or removing one that is not,
+    /// changes nothing; an actor in both lists is rejected as ambiguous. An
+    /// identical editor set is a successful no-op with `applied = false`.
+    Set {
+        /// Task id in canonical text form.
+        task: String,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_version: i64,
+        /// Actor to add as an editor; repeatable, order irrelevant.
+        #[arg(long = "add", value_name = "ACTOR")]
+        add: Vec<String>,
+        /// Actor to remove from the editors; repeatable, order irrelevant.
+        #[arg(long = "remove", value_name = "ACTOR")]
+        remove: Vec<String>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the recorded owner.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskApproverCommand {
+    /// Set or clear the explicit default approver (owner only).
+    ///
+    /// Clearing does not leave a task unapprovable: resolution falls back to the
+    /// owner. No acceptance mechanism exists in Phase 2.
+    Set {
+        /// Task id in canonical text form.
+        task: String,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_version: i64,
+        /// Actor who may accept; omitting the pair is `usage`.
+        #[arg(long, value_name = "ACTOR", conflicts_with = "clear_approver")]
+        approver: Option<String>,
+        /// Clear the stored default approver so the owner is the fallback.
+        #[arg(long = "clear-approver")]
+        clear_approver: bool,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the recorded owner.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum WorktreeCommand {
     /// Inspect physical Git facts only; never opens the database (read-only).
     Inspect {
@@ -227,6 +355,16 @@ fn command_id(command: &Command) -> &'static str {
             WorkCommand::Create { .. } => COMMAND_WORK_CREATE,
             WorkCommand::List { .. } => COMMAND_WORK_LIST,
             WorkCommand::Show { .. } => COMMAND_WORK_SHOW,
+        },
+        Command::Task { command } => match command {
+            TaskCommand::Create { .. } => COMMAND_TASK_CREATE,
+            TaskCommand::Show { .. } => COMMAND_TASK_SHOW,
+            TaskCommand::Editors {
+                command: TaskEditorsCommand::Set { .. },
+            } => COMMAND_TASK_EDITORS_SET,
+            TaskCommand::Approver {
+                command: TaskApproverCommand::Set { .. },
+            } => COMMAND_TASK_APPROVER_SET,
         },
         Command::Worktree { command } => match command {
             WorktreeCommand::Inspect { .. } => COMMAND_WORKTREE_INSPECT,
@@ -374,6 +512,133 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 Ok(emit_success(COMMAND_WORK_SHOW, &detail))
             }
         },
+        Command::Task { command } => match command {
+            TaskCommand::Create {
+                idempotency_key,
+                actor,
+                work,
+                title,
+                description,
+                session,
+                harness,
+            } => {
+                let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
+                    OlorError::usage(format!("invalid --idempotency-key: {error}"))
+                })?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+                let work_item_id = WorkItemId::parse(&work).map_err(|error| {
+                    OlorError::usage(format!("invalid --work work item id: {error}"))
+                        .with_detail("id", json!(work))
+                })?;
+                let title = validate_title(&title)?;
+                let description = validate_description(description.as_deref())?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = CreateTaskRequest {
+                    idempotency_key,
+                    actor,
+                    work_item_id,
+                    title,
+                    description,
+                };
+                let outcome = database.create_task(&request)?;
+                Ok(emit_success(COMMAND_TASK_CREATE, &outcome))
+            }
+            TaskCommand::Show { task } => {
+                let task = TaskId::parse(&task).map_err(|error| {
+                    OlorError::usage(format!("invalid task id: {error}"))
+                        .with_detail("id", json!(task))
+                })?;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let database = status::open_read_only_current(&db_path)?;
+                let detail = database.describe_task(task)?;
+                Ok(emit_success(COMMAND_TASK_SHOW, &detail))
+            }
+            TaskCommand::Editors {
+                command:
+                    TaskEditorsCommand::Set {
+                        task,
+                        expected_version,
+                        add,
+                        remove,
+                        idempotency_key,
+                        actor,
+                    },
+            } => {
+                let task_id = TaskId::parse(&task).map_err(|error| {
+                    OlorError::usage(format!("invalid task id: {error}"))
+                        .with_detail("id", json!(task))
+                })?;
+                let expected_version = parse_expected_version(expected_version)?;
+                let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
+                    OlorError::usage(format!("invalid --idempotency-key: {error}"))
+                })?;
+                let actor = ActorMetadata::parse(actor, None, None)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = SetTaskEditorsRequest {
+                    idempotency_key,
+                    actor,
+                    task_id,
+                    add,
+                    remove,
+                    expected_version,
+                };
+                let outcome = database.set_task_editors(&request)?;
+                Ok(emit_success(COMMAND_TASK_EDITORS_SET, &outcome))
+            }
+            TaskCommand::Approver {
+                command:
+                    TaskApproverCommand::Set {
+                        task,
+                        expected_version,
+                        approver,
+                        clear_approver,
+                        idempotency_key,
+                        actor,
+                    },
+            } => {
+                let task_id = TaskId::parse(&task).map_err(|error| {
+                    OlorError::usage(format!("invalid task id: {error}"))
+                        .with_detail("id", json!(task))
+                })?;
+                let expected_version = parse_expected_version(expected_version)?;
+                let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
+                    OlorError::usage(format!("invalid --idempotency-key: {error}"))
+                })?;
+                let actor = ActorMetadata::parse(actor, None, None)?;
+
+                // The verb sets an approver; silence is not a request.
+                let approver = match (approver, clear_approver) {
+                    (Some(value), false) => Some(validate_actor(&value)?),
+                    (None, true) => None,
+                    (None, false) => {
+                        return Err(OlorError::usage(
+                            "one of --approver ACTOR or --clear-approver is required",
+                        ));
+                    }
+                    (Some(_), true) => {
+                        return Err(OlorError::usage(
+                            "--approver and --clear-approver are mutually exclusive",
+                        ));
+                    }
+                };
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = SetTaskApproverRequest {
+                    idempotency_key,
+                    actor,
+                    task_id,
+                    approver,
+                    expected_version,
+                };
+                let outcome = database.set_task_approver(&request)?;
+                Ok(emit_success(COMMAND_TASK_APPROVER_SET, &outcome))
+            }
+        },
         Command::Worktree { command } => match command {
             WorktreeCommand::Inspect { path } => {
                 // No storage is resolved and no database is opened here, even
@@ -421,6 +686,13 @@ fn resolve_db_path(explicit: Option<&Path>) -> Result<PathBuf, OlorError> {
             "pass --db-path <PATH> to choose the database location explicitly",
         )),
     }
+}
+
+/// `--expected-version`, validated as a positive counter.
+fn parse_expected_version(value: i64) -> Result<Version, OlorError> {
+    Version::new(value).map_err(|error| {
+        OlorError::usage(format!("invalid --expected-version: {}", error.message()))
+    })
 }
 
 fn absolute_env_path(name: &str) -> Option<PathBuf> {
