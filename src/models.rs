@@ -497,6 +497,37 @@ pub struct RemoveStageRequest {
     pub expected_stage_version: Version,
 }
 
+/// Request for one explicit `olor stage depends add` call.
+///
+/// An edge is `(stage_id, depends_on_stage_id)`: the stage waits for the
+/// predecessor. Both endpoints must belong to the same task, and the edge
+/// constrains the order regardless of the predecessor's `required` flag. Edge
+/// changes are task-graph edits: they compare and advance **task** version.
+///
+/// Adding an edge that is already stored is `conflict`/`duplicate_dependency`,
+/// never a no-op (`docs/phase-2-contract.md` §10.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddStageDependencyRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub depends_on_stage_id: StageId,
+    pub expected_task_version: Version,
+}
+
+/// Request for one explicit `olor stage depends remove` call.
+///
+/// Same fields and version boundary as [`AddStageDependencyRequest`]. Removing
+/// an edge that is not stored is `not_found`/`dependency_not_found`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveStageDependencyRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub depends_on_stage_id: StageId,
+    pub expected_task_version: Version,
+}
+
 /// Result of a stage mutation.
 ///
 /// `stage = None` after removal. `task_version` is the task version after the

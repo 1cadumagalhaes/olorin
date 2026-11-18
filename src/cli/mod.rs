@@ -45,12 +45,19 @@
 //! olor stage remove <STAGE_ID> --expected-task-version N
 //!                  --expected-stage-version M
 //!                  --idempotency-key KEY --actor NAME [--db-path PATH]
+//! olor stage depends add    <STAGE_ID> --on PREDECESSOR_STAGE_ID
+//!                  --expected-task-version N
+//!                  --idempotency-key KEY --actor NAME [--db-path PATH]
+//! olor stage depends remove <STAGE_ID> --on PREDECESSOR_STAGE_ID
+//!                  --expected-task-version N
+//!                  --idempotency-key KEY --actor NAME [--db-path PATH]
 //! ```
 //!
 //! `task edit` is deliberately absent: the approved plan never asked for a task
-//! title/description edit verb (`docs/phase-2-contract.md` §1, §7). Dependency
-//! editing (`stage depends add/remove`) belongs to the DAG slice; `stage remove`
-//! refuses while any edge is incident and lists the ids to detach.
+//! title/description edit verb (`docs/phase-2-contract.md` §1, §7). `stage
+//! depends add/remove` edits the task-local DAG and compares the task version;
+//! `stage remove` refuses while any edge is incident and lists the ids to
+//! detach.
 //!
 //! `--db-path` is an optional override for every command that uses storage. It
 //! defaults to `$XDG_STATE_HOME/olorin/olorin.sqlite3`, else
@@ -58,7 +65,8 @@
 //! `XDG_STATE_HOME` is ignored. Write intent comes from an explicit write verb
 //! (`repo register`, `work create`, `task create`, `task editors set`,
 //! `task approver set`, `stage add`, `stage edit`, `stage approver set`,
-//! `stage remove`), never from naming a database path.
+//! `stage remove`, `stage depends add`, `stage depends remove`), never from
+//! naming a database path.
 //!
 //! Exactly one JSON document is written to stdout per invocation; the process
 //! exit code carries the error class.
@@ -76,8 +84,9 @@ use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
 use crate::ids::{RepositoryId, StageId, TaskId, WorkItemId};
 use crate::models::{
-    ActorMetadata, AddStageRequest, CreateTaskRequest, CreateWorkItemRequest, EditStageRequest,
-    RegisterRepositoryRequest, RemoveStageRequest, RepositoryList, SetTaskApproverRequest,
+    ActorMetadata, AddStageDependencyRequest, AddStageRequest, CreateTaskRequest,
+    CreateWorkItemRequest, EditStageRequest, RegisterRepositoryRequest,
+    RemoveStageDependencyRequest, RemoveStageRequest, RepositoryList, SetTaskApproverRequest,
     SetTaskEditorsRequest, StageApproverRequest, WorkItemList, validate_actor,
     validate_description, validate_title,
 };
@@ -105,6 +114,8 @@ pub const COMMAND_STAGE_SHOW: &str = "stage.show";
 pub const COMMAND_STAGE_EDIT: &str = "stage.edit";
 pub const COMMAND_STAGE_APPROVER_SET: &str = "stage.approver.set";
 pub const COMMAND_STAGE_REMOVE: &str = "stage.remove";
+pub const COMMAND_STAGE_DEPENDS_ADD: &str = "stage.depends.add";
+pub const COMMAND_STAGE_DEPENDS_REMOVE: &str = "stage.depends.remove";
 
 /// Directory created under the state root for Olorin's own storage.
 const STATE_DIR_NAME: &str = "olorin";
@@ -159,7 +170,7 @@ pub enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
-    /// Stages: local definitions and approver overrides of a task graph.
+    /// Stages: local definitions, approver overrides and the task DAG.
     Stage {
         #[command(subcommand)]
         command: StageCommand,
@@ -422,6 +433,11 @@ pub enum StageCommand {
         #[command(subcommand)]
         command: StageApproverCommand,
     },
+    /// Explicit dependency edges of one stage (owner or editor).
+    Depends {
+        #[command(subcommand)]
+        command: StageDependsCommand,
+    },
     /// Remove one stage (owner or editor), refusing while edges are incident.
     Remove {
         /// Stage id in canonical text form.
@@ -463,6 +479,51 @@ pub enum StageApproverCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the recorded owner.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StageDependsCommand {
+    /// Record `STAGE depends on PREDECESSOR` in the task's graph.
+    ///
+    /// A task-graph edit: advances the task version. Both stages must belong to
+    /// the same task, duplicates and cycles are refused, and the edge blocks
+    /// later execution regardless of the predecessor's optional flag.
+    Add {
+        /// Stage that waits (the dependent side of the edge).
+        stage: String,
+        /// Predecessor stage it waits for.
+        #[arg(long = "on", value_name = "PREDECESSOR_STAGE_ID")]
+        on: String,
+        /// Task version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_task_version: i64,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the owner or an editor.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+    },
+    /// Remove `STAGE depends on PREDECESSOR` from the task's graph.
+    ///
+    /// A task-graph edit: advances the task version. Removing an edge that is
+    /// not stored is `not_found`; it is never a no-op.
+    Remove {
+        /// Stage that waits (the dependent side of the edge).
+        stage: String,
+        /// Predecessor stage of the edge to remove.
+        #[arg(long = "on", value_name = "PREDECESSOR_STAGE_ID")]
+        on: String,
+        /// Task version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_task_version: i64,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the owner or an editor.
         #[arg(long, value_name = "NAME")]
         actor: String,
     },
@@ -523,6 +584,10 @@ fn command_id(command: &Command) -> &'static str {
             StageCommand::Approver {
                 command: StageApproverCommand::Set { .. },
             } => COMMAND_STAGE_APPROVER_SET,
+            StageCommand::Depends { command } => match command {
+                StageDependsCommand::Add { .. } => COMMAND_STAGE_DEPENDS_ADD,
+                StageDependsCommand::Remove { .. } => COMMAND_STAGE_DEPENDS_REMOVE,
+            },
             StageCommand::Remove { .. } => COMMAND_STAGE_REMOVE,
         },
         Command::Worktree { command } => match command {
@@ -944,6 +1009,72 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let outcome = database.set_stage_approver(&request)?;
                 Ok(emit_success(COMMAND_STAGE_APPROVER_SET, &outcome))
             }
+            StageCommand::Depends { command } => match command {
+                StageDependsCommand::Add {
+                    stage,
+                    on,
+                    expected_task_version,
+                    idempotency_key,
+                    actor,
+                } => {
+                    let (
+                        stage_id,
+                        depends_on_stage_id,
+                        expected_task_version,
+                        idempotency_key,
+                        actor,
+                    ) = parse_edge_mutation(
+                        &stage,
+                        &on,
+                        expected_task_version,
+                        idempotency_key,
+                        actor,
+                    )?;
+                    let db_path = resolve_db_path(db_path.as_deref())?;
+                    let mut database = Database::open_read_write(&db_path)?;
+                    let request = AddStageDependencyRequest {
+                        idempotency_key,
+                        actor,
+                        stage_id,
+                        depends_on_stage_id,
+                        expected_task_version,
+                    };
+                    let outcome = database.add_stage_dependency(&request)?;
+                    Ok(emit_success(COMMAND_STAGE_DEPENDS_ADD, &outcome))
+                }
+                StageDependsCommand::Remove {
+                    stage,
+                    on,
+                    expected_task_version,
+                    idempotency_key,
+                    actor,
+                } => {
+                    let (
+                        stage_id,
+                        depends_on_stage_id,
+                        expected_task_version,
+                        idempotency_key,
+                        actor,
+                    ) = parse_edge_mutation(
+                        &stage,
+                        &on,
+                        expected_task_version,
+                        idempotency_key,
+                        actor,
+                    )?;
+                    let db_path = resolve_db_path(db_path.as_deref())?;
+                    let mut database = Database::open_read_write(&db_path)?;
+                    let request = RemoveStageDependencyRequest {
+                        idempotency_key,
+                        actor,
+                        stage_id,
+                        depends_on_stage_id,
+                        expected_task_version,
+                    };
+                    let outcome = database.remove_stage_dependency(&request)?;
+                    Ok(emit_success(COMMAND_STAGE_DEPENDS_REMOVE, &outcome))
+                }
+            },
             StageCommand::Remove {
                 stage,
                 expected_task_version,
@@ -994,6 +1125,35 @@ fn parse_stage_id(text: &str) -> Result<StageId, OlorError> {
     StageId::parse(text).map_err(|error| {
         OlorError::usage(format!("invalid stage id: {error}")).with_detail("id", json!(text))
     })
+}
+
+/// Shared parsing of the two `stage depends` verbs.
+///
+/// Both take the same positional stage, `--on` predecessor and expected task
+/// version; only the operation differs, so the validation lives once.
+fn parse_edge_mutation(
+    stage: &str,
+    on: &str,
+    expected_task_version: i64,
+    idempotency_key: String,
+    actor: String,
+) -> Result<(StageId, StageId, Version, IdempotencyKey, ActorMetadata), OlorError> {
+    let stage_id = parse_stage_id(stage)?;
+    let depends_on_stage_id = StageId::parse(on).map_err(|error| {
+        OlorError::usage(format!("invalid --on predecessor stage id: {error}"))
+            .with_detail("id", json!(on))
+    })?;
+    let expected_task_version = parse_expected_version(expected_task_version)?;
+    let idempotency_key = IdempotencyKey::parse(&idempotency_key)
+        .map_err(|error| OlorError::usage(format!("invalid --idempotency-key: {error}")))?;
+    let actor = ActorMetadata::parse(actor, None, None)?;
+    Ok((
+        stage_id,
+        depends_on_stage_id,
+        expected_task_version,
+        idempotency_key,
+        actor,
+    ))
 }
 
 /// `--required`/`--optional` as a tri-state.

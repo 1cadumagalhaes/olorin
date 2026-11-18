@@ -47,6 +47,7 @@
 
 mod codec;
 mod conn;
+mod dag;
 mod schema;
 mod stage;
 mod task;

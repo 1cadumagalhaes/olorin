@@ -639,11 +639,11 @@ fn load_stage_and_task(
     Ok((current, owner))
 }
 
-fn task_not_found(task: TaskId) -> OlorError {
+pub(super) fn task_not_found(task: TaskId) -> OlorError {
     OlorError::not_found(TaskId::ENTITY, task)
 }
 
-fn stage_not_found(stage: StageId) -> OlorError {
+pub(super) fn stage_not_found(stage: StageId) -> OlorError {
     OlorError::not_found(StageId::ENTITY, stage).with_detail("reason", json!("unknown_stage"))
 }
 
@@ -651,7 +651,7 @@ fn stage_not_found(stage: StageId) -> OlorError {
 ///
 /// The effective approver is deliberately not consulted: holding the approver
 /// responsibility grants no edit right (`docs/phase-2-contract.md` §11).
-fn require_editor(actor: &ActorMetadata, task: &TaskRecord) -> Result<(), OlorError> {
+pub(super) fn require_editor(actor: &ActorMetadata, task: &TaskRecord) -> Result<(), OlorError> {
     let role = roles::task_role(&actor.actor, &task.owner, &task.editors);
     if roles::may_edit(role) {
         return Ok(());

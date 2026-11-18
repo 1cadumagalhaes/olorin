@@ -4,7 +4,7 @@ Durable, repository-aware execution state for coding agents. Olorin stores facts
 validates operations and reports state; it never runs agents, never chooses the
 next step, and never mutates state from a read.
 
-## Status: Foundation and Phase 2 work items, tasks and stages implemented
+## Status: Foundation and the Phase 2 core work model implemented
 
 The Foundation milestone is implemented on top of the frozen contract in
 [`docs/implementation-contract.md`](docs/implementation-contract.md): shared
@@ -31,17 +31,26 @@ dependency edge is incident, listing the ids to detach), `stage approver set`
 `task create --simple` (exactly one required stage derived from the task, in the
 same SQLite transaction and receipt). Stage definitions advance the stage's own
 `version` and `definition_revision`; adding or removing a stage advances the
-task version. Dependency edges are read-only in this slice: fixtures write them,
-commands do not.
+task version.
 
-Not implemented, and deliberately not faked: DAG editing (`stage depends
-add/remove`), a task title/description edit verb, claims, attempts, reviews,
-findings, evidence, execution verbs, human-readable output and packaging.
-`status` reports `workflow.implemented = false` and no invented counts, and no
-command marks a task accepted.
+Phase 2 slice 4 adds the dependency graph: `stage depends add` / `stage depends
+remove` over a pure `dag` module (no SQL, no I/O) that rejects self-edges,
+duplicates, cross-task endpoints and cycles and reports one deterministic cycle
+witness. An edge is a task-graph edit: it advances the task version, both
+endpoints must belong to that task (enforced again by the schema's composite
+foreign key), the whole graph is revalidated inside the same `BEGIN IMMEDIATE`
+transaction, and only the owner or an editor may change it. An edge blocks later
+execution regardless of the predecessor's `--optional` flag, and no edge change
+is a no-op.
+
+Not implemented, and deliberately not faked: a task title/description edit verb,
+claims, attempts, reviews, findings, evidence, execution verbs, eligibility
+answers, human-readable output and packaging. `status` reports
+`workflow.implemented = false` and no invented counts, and no command marks a
+task accepted.
 
 The Foundation gates (`fmt`, `clippy` with warnings as errors, the full suite and
-a real CLI smoke) pass with 167 tests and none ignored. The 15 release invariants
+a real CLI smoke) pass with 200 tests and none ignored. The 15 release invariants
 are outside this milestone.
 
 ## Requirements
@@ -101,6 +110,12 @@ olor stage approver set <STAGE_ID> --expected-stage-version N
 olor stage remove <STAGE_ID> --expected-task-version N
                  --expected-stage-version M
                  --idempotency-key KEY --actor NAME [--db-path PATH]
+olor stage depends add    <STAGE_ID> --on PREDECESSOR_STAGE_ID
+                 --expected-task-version N
+                 --idempotency-key KEY --actor NAME [--db-path PATH]
+olor stage depends remove <STAGE_ID> --on PREDECESSOR_STAGE_ID
+                 --expected-task-version N
+                 --idempotency-key KEY --actor NAME [--db-path PATH]
 ```
 
 Output is exactly one JSON document on stdout, with nothing else on stdout and
@@ -115,7 +130,8 @@ for every storage command; without it the state database is
 `XDG_STATE_HOME` is ignored, and if neither variable names an absolute path the
 command fails with `usage` instead of guessing. `repo register`, `work create`,
 `task create`, `task editors set`, `task approver set`, `stage add`,
-`stage edit`, `stage approver set` and `stage remove` are the write commands;
+`stage edit`, `stage approver set`, `stage remove`, `stage depends add` and
+`stage depends remove` are the write commands;
 none binds a worktree to a work item, and a work item never registers or infers
 a repository. `stage add` requires an explicit `--required` or `--optional`;
 omitting both is `usage`, never an implicit default.
@@ -225,6 +241,31 @@ $ olor stage remove stage_01a1ed20-5a7c-7c2b-9d10-8f2a3b4c5d01 \
     --idempotency-key s-remove-1 --actor me --db-path /tmp/state/olorin.sqlite3
 {"schema_version":1,"ok":true,"command":"stage.remove","result":{"stage":null,"task_version":3,"applied":true}}
 
+# `stage depends add` records "S2 waits for S1". It is a graph edit: the task
+# version advances and both stages must belong to that task.
+$ olor stage depends add stage_01a1ecde-edc7-740a-8e39-e16edf539c12 \
+    --on stage_01a1ecde-83bd-7782-89fb-09e16945b374 \
+    --expected-task-version 3 --idempotency-key d-1 --actor me \
+    --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"stage.depends.add","result":{"task":{"id":"task_01a1ecde-83ac-72e6-8e32-453fb6a1137e",…,"version":4},"applied":true}}
+
+# A duplicate is a conflict (exit 4), never a no-op; the reverse edge would
+# close a cycle (exit 5) and returns the loop it found. Neither touches the
+# graph, the version or the receipt table.
+$ olor stage depends add stage_01a1ecde-83bd-7782-89fb-09e16945b374 \
+    --on stage_01a1ecde-edc7-740a-8e39-e16edf539c12 \
+    --expected-task-version 4 --idempotency-key d-2 --actor me \
+    --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":false,"command":"stage.depends.add","error":{"code":"invalid_transition","message":"this dependency edge would close a cycle","details":{"cycle":["stage_01a1ecde-83bd-7782-89fb-09e16945b374","stage_01a1ecde-edc7-740a-8e39-e16edf539c12","stage_01a1ecde-83bd-7782-89fb-09e16945b374"],"reason":"dependency_cycle"},"next_actions":[]}}
+# exit 5
+
+# `stage depends remove` deletes one stored edge; an absent edge is not_found.
+$ olor stage depends remove stage_01a1ecde-edc7-740a-8e39-e16edf539c12 \
+    --on stage_01a1ecde-83bd-7782-89fb-09e16945b374 \
+    --expected-task-version 4 --idempotency-key d-3 --actor me \
+    --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"stage.depends.remove","result":{"task":{"id":"task_01a1ecde-83ac-72e6-8e32-453fb6a1137e",…,"version":5},"applied":true}}
+
 # Only the owner manages role metadata; `applied: false` is a successful no-op.
 $ olor task editors set task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
     --expected-version 1 --add reviewer \
@@ -249,7 +290,9 @@ $ olor task editors set task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
 ordered by `canonical_git_common_dir`. A task's editors are sorted, its stages
 are ordered by `created_at_ms` then id, and its dependency edges by both stage
 ids (`stage show` lists every edge incident to the stage in that same order).
-An existing v1 database is migrated to v2
+The pure graph validator orders ready stages by canonical stage id, so a
+`dependency_cycle` witness is the same loop for the same stored graph. An
+existing v1 database is migrated to v2
 by the first write command, additively: every v1 row and idempotency receipt
 stays exactly as it was, and a v1 `repo register` receipt still replays byte for
 byte. Reads never migrate: a v0/v1 database is `migration_required` and a v3+
@@ -311,12 +354,12 @@ pretending the database is absent or empty.
   synchronize branch, HEAD or remote drift for existing rows, and a work item is
   create-only in this slice (its `version` column is already 1, but no edit verb
   exists yet).
-* **The work model is partial by design.** Work items, tasks and stage
-  definitions exist; DAG editing (`stage depends add/remove`), claims,
-  acceptance and execution do not. The `stage_dependencies` table is read by
-  `task show`, `stage show` and `stage remove` and is written only by the DAG
-  slice; there is no task title/description edit verb, because it is not in the
-  approved scope.
+* **The work model is partial by design.** Work items, tasks, stage definitions
+  and the task-local DAG exist; claims, acceptance, eligibility and execution do
+  not, so an edge constrains a future order that nothing evaluates yet. The
+  `stage_dependencies` table is written only by `stage depends add/remove` and
+  read by `task show`, `stage show` and `stage remove`; there is no task
+  title/description edit verb, because it is not in the approved scope.
 * **Role metadata is advisory, not access control.** The owner, editor and
   approver names are recorded responsibilities supplied by the caller. There is
   no authentication, no account management, no ownership transfer and no

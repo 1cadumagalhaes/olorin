@@ -15,6 +15,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod cli;
+pub mod dag;
 pub mod discovery;
 pub mod error;
 pub mod idempotency;

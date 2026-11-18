@@ -73,7 +73,7 @@ reinterprets them):
 | Microcommit 1 (landed) | work | v2 schema (all Phase 2 tables), shared idempotent mutation runner, `work create`, `work list`, `work show`, migration guarantees, v1 preservation |
 | Microcommit 2 | task | `task create` (normal form), `task show`, `task editors set`, `task approver set`, `src/roles.rs`, `src/storage/task.rs` |
 | Microcommit 3 (landed) | stage | `stage add/show/edit/remove`, `stage approver set`, `task create --simple` and its atomic simple-task composition |
-| Microcommit 4 | dag | `stage depends add/remove`, `src/dag.rs`, cycle/duplicate/cross-task diagnostics |
+| Microcommit 4 (landed) | dag | `stage depends add/remove`, `src/dag.rs`, `src/storage/dag.rs`, cycle/duplicate/cross-task diagnostics |
 
 The v2 DDL in §3 is the **final** DDL of Phase 2 and is written by microcommit 1
 only. A later slice that wants a different shape adds migration v3; it never
@@ -731,6 +731,74 @@ validated as a whole under the write lock, in the same transaction as the versio
 advance. Evaluation of eligibility waits for execution in Phase 3; an explicit
 edge blocks **regardless** of the predecessor's `required` flag, and nothing in
 Phase 2 claims otherwise.
+
+**Implemented wire output (microcommit 4).**
+
+* both verbs return the frozen `TaskEditOutcome` (`task`, `applied`; the
+  response carries no separate `task_version`, so the advanced `task.version`
+  is the reported version) and both advance **only** the task version; stage
+  versions and `definition_revision` are never touched by an edge. `applied` is
+  always `true` on success, because **no edge mutation is a no-op** (§10.4):
+  a stored edge is `conflict`/`duplicate_dependency`, an absent one is
+  `not_found`/`dependency_not_found`;
+* canonical request bytes are `operation` (`stage.depends.add` /
+  `stage.depends.remove`), the validated actor, both endpoint ids in canonical
+  text form, and `expected_task_version` — fixed order, no generated values
+  (§10.3). The order of the checks inside the transaction is receipt →
+  authorization → version → domain, so a caller without authority learns no
+  version and a refused edit writes no receipt;
+* `stage depends add` loads the dependent stage, then its task, then the
+  predecessor. An id nothing knows is `not_found`/`unknown_stage` (with
+  `details.stage_id`); an existing stage of another task is
+  `not_found`/`stage_not_in_task` with `details.stage_id` (the foreign
+  endpoint) and `details.task_id` (the task whose graph was being edited). The
+  composite foreign key in §3.1 rejects the same row independently;
+* the task's stage ids and stored edge pairs are read in two `task_id`-scoped
+  statements and never one per row; the proposed edge is appended in memory and
+  the **whole** graph is validated before any write. `EXPLAIN QUERY PLAN`
+  evidence: the stage-id read searches the `UNIQUE (task_id, id)` key and the
+  edge read searches `stage_dependencies_predecessor` with `task_id = ?`, both
+  without a table scan; no `ORDER BY` is requested for the edge read because
+  validation is order-independent and the sort would only cost a temporary
+  b-tree;
+* `DagError` mapping: `SelfDependency` → `usage`, `details.reason =
+  "self_dependency"`, `details.stage_id`; `DuplicateDependency` → `conflict`,
+  `details.reason = "duplicate_dependency"`, `details.stage_id`,
+  `details.depends_on_stage_id`; `UnknownStage` → `not_found`/`unknown_stage`
+  (unreachable after the endpoint loads; kept as the safety net); `Cycle` →
+  `invalid_transition`, `details.reason = "dependency_cycle"`, `details.cycle`
+  listing the closed path in real edge direction, first element repeated last.
+  The witness is deterministic: it starts at the smallest stuck stage and takes
+  the smallest stuck predecessor, so it is independent of input edge order;
+* `stage depends remove` refuses a self pair with the same `usage`,
+  `self_dependency` answer instead of trying to delete a row the DDL forbids
+  (`CHECK (stage_id <> depends_on_stage_id)`), then deletes exactly
+  `(task_id, stage_id, depends_on_stage_id)`. Zero affected rows — an absent
+  edge, an unknown predecessor or a predecessor of another task — is
+  `not_found`/`dependency_not_found` with `details.stage_id` and
+  `details.depends_on_stage_id`. This asymmetry with `add` is deliberate: no
+  such edge can be stored, so "the edge is not there" is the truthful answer,
+  while `add` can and does distinguish the foreign endpoint;
+* after the delete the stored graph is revalidated in the same transaction
+  (§10.1). Removing an edge cannot create a loop, so a failure there means the
+  stored graph was already corrupt and is reported as
+  `invalid_persisted_data` (`details.task_id`, `details.dag_error`), never as
+  the caller's mistake;
+* a failed version advance (counter exhaustion) is `internal`; the whole edge
+  mutation, including the row it already wrote or deleted, rolls back with it,
+  and no receipt is stored;
+* owner and editors edit the graph (`actor_not_owner_or_editor`, exit 5); the
+  effective approver alone never may, and being an editor does not imply role
+  management. Every check re-reads the rows inside `BEGIN IMMEDIATE`, so a
+  caller removed from the editor list between requests is refused before any
+  version is disclosed.
+
+**Contract note recorded by this slice.** §9 freezes exactly four `DagError`
+variants and none of them names a duplicate *vertex*, while a topological order
+is a permutation of the distinct stages. `validate` therefore **collapses**
+repeated ids in `stage_ids` instead of inventing a fifth public error; no
+storage path can produce a repeated stage, so this is only reachable from direct
+callers of the pure function.
 
 ## 10. Versions, concurrency and no-ops
 
