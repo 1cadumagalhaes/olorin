@@ -4,7 +4,7 @@ Durable, repository-aware execution state for coding agents. Olorin stores facts
 validates operations and reports state; it never runs agents, never chooses the
 next step, and never mutates state from a read.
 
-## Status: Foundation and Phase 2 work items and tasks implemented
+## Status: Foundation and Phase 2 work items, tasks and stages implemented
 
 The Foundation milestone is implemented on top of the frozen contract in
 [`docs/implementation-contract.md`](docs/implementation-contract.md): shared
@@ -23,17 +23,25 @@ Phase 2 slice 2 adds tasks: `task create` (the caller becomes the owner),
 snapshot), `task editors set` and `task approver set` (owner-only role metadata,
 versioned, with successful no-ops), a pure `roles` module for the
 owner/editor/reader decision and the approver fallback, and typed `task_` ids.
-Schema v2 also freezes the Phase 2 stage and dependency tables; the task slice
-only reads them.
 
-Not implemented, and deliberately not faked: stage verbs, DAG editing,
-`task create --simple`, a task title/description edit verb, claims, attempts,
-reviews, findings, evidence, execution verbs, human-readable output and
-packaging. `status` reports `workflow.implemented = false` and no invented
-counts, and no command marks a task accepted.
+Phase 2 slice 3 adds stages: `stage add/show/edit` and `stage remove` (owner or
+editor, with independent local versions; removal is refused while any
+dependency edge is incident, listing the ids to detach), `stage approver set`
+(owner only, because the approver is role metadata), and
+`task create --simple` (exactly one required stage derived from the task, in the
+same SQLite transaction and receipt). Stage definitions advance the stage's own
+`version` and `definition_revision`; adding or removing a stage advances the
+task version. Dependency edges are read-only in this slice: fixtures write them,
+commands do not.
+
+Not implemented, and deliberately not faked: DAG editing (`stage depends
+add/remove`), a task title/description edit verb, claims, attempts, reviews,
+findings, evidence, execution verbs, human-readable output and packaging.
+`status` reports `workflow.implemented = false` and no invented counts, and no
+command marks a task accepted.
 
 The Foundation gates (`fmt`, `clippy` with warnings as errors, the full suite and
-a real CLI smoke) pass with 146 tests and none ignored. The 15 release invariants
+a real CLI smoke) pass with 167 tests and none ignored. The 15 release invariants
 are outside this milestone.
 
 ## Requirements
@@ -70,7 +78,7 @@ olor work create       --idempotency-key KEY --actor NAME --title TITLE
 olor work list         [--repository REPOSITORY_ID] [--db-path PATH]
 olor work show         <WORK_ITEM_ID> [--db-path PATH]
 olor task create       --idempotency-key KEY --actor NAME --work WORK_ITEM_ID
-                       --title TITLE [--description TEXT]
+                       --title TITLE [--description TEXT] [--simple]
                        [--session ID] [--harness ID] [--db-path PATH]
 olor task show         <TASK_ID> [--db-path PATH]
 olor task editors set  <TASK_ID> --expected-version N
@@ -79,6 +87,20 @@ olor task editors set  <TASK_ID> --expected-version N
 olor task approver set <TASK_ID> --expected-version N
                        [--approver ACTOR | --clear-approver]
                        --idempotency-key KEY --actor NAME [--db-path PATH]
+olor stage add   --task TASK_ID --title TITLE [--description TEXT]
+                 [--required | --optional] --expected-task-version N
+                 --idempotency-key KEY --actor NAME [--db-path PATH]
+olor stage show  <STAGE_ID> [--db-path PATH]
+olor stage edit  <STAGE_ID> --expected-stage-version N
+                 [--title TITLE] [--description TEXT | --clear-description]
+                 [--required | --optional]
+                 --idempotency-key KEY --actor NAME [--db-path PATH]
+olor stage approver set <STAGE_ID> --expected-stage-version N
+                 [--approver ACTOR | --clear-approver]
+                 --idempotency-key KEY --actor NAME [--db-path PATH]
+olor stage remove <STAGE_ID> --expected-task-version N
+                 --expected-stage-version M
+                 --idempotency-key KEY --actor NAME [--db-path PATH]
 ```
 
 Output is exactly one JSON document on stdout, with nothing else on stdout and
@@ -92,9 +114,11 @@ for every storage command; without it the state database is
 `$HOME/.local/state/olorin/olorin.sqlite3`. An empty or relative
 `XDG_STATE_HOME` is ignored, and if neither variable names an absolute path the
 command fails with `usage` instead of guessing. `repo register`, `work create`,
-`task create`, `task editors set` and `task approver set` are the write
-commands; none binds a worktree to a work item, and a work item never registers
-or infers a repository.
+`task create`, `task editors set`, `task approver set`, `stage add`,
+`stage edit`, `stage approver set` and `stage remove` are the write commands;
+none binds a worktree to a work item, and a work item never registers or infers
+a repository. `stage add` requires an explicit `--required` or `--optional`;
+omitting both is `usage`, never an implicit default.
 
 ## Using it
 
@@ -160,6 +184,47 @@ $ olor task show task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
     --db-path /tmp/state/olorin.sqlite3
 {"schema_version":1,"ok":true,"command":"task.show","result":{"task":{…},"stages":[],"dependencies":[]}}
 
+# `--simple` creates the task and exactly one required stage, derived from the
+# task title and description, in one transaction and under one receipt.
+$ olor task create --idempotency-key t-2 --actor me \
+    --work work_01a1ecb2-4a55-7c3e-9a10-6b3f8c2d1e47 \
+    --title "Simple task" --simple --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"task.create","result":{"task":{…,"version":1},"stages":[{"id":"stage_01a1ed10-3f6e-7b1c-9a20-7c4d9e1f0a11","task_id":"task_01a1ed10-1c2f-7d3a-8b90-5e6f7a8b9c01","title":"Simple task","description":null,"required":true,"approver":null,"definition_revision":1,"version":1,"created_at_ms":1794975000000}]}}
+# Repeating the command returns the same document; repeating it without
+# `--simple` is a conflict (exit 4), because the request bytes differ.
+
+# A stage is a local definition with its own version and definition revision.
+# `stage add` is a graph edit: it advances the task version (1 -> 2).
+$ olor stage add --task task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
+    --title "Implement" --required --expected-task-version 1 \
+    --idempotency-key s-1 --actor me --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"stage.add","result":{"stage":{"id":"stage_01a1ed20-5a7c-7c2b-9d10-8f2a3b4c5d01","task_id":"task_01a1ecd4-ebbf-724a-bb0a-589be7584c77","title":"Implement","description":null,"required":true,"approver":null,"definition_revision":1,"version":1,"created_at_ms":1794975100000},"task_version":2,"applied":true}}
+
+# `stage edit` and `stage approver set` advance only the stage version; other
+# stages and the task version are untouched.
+$ olor stage edit stage_01a1ed20-5a7c-7c2b-9d10-8f2a3b4c5d01 \
+    --expected-stage-version 1 --title "Implement, renamed" --optional \
+    --idempotency-key s-edit-1 --actor me --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"stage.edit","result":{"stage":{…,"required":false,"version":2,"definition_revision":2},"task_version":2,"applied":true}}
+
+$ olor stage approver set stage_01a1ed20-5a7c-7c2b-9d10-8f2a3b4c5d01 \
+    --expected-stage-version 2 --approver reviewer \
+    --idempotency-key s-approver-1 --actor me --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"stage.approver.set","result":{"stage":{…,"approver":"reviewer","version":3,"definition_revision":2},"task_version":2,"applied":true}}
+
+# `stage show` prints the stage, every edge incident to it (id order) and who is
+# the effective approver right now (stage override, then task default, owner).
+$ olor stage show stage_01a1ed20-5a7c-7c2b-9d10-8f2a3b4c5d01 \
+    --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"stage.show","result":{"stage":{…,"approver":"reviewer"},"dependencies":[],"effective_approver":"reviewer"}}
+
+# Removing a stage needs both versions and zero incident edges; it never edits
+# another stage's dependencies for you.
+$ olor stage remove stage_01a1ed20-5a7c-7c2b-9d10-8f2a3b4c5d01 \
+    --expected-task-version 2 --expected-stage-version 3 \
+    --idempotency-key s-remove-1 --actor me --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"stage.remove","result":{"stage":null,"task_version":3,"applied":true}}
+
 # Only the owner manages role metadata; `applied: false` is a successful no-op.
 $ olor task editors set task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
     --expected-version 1 --add reviewer \
@@ -183,7 +248,8 @@ $ olor task editors set task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
 `work list` orders by `created_at_ms` then id; a work item's repositories are
 ordered by `canonical_git_common_dir`. A task's editors are sorted, its stages
 are ordered by `created_at_ms` then id, and its dependency edges by both stage
-ids. An existing v1 database is migrated to v2
+ids (`stage show` lists every edge incident to the stage in that same order).
+An existing v1 database is migrated to v2
 by the first write command, additively: every v1 row and idempotency receipt
 stays exactly as it was, and a v1 `repo register` receipt still replays byte for
 byte. Reads never migrate: a v0/v1 database is `migration_required` and a v3+
@@ -245,11 +311,12 @@ pretending the database is absent or empty.
   synchronize branch, HEAD or remote drift for existing rows, and a work item is
   create-only in this slice (its `version` column is already 1, but no edit verb
   exists yet).
-* **The work model is partial by design.** Work items and tasks exist; stage
-  definitions and DAG editing are named and frozen in the Phase 2 contract but
-  have no command yet, so the stage and dependency tables stay empty unless a
-  later slice writes them. There is no `--simple` shortcut and no task
-  title/description edit verb: neither is in this slice's approved scope.
+* **The work model is partial by design.** Work items, tasks and stage
+  definitions exist; DAG editing (`stage depends add/remove`), claims,
+  acceptance and execution do not. The `stage_dependencies` table is read by
+  `task show`, `stage show` and `stage remove` and is written only by the DAG
+  slice; there is no task title/description edit verb, because it is not in the
+  approved scope.
 * **Role metadata is advisory, not access control.** The owner, editor and
   approver names are recorded responsibilities supplied by the caller. There is
   no authentication, no account management, no ownership transfer and no

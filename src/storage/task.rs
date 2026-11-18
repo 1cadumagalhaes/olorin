@@ -93,6 +93,14 @@ struct CanonicalCreateTaskRequest<'a> {
     work_item_id: &'a str,
     title: &'a str,
     description: Option<&'a str>,
+    // Appended only for `--simple`, so a normal request keeps the exact bytes
+    // (and therefore the receipts) it shipped with before this slice.
+    #[serde(skip_serializing_if = "is_false")]
+    simple: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Serialize)]
@@ -138,6 +146,7 @@ impl Database {
             request.work_item_id,
             &title,
             description.as_deref(),
+            request.simple,
         )?;
 
         let outcome = self.mutate_idempotent(
@@ -166,8 +175,20 @@ impl Database {
                 };
                 insert_task(conn, db_path, &task, &actor)?;
 
+                // `--simple` adds exactly one required stage, derived from the
+                // task, in this same transaction and under this same receipt.
+                // A failure here rolls the task row back with it.
+                let stages = if request.simple {
+                    vec![super::stage::insert_implicit_stage(
+                        conn, db_path, &task, &actor,
+                    )?]
+                } else {
+                    Vec::new()
+                };
+
                 Ok(CreateTaskOutcome {
                     task,
+                    stages,
                     replayed: false,
                 })
             },
@@ -370,6 +391,7 @@ fn canonical_create_task_bytes(
     work_item_id: WorkItemId,
     title: &str,
     description: Option<&str>,
+    simple: bool,
 ) -> Result<Vec<u8>, OlorError> {
     let work_item_text = work_item_id.to_string();
     let canonical = CanonicalCreateTaskRequest {
@@ -378,6 +400,7 @@ fn canonical_create_task_bytes(
         work_item_id: &work_item_text,
         title,
         description,
+        simple,
     };
     serde_json::to_vec(&canonical).map_err(|error| {
         OlorError::internal(format!(
@@ -501,7 +524,7 @@ pub(super) fn require_expected_version(
     )
 }
 
-fn next_version(version: Version) -> Result<Version, OlorError> {
+pub(super) fn next_version(version: Version) -> Result<Version, OlorError> {
     version
         .checked_next()
         .map_err(|error| OlorError::internal(format!("task version cannot advance: {error}")))
@@ -643,7 +666,7 @@ fn delete_editor(
         .map_err(|error| super::conn::sql_failure(db_path, "delete a task editor", error))
 }
 
-fn set_task_version(
+pub(super) fn set_task_version(
     conn: &Connection,
     db_path: &Path,
     task: TaskId,

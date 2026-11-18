@@ -72,7 +72,7 @@ reinterprets them):
 |---|---|---|
 | Microcommit 1 (landed) | work | v2 schema (all Phase 2 tables), shared idempotent mutation runner, `work create`, `work list`, `work show`, migration guarantees, v1 preservation |
 | Microcommit 2 | task | `task create` (normal form), `task show`, `task editors set`, `task approver set`, `src/roles.rs`, `src/storage/task.rs` |
-| Microcommit 3 | stage | `stage add/show/edit/remove`, `stage approver set`, `task create --simple` and its atomic simple-task composition |
+| Microcommit 3 (landed) | stage | `stage add/show/edit/remove`, `stage approver set`, `task create --simple` and its atomic simple-task composition |
 | Microcommit 4 | dag | `stage depends add/remove`, `src/dag.rs`, cycle/duplicate/cross-task diagnostics |
 
 The v2 DDL in §3 is the **final** DDL of Phase 2 and is written by microcommit 1
@@ -357,10 +357,8 @@ olor stage depends remove <STAGE_ID> --on PREDECESSOR_STAGE_ID
                                               → "stage.depends.remove" (slice 4)
 ```
 
-`task create --simple` lands with the stage slice (microcommit 3): the task
-slice must not expose a flag whose behaviour is not implemented, so the flag is
-absent there. There is no `task edit` verb in Phase 2 (see the sequencing
-revision above).
+`task create --simple` landed with the stage slice (microcommit 3). There is no
+`task edit` verb in Phase 2 (see the sequencing revision above).
 
 `--required`/`--optional` are a mutually exclusive pair; omitting either on
 `stage add` is `usage` (no implicit default). On `stage edit` omitting both means
@@ -553,6 +551,19 @@ created and nothing is marked accepted. When it lands, `CreateTaskRequest` gains
 `simple: bool` and `CreateTaskOutcome` gains `stages: Vec<StageRecord>` — an
 additive DTO change, recorded here before it is written.
 
+**Implemented encoding (microcommit 3).** The additive fields are
+wire-compatible in both directions:
+
+* canonical bytes append `"simple":true` **only** when the flag is set; a
+  `simple = false` request serializes to exactly the bytes the task slice
+  shipped, so a receipt stored at `4f9f7bf` still replays with the same key;
+* `CreateTaskOutcome.stages` is omitted from JSON when empty and defaults to
+  `[]` when decoding, so an old stored response decodes and re-serializes to its
+  original bytes (no `stages` key);
+* storing `simple = false` and replaying with `simple = true` (or the reverse)
+  is an idempotency conflict in both directions, because the request bytes
+  differ.
+
 Editor changes are set semantics: the resulting editor set is
 `((stored ∪ add) \ remove)`, minus the owner, which is never stored as an
 editor. Adding an actor already present, removing an absent one, or naming the
@@ -629,6 +640,37 @@ impl Database {
 
 `StageEditOutcome { stage: Option<StageRecord>, task_version: Version, applied: bool, #[serde(skip)] replayed: bool }`
 (`stage = None` after removal). `StageDetail { stage: StageRecord, dependencies: Vec<StageDependency> }`.
+
+**Implemented wire output (microcommit 3).**
+
+* every stage mutation returns `stage`, `task_version` and `applied`;
+  `stage add` and `stage remove` advance `task_version`, local edits report the
+  unchanged task version;
+* `stage add`, `stage edit` and `stage remove` require the owner or an editor
+  (`actor_not_owner_or_editor`); `stage approver set` requires the owner
+  (`actor_not_owner`), because the approver override is role metadata and an
+  editor must not appoint its own reviewer;
+* `stage show` returns `stage`, `dependencies` and `effective_approver`:
+  `dependencies` holds **every** stored edge with the stage on either endpoint
+  (`stage_id` or `depends_on_stage_id`), ordered by `stage_id` then
+  `depends_on_stage_id`, read in one snapshot with two indexed statements
+  (primary key for outgoing edges, the predecessor index for incoming ones). A
+  stage with no incident edge prints `[]`. `effective_approver` is resolved at
+  read time as stage override → task default → owner (§11); it is additive to
+  the frozen `StageDetail` shape, is never stored, and grants no edit right;
+* `stage remove` refuses with `conflict`, `details.reason =
+  "stage_has_dependencies"`, `details.stage_id`, and sorted
+  `details.dependent_stage_ids` (stages whose `depends_on_stage_id` is this
+  stage) and `details.predecessor_stage_ids` (stages this stage depends on).
+  Nothing is deleted and no edge is edited;
+* version conflicts carry `details.reason = "stale_version"`, `details.entity`
+  (`"task"` or `"stage"`), `details.id`, `details.expected_version` and
+  `details.current_version`;
+* an unknown stage is `not_found`, `details.reason = "unknown_stage"`.
+* `stage edit` rejects `description` together with `clear_description` as
+  `usage` (`details.field = "description"`); at the CLI, `--description` and
+  `--clear-description`, and `--required`/`--optional`, are clap conflicts, and
+  `stage add` with neither required flag is `usage`.
 
 Semantics:
 

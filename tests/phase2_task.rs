@@ -181,6 +181,7 @@ fn task_request(
         work_item_id: work_item,
         title: title.to_owned(),
         description: description.map(str::to_owned),
+        simple: false,
     }
 }
 
@@ -1308,7 +1309,7 @@ fn the_binary_creates_shows_and_manages_roles_with_frozen_exit_codes() {
 fn the_binary_refuses_unknown_ids_and_the_verbs_of_later_slices() {
     let sandbox = Sandbox::new("errors");
     let db = sandbox.db_path();
-    let (task_id, work_id) = seeded_task(&sandbox);
+    let (task_id, _) = seeded_task(&sandbox);
 
     // Unknown work item: exit 3, structured reason, no task created.
     let unknown_work = WorkItemId::generate().to_string();
@@ -1355,25 +1356,8 @@ fn the_binary_refuses_unknown_ids_and_the_verbs_of_later_slices() {
     assert_eq!(run.json()["error"]["details"]["reason"], json!("missing"));
     assert!(!missing.exists());
 
-    // `--simple` and `task edit` belong to other slices and are absent.
-    let simple = sandbox.run(&[
-        "task",
-        "create",
-        "--idempotency-key",
-        "t-simple",
-        "--actor",
-        "owner-1",
-        "--work",
-        &work_id,
-        "--title",
-        "Simple",
-        "--simple",
-        "--db-path",
-        text(&db),
-    ]);
-    assert_eq!(simple.exit, 2, "{}", simple.stdout);
-    assert_eq!(simple.json()["error"]["code"], json!("usage"));
-
+    // `task edit` belongs to no Phase 2 slice and stays absent. `--simple`
+    // moves to the stage slice, whose own suite proves it.
     let edit = sandbox.run(&[
         "task",
         "edit",
@@ -1391,7 +1375,7 @@ fn the_binary_refuses_unknown_ids_and_the_verbs_of_later_slices() {
     ]);
     assert_eq!(edit.exit, 2, "{}", edit.stdout);
 
-    // Nothing was created for either attempt.
+    // Nothing was created for the refused attempt.
     let shown = sandbox.run(&["task", "show", &task_id, "--db-path", text(&db)]);
     assert_eq!(shown.exit, 0);
     assert_eq!(

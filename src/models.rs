@@ -371,9 +371,11 @@ pub struct StageDependency {
 /// Request for one explicit `olor task create` call.
 ///
 /// The caller of creation becomes the owner; nothing about acceptance, claims or
-/// execution is created. The approved plan keeps `--simple` (one implicit
-/// required stage in the same transaction) in the stage slice, so this request
-/// has no such flag yet: an unimplemented flag would be a stub, not a contract.
+/// execution is created. `simple` is the stage-slice shortcut: exactly one
+/// required stage, derived from the task's title and description, in the same
+/// SQLite transaction and under the same receipt. The flag is additive and
+/// defaults to `false`, so a normal request keeps the canonical bytes and wire
+/// JSON it shipped with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateTaskRequest {
     pub idempotency_key: IdempotencyKey,
@@ -381,12 +383,19 @@ pub struct CreateTaskRequest {
     pub work_item_id: WorkItemId,
     pub title: String,
     pub description: Option<String>,
+    #[serde(default)]
+    pub simple: bool,
 }
 
 /// Result of an explicit task creation.
+///
+/// `stages` is empty for the normal form and omitted from JSON then, so an old
+/// receipt decodes into this type and re-serializes to the same bytes it stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateTaskOutcome {
     pub task: TaskRecord,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageRecord>,
     /// Internal marker, excluded from JSON so replay returns the same result.
     #[serde(skip)]
     pub replayed: bool,
@@ -428,6 +437,92 @@ pub struct SetTaskApproverRequest {
     /// `None` clears the default approver, so resolution falls back to the owner.
     pub approver: Option<String>,
     pub expected_version: Version,
+}
+
+/// Request for one explicit `olor stage add` call.
+///
+/// `stage add` is a task-graph edit: `expected_task_version` protects the task
+/// version, and the new stage starts at `version = 1`, `definition_revision = 1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddStageRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub task_id: TaskId,
+    pub title: String,
+    pub description: Option<String>,
+    pub required: bool,
+    pub expected_task_version: Version,
+}
+
+/// Request for one explicit `olor stage edit` call.
+///
+/// Local definition changes compare and advance **stage** version only; other
+/// stages and the task version are untouched. `None` fields mean "unchanged",
+/// except `description`, where `None` plus `clear_description = false` also
+/// means unchanged and `clear_description = true` removes the description.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditStageRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub clear_description: bool,
+    pub required: Option<bool>,
+    pub expected_stage_version: Version,
+}
+
+/// Request for one explicit `olor stage approver set` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageApproverRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    /// `None` clears the override, so resolution falls back to the task default
+    /// and then to the owner.
+    pub approver: Option<String>,
+    pub expected_stage_version: Version,
+}
+
+/// Request for one explicit `olor stage remove` call.
+///
+/// Removal compares **both** versions: a task-version bump alone can destroy a
+/// stage definition edit the caller has not seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveStageRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub expected_task_version: Version,
+    pub expected_stage_version: Version,
+}
+
+/// Result of a stage mutation.
+///
+/// `stage = None` after removal. `task_version` is the task version after the
+/// operation: advanced by `add`/`remove`, unchanged by local edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageEditOutcome {
+    pub stage: Option<StageRecord>,
+    pub task_version: Version,
+    pub applied: bool,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// One stage with its incident dependency edges, read from one snapshot.
+///
+/// `dependencies` holds every stored edge with this stage on either endpoint,
+/// ordered by `stage_id` then `depends_on_stage_id`, so `stage show` answers
+/// "what would block removal" without a second query per edge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageDetail {
+    pub stage: StageRecord,
+    pub dependencies: Vec<StageDependency>,
+    /// Who may accept this stage right now: stage override, then the task's
+    /// explicit default, then the owner (§11). Read-only convenience: it grants
+    /// no edit right and no acceptance exists yet.
+    pub effective_approver: String,
 }
 
 /// One task with its graph, read from one SQLite snapshot.

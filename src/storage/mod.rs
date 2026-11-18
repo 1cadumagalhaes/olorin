@@ -42,11 +42,13 @@
 //! repositories by canonical common dir, a task's editors by byte order and its
 //! stages by creation time then id, dependency edges by both stage ids.
 //! `list_repositories` and `list_work_items` issue two statements and group in
-//! memory, so listing N rows is never N+1 queries; `describe_task` issues four.
+//! memory, so listing N rows is never N+1 queries; `describe_task` issues four
+//! and `describe_stage` three.
 
 mod codec;
 mod conn;
 mod schema;
+mod stage;
 mod task;
 mod work;
 

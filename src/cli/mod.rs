@@ -22,7 +22,7 @@
 //! olor work list         [--repository REPOSITORY_ID] [--db-path PATH]
 //! olor work show         <WORK_ITEM_ID> [--db-path PATH]
 //! olor task create       --idempotency-key KEY --actor NAME --work WORK_ITEM_ID
-//!                        --title TITLE [--description TEXT]
+//!                        --title TITLE [--description TEXT] [--simple]
 //!                        [--session ID] [--harness ID] [--db-path PATH]
 //! olor task show         <TASK_ID> [--db-path PATH]
 //! olor task editors set  <TASK_ID> --expected-version N
@@ -31,18 +31,34 @@
 //! olor task approver set <TASK_ID> --expected-version N
 //!                        [--approver ACTOR | --clear-approver]
 //!                        --idempotency-key KEY --actor NAME [--db-path PATH]
+//! olor stage add   --task TASK_ID --title TITLE [--description TEXT]
+//!                  [--required | --optional] --expected-task-version N
+//!                  --idempotency-key KEY --actor NAME [--db-path PATH]
+//! olor stage show  <STAGE_ID> [--db-path PATH]
+//! olor stage edit  <STAGE_ID> --expected-stage-version N
+//!                  [--title TITLE] [--description TEXT | --clear-description]
+//!                  [--required | --optional]
+//!                  --idempotency-key KEY --actor NAME [--db-path PATH]
+//! olor stage approver set <STAGE_ID> --expected-stage-version N
+//!                  [--approver ACTOR | --clear-approver]
+//!                  --idempotency-key KEY --actor NAME [--db-path PATH]
+//! olor stage remove <STAGE_ID> --expected-task-version N
+//!                  --expected-stage-version M
+//!                  --idempotency-key KEY --actor NAME [--db-path PATH]
 //! ```
 //!
-//! `--simple` and `task edit` are deliberately absent: the approved plan keeps
-//! the implicit-stage shortcut in the stage slice, and never asked for a task
-//! title/description edit verb (`docs/phase-2-contract.md` §1, §7).
+//! `task edit` is deliberately absent: the approved plan never asked for a task
+//! title/description edit verb (`docs/phase-2-contract.md` §1, §7). Dependency
+//! editing (`stage depends add/remove`) belongs to the DAG slice; `stage remove`
+//! refuses while any edge is incident and lists the ids to detach.
 //!
 //! `--db-path` is an optional override for every command that uses storage. It
 //! defaults to `$XDG_STATE_HOME/olorin/olorin.sqlite3`, else
 //! `$HOME/.local/state/olorin/olorin.sqlite3`; an empty or relative
 //! `XDG_STATE_HOME` is ignored. Write intent comes from an explicit write verb
 //! (`repo register`, `work create`, `task create`, `task editors set`,
-//! `task approver set`), never from naming a database path.
+//! `task approver set`, `stage add`, `stage edit`, `stage approver set`,
+//! `stage remove`), never from naming a database path.
 //!
 //! Exactly one JSON document is written to stdout per invocation; the process
 //! exit code carries the error class.
@@ -58,10 +74,11 @@ use serde_json::json;
 use crate::discovery;
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
-use crate::ids::{RepositoryId, TaskId, WorkItemId};
+use crate::ids::{RepositoryId, StageId, TaskId, WorkItemId};
 use crate::models::{
-    ActorMetadata, CreateTaskRequest, CreateWorkItemRequest, RegisterRepositoryRequest,
-    RepositoryList, SetTaskApproverRequest, SetTaskEditorsRequest, WorkItemList, validate_actor,
+    ActorMetadata, AddStageRequest, CreateTaskRequest, CreateWorkItemRequest, EditStageRequest,
+    RegisterRepositoryRequest, RemoveStageRequest, RepositoryList, SetTaskApproverRequest,
+    SetTaskEditorsRequest, StageApproverRequest, WorkItemList, validate_actor,
     validate_description, validate_title,
 };
 use crate::output::{ErrorDocument, SuccessDocument, render};
@@ -83,6 +100,11 @@ pub const COMMAND_TASK_CREATE: &str = "task.create";
 pub const COMMAND_TASK_SHOW: &str = "task.show";
 pub const COMMAND_TASK_EDITORS_SET: &str = "task.editors.set";
 pub const COMMAND_TASK_APPROVER_SET: &str = "task.approver.set";
+pub const COMMAND_STAGE_ADD: &str = "stage.add";
+pub const COMMAND_STAGE_SHOW: &str = "stage.show";
+pub const COMMAND_STAGE_EDIT: &str = "stage.edit";
+pub const COMMAND_STAGE_APPROVER_SET: &str = "stage.approver.set";
+pub const COMMAND_STAGE_REMOVE: &str = "stage.remove";
 
 /// Directory created under the state root for Olorin's own storage.
 const STATE_DIR_NAME: &str = "olorin";
@@ -136,6 +158,11 @@ pub enum Command {
     Task {
         #[command(subcommand)]
         command: TaskCommand,
+    },
+    /// Stages: local definitions and approver overrides of a task graph.
+    Stage {
+        #[command(subcommand)]
+        command: StageCommand,
     },
 }
 
@@ -220,9 +247,9 @@ pub enum WorkCommand {
 pub enum TaskCommand {
     /// Create one task under an existing work item (the write verb).
     ///
-    /// The acting caller becomes the owner. No stage, claim or acceptance is
-    /// created: an implicit stage belongs to `--simple`, which the stage slice
-    /// adds, and nothing here is ever marked accepted.
+    /// The acting caller becomes the owner. `--simple` also creates exactly one
+    /// required stage derived from the task, in the same transaction; nothing
+    /// is ever marked accepted and no claim is created.
     Create {
         /// Caller-supplied idempotency key for this exact request.
         #[arg(long, value_name = "KEY")]
@@ -245,6 +272,9 @@ pub enum TaskCommand {
         /// Advisory harness recorded with the task.
         #[arg(long, value_name = "ID")]
         harness: Option<String>,
+        /// Also create one required stage from this task, atomically.
+        #[arg(long)]
+        simple: bool,
     },
     /// Show one task with its stages and dependency edges (read-only).
     Show {
@@ -319,6 +349,126 @@ pub enum TaskApproverCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum StageCommand {
+    /// Add one stage to a task's graph (owner or editor).
+    ///
+    /// This is a task-graph edit: it advances the task version. The stage itself
+    /// starts at version 1 and definition revision 1.
+    Add {
+        /// Task id in canonical text form.
+        #[arg(long, value_name = "TASK_ID")]
+        task: String,
+        /// Stage title.
+        #[arg(long, value_name = "TITLE")]
+        title: String,
+        /// Optional stage description.
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        /// The stage must complete before the task closes.
+        #[arg(long, conflicts_with = "optional")]
+        required: bool,
+        /// The stage is informational and does not block task closure.
+        #[arg(long)]
+        optional: bool,
+        /// Task version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_task_version: i64,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the owner or an editor.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+    },
+    /// Show one stage with its incident dependency edges (read-only).
+    Show {
+        /// Stage id in canonical text form.
+        stage: String,
+    },
+    /// Change a stage's local definition (owner or editor).
+    ///
+    /// Compares and advances the **stage** version only; other stages and the
+    /// task version are untouched. Omitting a field means "unchanged".
+    Edit {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_stage_version: i64,
+        /// New title; omitted means unchanged.
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// New description; omitted means unchanged.
+        #[arg(long, value_name = "TEXT", conflicts_with = "clear_description")]
+        description: Option<String>,
+        /// Remove the stored description.
+        #[arg(long = "clear-description")]
+        clear_description: bool,
+        /// The stage must complete before the task closes.
+        #[arg(long, conflicts_with = "optional")]
+        required: bool,
+        /// The stage is informational and does not block task closure.
+        #[arg(long)]
+        optional: bool,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the owner or an editor.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+    },
+    /// The explicit approver override of a stage.
+    Approver {
+        #[command(subcommand)]
+        command: StageApproverCommand,
+    },
+    /// Remove one stage (owner or editor), refusing while edges are incident.
+    Remove {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Task version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_task_version: i64,
+        /// Stage version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_stage_version: i64,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the owner or an editor.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StageApproverCommand {
+    /// Set or clear a stage's approver override (owner only).
+    ///
+    /// The override is role metadata, so an editor may not appoint one. Bumps
+    /// the stage version only; the definition revision is untouched.
+    Set {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_stage_version: i64,
+        /// Actor who may accept; omitting the pair is `usage`.
+        #[arg(long, value_name = "ACTOR", conflicts_with = "clear_approver")]
+        approver: Option<String>,
+        /// Clear the override so task default, then owner, applies.
+        #[arg(long = "clear-approver")]
+        clear_approver: bool,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the recorded owner.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum WorktreeCommand {
     /// Inspect physical Git facts only; never opens the database (read-only).
     Inspect {
@@ -365,6 +515,15 @@ fn command_id(command: &Command) -> &'static str {
             TaskCommand::Approver {
                 command: TaskApproverCommand::Set { .. },
             } => COMMAND_TASK_APPROVER_SET,
+        },
+        Command::Stage { command } => match command {
+            StageCommand::Add { .. } => COMMAND_STAGE_ADD,
+            StageCommand::Show { .. } => COMMAND_STAGE_SHOW,
+            StageCommand::Edit { .. } => COMMAND_STAGE_EDIT,
+            StageCommand::Approver {
+                command: StageApproverCommand::Set { .. },
+            } => COMMAND_STAGE_APPROVER_SET,
+            StageCommand::Remove { .. } => COMMAND_STAGE_REMOVE,
         },
         Command::Worktree { command } => match command {
             WorktreeCommand::Inspect { .. } => COMMAND_WORKTREE_INSPECT,
@@ -521,6 +680,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 description,
                 session,
                 harness,
+                simple,
             } => {
                 let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
                     OlorError::usage(format!("invalid --idempotency-key: {error}"))
@@ -541,6 +701,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                     work_item_id,
                     title,
                     description,
+                    simple,
                 };
                 let outcome = database.create_task(&request)?;
                 Ok(emit_success(COMMAND_TASK_CREATE, &outcome))
@@ -639,6 +800,178 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 Ok(emit_success(COMMAND_TASK_APPROVER_SET, &outcome))
             }
         },
+        Command::Stage { command } => match command {
+            StageCommand::Add {
+                task,
+                title,
+                description,
+                required,
+                optional,
+                expected_task_version,
+                idempotency_key,
+                actor,
+            } => {
+                let task_id = parse_task_id(&task)?;
+                let required = match resolve_required_flag(required, optional)? {
+                    Some(value) => value,
+                    None => {
+                        return Err(OlorError::usage(
+                            "one of --required or --optional is required on `stage add`",
+                        ));
+                    }
+                };
+                let expected_task_version = parse_expected_version(expected_task_version)?;
+                let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
+                    OlorError::usage(format!("invalid --idempotency-key: {error}"))
+                })?;
+                let actor = ActorMetadata::parse(actor, None, None)?;
+                let title = validate_title(&title)?;
+                let description = validate_description(description.as_deref())?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = AddStageRequest {
+                    idempotency_key,
+                    actor,
+                    task_id,
+                    title,
+                    description,
+                    required,
+                    expected_task_version,
+                };
+                let outcome = database.add_stage(&request)?;
+                Ok(emit_success(COMMAND_STAGE_ADD, &outcome))
+            }
+            StageCommand::Show { stage } => {
+                let stage = StageId::parse(&stage).map_err(|error| {
+                    OlorError::usage(format!("invalid stage id: {error}"))
+                        .with_detail("id", json!(stage))
+                })?;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let database = status::open_read_only_current(&db_path)?;
+                let detail = database.describe_stage(stage)?;
+                Ok(emit_success(COMMAND_STAGE_SHOW, &detail))
+            }
+            StageCommand::Edit {
+                stage,
+                expected_stage_version,
+                title,
+                description,
+                clear_description,
+                required,
+                optional,
+                idempotency_key,
+                actor,
+            } => {
+                let stage_id = parse_stage_id(&stage)?;
+                let required = resolve_required_flag(required, optional)?;
+                let expected_stage_version = parse_expected_version(expected_stage_version)?;
+                let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
+                    OlorError::usage(format!("invalid --idempotency-key: {error}"))
+                })?;
+                let actor = ActorMetadata::parse(actor, None, None)?;
+                if description.is_some() && clear_description {
+                    return Err(OlorError::usage(
+                        "--description and --clear-description are mutually exclusive",
+                    )
+                    .with_detail("field", json!("description")));
+                }
+                let title = title.as_deref().map(validate_title).transpose()?;
+                let description = description
+                    .as_deref()
+                    .map(|text| validate_description(Some(text)))
+                    .transpose()?
+                    .flatten();
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = EditStageRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    title,
+                    description,
+                    clear_description,
+                    required,
+                    expected_stage_version,
+                };
+                let outcome = database.edit_stage(&request)?;
+                Ok(emit_success(COMMAND_STAGE_EDIT, &outcome))
+            }
+            StageCommand::Approver {
+                command:
+                    StageApproverCommand::Set {
+                        stage,
+                        expected_stage_version,
+                        approver,
+                        clear_approver,
+                        idempotency_key,
+                        actor,
+                    },
+            } => {
+                let stage_id = parse_stage_id(&stage)?;
+                let expected_stage_version = parse_expected_version(expected_stage_version)?;
+                let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
+                    OlorError::usage(format!("invalid --idempotency-key: {error}"))
+                })?;
+                let actor = ActorMetadata::parse(actor, None, None)?;
+
+                // The verb sets an approver; silence is not a request.
+                let approver = match (approver, clear_approver) {
+                    (Some(value), false) => Some(validate_actor(&value)?),
+                    (None, true) => None,
+                    (None, false) => {
+                        return Err(OlorError::usage(
+                            "one of --approver ACTOR or --clear-approver is required",
+                        ));
+                    }
+                    (Some(_), true) => {
+                        return Err(OlorError::usage(
+                            "--approver and --clear-approver are mutually exclusive",
+                        ));
+                    }
+                };
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = StageApproverRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    approver,
+                    expected_stage_version,
+                };
+                let outcome = database.set_stage_approver(&request)?;
+                Ok(emit_success(COMMAND_STAGE_APPROVER_SET, &outcome))
+            }
+            StageCommand::Remove {
+                stage,
+                expected_task_version,
+                expected_stage_version,
+                idempotency_key,
+                actor,
+            } => {
+                let stage_id = parse_stage_id(&stage)?;
+                let expected_task_version = parse_expected_version(expected_task_version)?;
+                let expected_stage_version = parse_expected_version(expected_stage_version)?;
+                let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
+                    OlorError::usage(format!("invalid --idempotency-key: {error}"))
+                })?;
+                let actor = ActorMetadata::parse(actor, None, None)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = RemoveStageRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    expected_task_version,
+                    expected_stage_version,
+                };
+                let outcome = database.remove_stage(&request)?;
+                Ok(emit_success(COMMAND_STAGE_REMOVE, &outcome))
+            }
+        },
         Command::Worktree { command } => match command {
             WorktreeCommand::Inspect { path } => {
                 // No storage is resolved and no database is opened here, even
@@ -648,6 +981,33 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 Ok(emit_success(COMMAND_WORKTREE_INSPECT, &context))
             }
         },
+    }
+}
+
+fn parse_task_id(text: &str) -> Result<TaskId, OlorError> {
+    TaskId::parse(text).map_err(|error| {
+        OlorError::usage(format!("invalid task id: {error}")).with_detail("id", json!(text))
+    })
+}
+
+fn parse_stage_id(text: &str) -> Result<StageId, OlorError> {
+    StageId::parse(text).map_err(|error| {
+        OlorError::usage(format!("invalid stage id: {error}")).with_detail("id", json!(text))
+    })
+}
+
+/// `--required`/`--optional` as a tri-state.
+///
+/// Never both: clap rejects the pair before dispatch. Neither means "unchanged"
+/// for `stage edit` and is `usage` for `stage add`, whose caller must choose.
+fn resolve_required_flag(required: bool, optional: bool) -> Result<Option<bool>, OlorError> {
+    match (required, optional) {
+        (true, false) => Ok(Some(true)),
+        (false, true) => Ok(Some(false)),
+        (false, false) => Ok(None),
+        (true, true) => Err(OlorError::usage(
+            "--required and --optional are mutually exclusive",
+        )),
     }
 }
 
