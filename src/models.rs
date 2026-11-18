@@ -1,0 +1,503 @@
+//! Shared domain DTOs that cross lane boundaries.
+//!
+//! Everything here is frozen by `docs/implementation-contract.md`: storage
+//! persists these records, discovery produces [`PhysicalGitContext`], and the
+//! CLI/status lane composes them into [`StatusReport`],
+//! [`RepositoryInspection`] and [`RegistrationOutcome`]. Fields are never
+//! omitted from JSON (`Option` serializes as `null`) except internal-only
+//! metadata explicitly marked with `serde(skip)`.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::OlorError;
+use crate::idempotency::IdempotencyKey;
+use crate::ids::{RepositoryId, WorktreeId};
+use crate::time::Timestamp;
+
+/// Maximum accepted length for advisory identity fields (actor/session/harness).
+pub const MAX_IDENTITY_FIELD_BYTES: usize = 200;
+
+/// Advisory caller identity. Olorin records it; it never authenticates anyone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorMetadata {
+    pub actor: String,
+    pub session: Option<String>,
+    pub harness: Option<String>,
+}
+
+impl ActorMetadata {
+    pub fn parse(
+        actor: impl Into<String>,
+        session: Option<String>,
+        harness: Option<String>,
+    ) -> Result<Self, OlorError> {
+        Ok(Self {
+            actor: validate_identity_field("actor", &actor.into())?,
+            session: session
+                .map(|value| validate_identity_field("session", &value))
+                .transpose()?,
+            harness: harness
+                .map(|value| validate_identity_field("harness", &value))
+                .transpose()?,
+        })
+    }
+}
+
+fn validate_identity_field(field: &str, value: &str) -> Result<String, OlorError> {
+    if value.is_empty() {
+        return Err(OlorError::usage(format!("{field} must not be empty")));
+    }
+    if value.len() > MAX_IDENTITY_FIELD_BYTES {
+        return Err(OlorError::usage(format!(
+            "{field} must be at most {MAX_IDENTITY_FIELD_BYTES} bytes, found {}",
+            value.len()
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(OlorError::usage(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    if value.trim() != value {
+        return Err(OlorError::usage(format!(
+            "{field} must not start or end with whitespace"
+        )));
+    }
+    Ok(value.to_owned())
+}
+
+/// Convert a filesystem path into canonical text.
+///
+/// Paths are stored and compared as UTF-8 text. A non-UTF-8 path is reported as
+/// a structured usage error instead of being lossily converted.
+pub fn path_to_text(path: &Path) -> Result<String, OlorError> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        OlorError::usage(format!(
+            "path is not valid UTF-8 and cannot be stored: {}",
+            path.display()
+        ))
+    })
+}
+
+/// Strip the parts of a remote URL that routinely carry secrets.
+///
+/// The userinfo of a scheme URL (`https://user:token@host/…`) and any
+/// `?query`/`#fragment` are removed before a remote is returned or persisted.
+/// Path components are kept, so a URL can still point at a sensitive location
+/// (`file:///srv/secret-project`) — a remote is a hint, never identity, and it is
+/// never printed as if it were safe. Local paths (including paths with spaces)
+/// and scp-style URLs pass through unchanged.
+pub fn sanitize_remote_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let tail = tail
+        .find(['?', '#'])
+        .map(|index| &tail[..index])
+        .unwrap_or(tail);
+    format!("{scheme}://{host}{tail}")
+}
+
+/// A configured Git remote. Not identity; a clue only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRef {
+    pub name: String,
+    pub url: String,
+}
+
+/// Physical Git facts discovered read-only from the filesystem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GitLocation {
+    /// A normal checkout or a linked worktree. `linked` is true when
+    /// `git_dir != git_common_dir`.
+    Worktree {
+        root: String,
+        git_dir: String,
+        git_common_dir: String,
+        linked: bool,
+        branch: Option<String>,
+        head_commit: Option<String>,
+    },
+    /// A bare repository: no working tree, no worktree record.
+    Bare {
+        git_dir: String,
+        head_commit: Option<String>,
+    },
+    /// The inspected path is not inside any Git repository.
+    NotGit,
+}
+
+/// Result of read-only physical inspection. Never produced by opening SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalGitContext {
+    /// Canonical absolute path that was inspected (file or directory).
+    pub input_path: String,
+    pub location: GitLocation,
+    /// Configured remotes, sorted by name. Empty when there are none.
+    pub remotes: Vec<RemoteRef>,
+}
+
+impl PhysicalGitContext {
+    /// Canonical `git-common-dir`: the registry identity key of the local Git
+    /// storage instance. `None` when the path is not a Git repository.
+    pub fn git_common_dir(&self) -> Option<&str> {
+        match &self.location {
+            GitLocation::Worktree { git_common_dir, .. } => Some(git_common_dir),
+            GitLocation::Bare { git_dir, .. } => Some(git_dir),
+            GitLocation::NotGit => None,
+        }
+    }
+
+    /// Canonical per-checkout Git directory (`--absolute-git-dir`).
+    pub fn git_dir(&self) -> Option<&str> {
+        match &self.location {
+            GitLocation::Worktree { git_dir, .. } | GitLocation::Bare { git_dir, .. } => {
+                Some(git_dir)
+            }
+            GitLocation::NotGit => None,
+        }
+    }
+
+    /// Canonical working-tree root. `None` for bare repositories and non-Git paths.
+    pub fn worktree_root(&self) -> Option<&str> {
+        match &self.location {
+            GitLocation::Worktree { root, .. } => Some(root),
+            GitLocation::Bare { .. } | GitLocation::NotGit => None,
+        }
+    }
+
+    pub fn is_bare(&self) -> bool {
+        matches!(&self.location, GitLocation::Bare { .. })
+    }
+
+    pub fn is_linked_worktree(&self) -> bool {
+        matches!(&self.location, GitLocation::Worktree { linked: true, .. })
+    }
+
+    /// Only a worktree or a bare repository can be registered.
+    pub fn is_registrable(&self) -> bool {
+        !matches!(&self.location, GitLocation::NotGit)
+    }
+
+    pub fn remote_urls(&self) -> impl Iterator<Item = &str> {
+        self.remotes.iter().map(|remote| remote.url.as_str())
+    }
+}
+
+/// One registered logical repository: a local Git storage instance.
+///
+/// `canonical_git_common_dir` identifies the storage instance of *known local
+/// checkouts*. It cannot and does not infer that two clones of the same remote
+/// are the same logical repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryRecord {
+    pub id: RepositoryId,
+    pub canonical_git_common_dir: String,
+    pub created_at_ms: Timestamp,
+}
+
+/// One registered physical checkout belonging to a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeRecord {
+    pub id: WorktreeId,
+    pub repository_id: RepositoryId,
+    pub canonical_path: String,
+    pub git_dir: String,
+    pub linked: bool,
+    pub branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub registered_at_ms: Timestamp,
+}
+
+/// Registry request for one explicit `olor repo register` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRepositoryRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub context: PhysicalGitContext,
+}
+
+/// Result of an explicit registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationOutcome {
+    pub repository: RepositoryRecord,
+    /// Every registered worktree of this repository, sorted by `canonical_path`.
+    pub worktrees: Vec<WorktreeRecord>,
+    /// Internal marker, excluded from JSON so replay returns the same result.
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// One repository together with its registered worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryDetail {
+    pub repository: RepositoryRecord,
+    pub worktrees: Vec<WorktreeRecord>,
+}
+
+/// Payload of `olor repo list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryList {
+    /// Sorted by `canonical_git_common_dir`.
+    pub repositories: Vec<RepositoryDetail>,
+}
+
+/// Real row counts and schema state of an opened database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageSummary {
+    pub db_path: String,
+    pub schema_version: i64,
+    pub repositories: i64,
+    pub worktrees: i64,
+}
+
+/// Storage state as reported by read-only inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StorageStatus {
+    /// No database file exists. Nothing was created.
+    NotInitialized { db_path: String },
+    /// Current schema; counts are real row counts.
+    Current {
+        db_path: String,
+        schema_version: i64,
+        repositories: i64,
+        worktrees: i64,
+    },
+    /// Older schema. Reads never migrate; an explicit write path must.
+    MigrationRequired {
+        db_path: String,
+        found_version: i64,
+        required_version: i64,
+    },
+    /// Newer schema written by another Olorin version.
+    SchemaTooNew {
+        db_path: String,
+        found_version: i64,
+        supported_version: i64,
+    },
+}
+
+/// How a physical context relates to the registry. Never writes anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ContextResolution {
+    /// Resolution could not be attempted; `reason` is a stable snake_case code
+    /// such as `not_a_git_repository`, `storage_not_initialized`,
+    /// `migration_required` or `schema_too_new`.
+    Unavailable { reason: String },
+    /// Registrable Git context with no registry match.
+    Unregistered,
+    /// Exact identity match on canonical `git-common-dir`.
+    ///
+    /// `worktree` is `None` when this checkout has not been registered yet
+    /// (for example a newly created linked worktree). Reads never register it.
+    Registered {
+        repository: RepositoryRecord,
+        worktree: Option<WorktreeRecord>,
+        worktrees: Vec<WorktreeRecord>,
+    },
+    /// Registry matches exist but none is an identity match, so the caller must
+    /// choose explicitly. Remote URL equality is never treated as identity.
+    NeedsSelection { candidates: Vec<ContextCandidate> },
+}
+
+/// A registered repository offered for explicit selection. Candidates exist
+/// only because a remote URL matched; remote equality is never identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCandidate {
+    pub repository: RepositoryRecord,
+    /// Remote URLs of the inspected context that this repository also has
+    /// configured, sorted and deduplicated.
+    pub matched_remote_urls: Vec<String>,
+    pub worktrees: Vec<WorktreeRecord>,
+}
+
+/// Milestone honesty flag: workflow entities do not exist yet, so nothing about
+/// them is counted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStatus {
+    pub implemented: bool,
+}
+
+/// Payload of `olor status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub git: PhysicalGitContext,
+    pub context: ContextResolution,
+    pub storage: StorageStatus,
+    pub workflow: WorkflowStatus,
+}
+
+/// Payload of `olor repo inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryInspection {
+    pub git: PhysicalGitContext,
+    pub context: ContextResolution,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn worktree_context() -> PhysicalGitContext {
+        PhysicalGitContext {
+            input_path: "/src/olorin".to_owned(),
+            location: GitLocation::Worktree {
+                root: "/src/olorin".to_owned(),
+                git_dir: "/src/olorin/.git".to_owned(),
+                git_common_dir: "/src/olorin/.git".to_owned(),
+                linked: false,
+                branch: Some("main".to_owned()),
+                head_commit: Some("0f1d2c".to_owned()),
+            },
+            remotes: vec![RemoteRef {
+                name: "origin".to_owned(),
+                url: "git@example.com:acme/olorin.git".to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn identity_fields_are_validated() {
+        assert!(ActorMetadata::parse("agent-1", None, None).is_ok());
+        assert!(
+            ActorMetadata::parse(
+                "agent-1",
+                Some("session-1".to_owned()),
+                Some("harness-x".to_owned())
+            )
+            .is_ok()
+        );
+        assert!(ActorMetadata::parse("", None, None).is_err());
+        assert!(ActorMetadata::parse(" padded", None, None).is_err());
+        assert!(ActorMetadata::parse("agent\n1", None, None).is_err());
+        let long = "a".repeat(MAX_IDENTITY_FIELD_BYTES + 1);
+        assert!(ActorMetadata::parse(long, None, None).is_err());
+    }
+
+    #[test]
+    fn physical_context_exposes_registry_keys_by_location() {
+        let worktree = worktree_context();
+        assert_eq!(worktree.git_common_dir(), Some("/src/olorin/.git"));
+        assert_eq!(worktree.worktree_root(), Some("/src/olorin"));
+        assert!(worktree.is_registrable());
+        assert!(!worktree.is_bare());
+        assert!(!worktree.is_linked_worktree());
+        assert_eq!(
+            worktree.remote_urls().collect::<Vec<_>>(),
+            vec!["git@example.com:acme/olorin.git"]
+        );
+
+        let bare = PhysicalGitContext {
+            input_path: "/srv/olorin.git".to_owned(),
+            location: GitLocation::Bare {
+                git_dir: "/srv/olorin.git".to_owned(),
+                head_commit: None,
+            },
+            remotes: Vec::new(),
+        };
+        assert_eq!(bare.git_common_dir(), Some("/srv/olorin.git"));
+        assert_eq!(bare.worktree_root(), None);
+        assert!(bare.is_bare());
+        assert!(bare.is_registrable());
+
+        let not_git = PhysicalGitContext {
+            input_path: "/tmp".to_owned(),
+            location: GitLocation::NotGit,
+            remotes: Vec::new(),
+        };
+        assert_eq!(not_git.git_common_dir(), None);
+        assert_eq!(not_git.git_dir(), None);
+        assert!(!not_git.is_registrable());
+    }
+
+    #[test]
+    fn status_report_serializes_without_fabricated_workflow_counts() {
+        let report = StatusReport {
+            git: worktree_context(),
+            context: ContextResolution::Unregistered,
+            storage: StorageStatus::NotInitialized {
+                db_path: "/state/olorin.sqlite3".to_owned(),
+            },
+            workflow: WorkflowStatus { implemented: false },
+        };
+
+        let value = serde_json::to_value(&report).expect("serializes");
+        assert_eq!(value["context"]["state"], "unregistered");
+        assert_eq!(value["storage"]["state"], "not_initialized");
+        assert_eq!(value["workflow"]["implemented"], false);
+        // No invented task/stage/finding statistics anywhere in the payload.
+        let text = serde_json::to_string(&report).expect("serializes");
+        for forbidden in ["task_count", "stage_count", "finding_count", "active_tasks"] {
+            assert!(
+                !text.contains(forbidden),
+                "found fabricated field {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_urls_lose_userinfo_query_and_fragment() {
+        assert_eq!(
+            sanitize_remote_url("https://user:token@example.com/acme/olorin.git?ref=main#readme"),
+            "https://example.com/acme/olorin.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("ssh://git@example.com:2222/acme/olorin.git"),
+            "ssh://example.com:2222/acme/olorin.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("file:///srv/secret-project"),
+            "file:///srv/secret-project"
+        );
+        for url in [
+            "git@example.com:acme/olorin.git",
+            "/srv/checkouts/with space/olorin",
+            "../relative/checkout",
+        ] {
+            assert_eq!(sanitize_remote_url(url), url);
+        }
+    }
+
+    #[test]
+    fn register_request_roundtrips_through_json() {
+        let request = RegisterRepositoryRequest {
+            idempotency_key: IdempotencyKey::parse("register-1").expect("valid"),
+            actor: ActorMetadata::parse("agent-1", None, None).expect("valid"),
+            context: worktree_context(),
+        };
+        let json = serde_json::to_string(&request).expect("serializes");
+        let decoded: RegisterRepositoryRequest = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn registered_context_is_serialized_as_tagged_state() {
+        let detail = RepositoryDetail {
+            repository: RepositoryRecord {
+                id: RepositoryId::generate(),
+                canonical_git_common_dir: "/src/olorin/.git".to_owned(),
+                created_at_ms: Timestamp::from_unix_millis(1_763_500_000_000),
+            },
+            worktrees: Vec::new(),
+        };
+        let value = serde_json::to_value(&detail).expect("serializes");
+        assert!(
+            value["repository"]["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("repo_"))
+        );
+        assert_eq!(value["worktrees"], serde_json::json!([]));
+    }
+}

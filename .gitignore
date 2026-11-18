@@ -1,0 +1,19 @@
+# Build artifacts
+/target/
+
+# Local SQLite databases and their sidecars (state lives outside the repo;
+# these patterns are for local experiments only)
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+
+# Editor/OS noise
+.DS_Store
+*.rs.bk
+.idea/
+.vscode/
+
+# Secrets never belong here
+.env
+.env.*
