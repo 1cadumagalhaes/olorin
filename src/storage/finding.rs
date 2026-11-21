@@ -281,7 +281,7 @@ impl Database {
                 finding_id: request.finding_id,
                 expected_version: request.expected_version,
                 title: &title,
-                description: &request.description,
+                description: &description,
                 clear_description: request.clear_description,
                 disposition: request.disposition,
                 disposition_reason: &reason,

@@ -193,7 +193,7 @@ impl Database {
         self.read_snapshot(|db| {
             let records = work_items(&db.conn, &db.db_path, repository)?;
             let mut grouped = associations(&db.conn, &db.db_path, repository)?;
-            let mut bindings = bound_worktrees(&db.conn, &db.db_path)?;
+            let mut bindings = bound_worktrees(&db.conn, &db.db_path, repository)?;
             Ok(records
                 .into_iter()
                 .map(|work_item| WorkItemDetail {
@@ -211,9 +211,7 @@ impl Database {
             let record = work_item_by_id(&db.conn, &db.db_path, work_item)?
                 .ok_or_else(|| OlorError::not_found(WorkItemId::ENTITY, work_item))?;
             let repositories = repositories_of(&db.conn, &db.db_path, work_item)?;
-            let bound_worktree_ids = bound_worktrees(&db.conn, &db.db_path)?
-                .remove(&work_item)
-                .unwrap_or_default();
+            let bound_worktree_ids = bound_worktrees_of(&db.conn, &db.db_path, work_item)?;
             Ok(WorkItemDetail {
                 work_item: record,
                 repositories,
@@ -399,30 +397,101 @@ fn collect_association(
     Ok(())
 }
 
+/// Load explicit worktree bindings for one work item via `worktree_bindings_work_item`.
+/// BLOB ordering matches canonical `WorktreeId` ordering.
+fn bound_worktrees_of(
+    conn: &Connection,
+    db_path: &Path,
+    work_item: WorkItemId,
+) -> Result<Vec<crate::ids::WorktreeId>, OlorError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT worktree_id FROM worktree_work_item_bindings \
+             WHERE work_item_id = ?1 ORDER BY worktree_id",
+        )
+        .map_err(|error| {
+            super::conn::sql_failure(db_path, "prepare bound worktree lookup", error)
+        })?;
+    let mut rows = statement
+        .query(params![work_item.to_blob().to_vec()])
+        .map_err(|error| super::conn::sql_failure(db_path, "read bound worktrees", error))?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| super::conn::sql_failure(db_path, "read bound worktrees", error))?
+    {
+        ids.push(codec::worktree_id(
+            row,
+            "worktree_work_item_bindings",
+            "worktree_id",
+        )?);
+    }
+    Ok(ids)
+}
+
 /// Load explicit worktree bindings in one indexed query, grouped by work item.
-/// BLOB ordering matches canonical WorktreeId ordering.
+/// Scoped to work items of `repository` when filtered.
 fn bound_worktrees(
     conn: &Connection,
     db_path: &Path,
+    repository: Option<RepositoryId>,
 ) -> Result<HashMap<WorkItemId, Vec<crate::ids::WorktreeId>>, OlorError> {
-    let mut statement = conn
-        .prepare("SELECT * FROM worktree_work_item_bindings ORDER BY work_item_id, worktree_id")
-        .map_err(|error| {
-            super::conn::sql_failure(db_path, "prepare bound worktree listing", error)
-        })?;
-    let mut rows = statement
-        .query([])
-        .map_err(|error| super::conn::sql_failure(db_path, "list bound worktrees", error))?;
     let mut grouped: HashMap<WorkItemId, Vec<crate::ids::WorktreeId>> = HashMap::new();
-    while let Some(row) = rows
-        .next()
-        .map_err(|error| super::conn::sql_failure(db_path, "list bound worktrees", error))?
-    {
-        let binding = codec::worktree_binding_record(row)?;
-        grouped
-            .entry(binding.work_item_id)
-            .or_default()
-            .push(binding.worktree_id);
+    match repository {
+        None => {
+            let mut statement = conn
+                .prepare(
+                    "SELECT work_item_id, worktree_id FROM worktree_work_item_bindings \
+                     ORDER BY work_item_id, worktree_id",
+                )
+                .map_err(|error| {
+                    super::conn::sql_failure(db_path, "prepare bound worktree listing", error)
+                })?;
+            let mut rows = statement.query([]).map_err(|error| {
+                super::conn::sql_failure(db_path, "list bound worktrees", error)
+            })?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|error| super::conn::sql_failure(db_path, "list bound worktrees", error))?
+            {
+                let work_item_id =
+                    codec::work_item_id(row, "worktree_work_item_bindings", "work_item_id")?;
+                let worktree_id =
+                    codec::worktree_id(row, "worktree_work_item_bindings", "worktree_id")?;
+                grouped.entry(work_item_id).or_default().push(worktree_id);
+            }
+        }
+        Some(repository_id) => {
+            let mut statement = conn
+                .prepare(
+                    "SELECT b.work_item_id, b.worktree_id \
+                     FROM worktree_work_item_bindings b \
+                     JOIN work_item_repositories wir ON wir.work_item_id = b.work_item_id \
+                     WHERE wir.repository_id = ?1 \
+                     ORDER BY b.work_item_id, b.worktree_id",
+                )
+                .map_err(|error| {
+                    super::conn::sql_failure(
+                        db_path,
+                        "prepare filtered bound worktree listing",
+                        error,
+                    )
+                })?;
+            let mut rows = statement
+                .query(params![repository_id.to_blob().to_vec()])
+                .map_err(|error| {
+                    super::conn::sql_failure(db_path, "list filtered bound worktrees", error)
+                })?;
+            while let Some(row) = rows.next().map_err(|error| {
+                super::conn::sql_failure(db_path, "list filtered bound worktrees", error)
+            })? {
+                let work_item_id =
+                    codec::work_item_id(row, "worktree_work_item_bindings", "work_item_id")?;
+                let worktree_id =
+                    codec::worktree_id(row, "worktree_work_item_bindings", "worktree_id")?;
+                grouped.entry(work_item_id).or_default().push(worktree_id);
+            }
+        }
     }
     Ok(grouped)
 }

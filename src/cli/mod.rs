@@ -345,8 +345,10 @@ pub enum FindingCommand {
     /// Edit one finding independently of its originating task (write verb).
     ///
     /// Optimistic concurrency on `--expected-version`: a stale version is a
-    /// `conflict` and never a silent overwrite. Dispositions `dismissed` and
-    /// `deferred` require a reason.
+    /// `conflict` and never a silent overwrite. Passing `--disposition dismissed`
+    /// or `--disposition deferred` requires `--reason`; omit `--disposition` to
+    /// edit other fields while keeping an existing disposition and reason.
+    /// Passing `--disposition open` together with `--reason` is rejected.
     Update {
         /// Finding id in canonical text form.
         finding: String,
@@ -2490,17 +2492,21 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let disposition = disposition.map(FindingDispositionArg::disposition);
                 let disposition_reason = validate_optional_reason(reason.as_deref())?;
 
-                // `dismissed` and `deferred` never stand without a reason, so
-                // asking for one without supplying any is bad usage before
-                // storage is ever touched.
+                // Contradictory disposition/reason combinations fail pre-DB so
+                // malformed updates never create or open storage.
                 if matches!(
                     disposition,
                     Some(FindingDisposition::Dismissed | FindingDisposition::Deferred)
                 ) && disposition_reason.is_none()
-                    && !clear_reason
                 {
                     return Err(OlorError::usage(
                         "the dismissed and deferred dispositions require --reason TEXT",
+                    )
+                    .with_detail("field", json!("reason")));
+                }
+                if disposition == Some(FindingDisposition::Open) && disposition_reason.is_some() {
+                    return Err(OlorError::usage(
+                        "an open finding cannot carry a disposition reason",
                     )
                     .with_detail("field", json!("reason")));
                 }

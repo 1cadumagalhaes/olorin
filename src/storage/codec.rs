@@ -196,7 +196,11 @@ fn repository_id(row: &Row<'_>, table: &str, column: &str) -> Result<RepositoryI
     })
 }
 
-fn worktree_id(row: &Row<'_>, table: &str, column: &str) -> Result<WorktreeId, OlorError> {
+pub(crate) fn worktree_id(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<WorktreeId, OlorError> {
     let bytes = blob(row, table, column)?;
     WorktreeId::from_blob(&bytes).map_err(|error| {
         invalid(
@@ -261,7 +265,7 @@ fn version(row: &Row<'_>, table: &str, column: &str) -> Result<Version, OlorErro
     })
 }
 
-fn required_text(row: &Row<'_>, table: &str, column: &str) -> Result<String, OlorError> {
+pub(crate) fn required_text(row: &Row<'_>, table: &str, column: &str) -> Result<String, OlorError> {
     let value = text(row, table, column)?;
     if value.is_empty() {
         return Err(invalid(

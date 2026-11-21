@@ -1,5 +1,5 @@
-//! SQLite registry, Phase 2 work model and Phase 3 execution model —
-//! **OWNER: storage lane**.
+//! SQLite registry, Phase 2 work model, Phase 3 execution model and Phase 4
+//! durable context — **OWNER: storage lane**.
 //!
 //! Schema v1 holds the repository registry (`repositories`,
 //! `repository_remotes`), the worktree registry (`worktrees`) and the global
@@ -8,9 +8,12 @@
 //! `work_item_repositories` association, `tasks`, `task_editors`, `stages` and
 //! the task-local `stage_dependencies` graph. Schema v3 is additive on top of
 //! both and holds the Phase 3 execution model: `task_closures`,
-//! `stage_assignments`, `stage_supersessions`, `attempts` and `claims`. All
-//! three are frozen in `docs/implementation-contract.md` §10.3,
-//! `docs/phase-2-contract.md` §3 and `docs/phase-3-contract.md` §3.
+//! `stage_assignments`, `stage_supersessions`, `attempts` and `claims`. Schema
+//! v4 is additive on top of v3 and holds the Phase 4 durable context tables:
+//! `findings`, `evidence`, `external_refs` and `worktree_work_item_bindings`.
+//! All four are frozen in `docs/implementation-contract.md` §10.3,
+//! `docs/phase-2-contract.md` §3, `docs/phase-3-contract.md` §3 and
+//! `docs/phase-4-contract.md` §2.
 //!
 //! Guarantees implemented here (frozen by those documents):
 //!
@@ -20,12 +23,11 @@
 //!   mode is never touched.
 //! * `open_read_write` is the only creation/migration path: it creates parent
 //!   directories, enables foreign keys and a bounded busy timeout, applies the
-//!   schema inside one `BEGIN IMMEDIATE` transaction (`0 → 3`, the additive
-//!   `1 → 3`, or the additive `2 → 3`), and only afterwards switches the
-//!   database to WAL. An existing database that is not ours (partial, colliding
-//!   or foreign), is
-//!   incomplete, or is newer than this binary is refused without being
-//!   modified, and without touching its journal mode.
+//!   schema inside one `BEGIN IMMEDIATE` transaction (`0 → 4`, or additive
+//!   `1 → 4`, `2 → 4`, `3 → 4`), and only afterwards switches the database to
+//!   WAL. An existing database that is not ours (partial, colliding or
+//!   foreign), is incomplete, or is newer than this binary is refused without
+//!   being modified, and without touching its journal mode.
 //! * Every mutation runs through [`Database::mutate_idempotent`]: one
 //!   `BEGIN IMMEDIATE` transaction that checks the idempotency receipt first,
 //!   writes both the domain rows and the receipt, and rolls everything back on

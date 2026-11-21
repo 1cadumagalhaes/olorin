@@ -1508,6 +1508,47 @@ fn malformed_write_verbs_fail_before_storage_exists() {
                 .collect(),
             None,
         ),
+        (
+            vec![
+                "finding",
+                "update",
+                &finding,
+                "--expected-version",
+                "1",
+                "--disposition",
+                "dismissed",
+                "--clear-reason",
+                "--idempotency-key",
+                "usage-15",
+                "--actor",
+                "owner-1",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            Some("reason"),
+        ),
+        (
+            vec![
+                "finding",
+                "update",
+                &finding,
+                "--expected-version",
+                "1",
+                "--disposition",
+                "open",
+                "--reason",
+                "not allowed when open",
+                "--idempotency-key",
+                "usage-16",
+                "--actor",
+                "owner-1",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            Some("reason"),
+        ),
     ];
 
     for (case, field) in cases {

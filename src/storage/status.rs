@@ -203,10 +203,12 @@ fn load_open_tasks(
         tasks.push(OpenTask {
             id: codec::task_id(row, "tasks", "id")?,
             work_item_id: codec::work_item_id(row, "tasks", "work_item_id")?,
-            title: codec::text(row, "tasks", "title")?,
-            created_at_ms: Timestamp::from_unix_millis(row.get(3).map_err(|error| {
-                super::conn::sql_failure(db_path, "decode task creation time", error)
-            })?),
+            title: codec::required_text(row, "tasks", "title")?,
+            created_at_ms: Timestamp::from_unix_millis(codec::integer(
+                row,
+                "tasks",
+                "created_at_ms",
+            )?),
         });
     }
     Ok(tasks)

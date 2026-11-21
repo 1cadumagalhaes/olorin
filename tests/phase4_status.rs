@@ -520,6 +520,33 @@ fn registered_repository_reports_only_its_open_tasks_findings_and_bindings() {
         .expect("binding count after status B"),
         1
     );
+
+    // Binding repo B's worktree to work_b (which is ALREADY associated with
+    // repo B in work_item_repositories) must deduplicate the work item and
+    // never double-count active_b or its stage.
+    raw.execute(
+        "INSERT INTO worktree_work_item_bindings \
+         (worktree_id, work_item_id, bound_at_ms, bound_by_actor) \
+         VALUES (?1, ?2, 1000, 'owner-1')",
+        params![
+            registered_b.worktrees[0].id.to_blob().to_vec(),
+            work_b.to_blob().to_vec()
+        ],
+    )
+    .expect("bind repo B worktree to work_b");
+    drop(raw);
+    let report_b_bound =
+        status::report(&db_path, &repo_b).expect("repo B status with overlapping bound work item");
+    let value_b_bound = serde_json::to_value(report_b_bound).expect("serialize");
+    let summary_b = &value_b_bound["workflow"]["summary"];
+    assert_eq!(summary_b["bound_work_item_id"], json!(work_b));
+    let tasks_b = summary_b["active_tasks"].as_array().expect("tasks_b array");
+    assert_eq!(
+        tasks_b.len(),
+        1,
+        "overlapping bound + repo work item must not double-count tasks"
+    );
+    assert_eq!(summary_b["stage_counts"]["eligible"], json!(1));
     assert_eq!(b_stage.stage.as_ref().expect("stage").task_id, active_b.id);
     assert_eq!(
         bound_stage.stage.as_ref().expect("stage").task_id,
