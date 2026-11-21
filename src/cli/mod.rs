@@ -53,6 +53,43 @@
 //!                  --idempotency-key KEY --actor NAME [--db-path PATH]
 //! ```
 //!
+//! Phase 3 extends that surface with execution, review and task closure
+//! (`docs/phase-3-contract.md` §7):
+//!
+//! ```text
+//! olor task create   ... [--simple] [--claim] [--lease-ms MS]
+//! olor task complete <TASK_ID> --expected-version N [--reason TEXT]
+//!                    --idempotency-key KEY --actor NAME [--session ID]
+//!                    [--harness ID]
+//! olor task fail     <TASK_ID> --expected-version N --reason TEXT ...
+//! olor task cancel   <TASK_ID> --expected-version N --reason TEXT ...
+//! olor stage assign   <STAGE_ID> --expected-stage-version N
+//!                     (--assignee ACTOR | --clear-assignee) ...
+//! olor stage supersede <STAGE_ID> --title TITLE [--description TEXT]
+//!                     (--required | --optional) --expected-task-version N
+//!                     --expected-stage-version M ...
+//! olor stage claim    <STAGE_ID> [--lease-ms MS] ...
+//! olor stage renew    <STAGE_ID> --claim-id CLAIM_ID --generation G
+//!                     [--lease-ms MS] ...
+//! olor stage release  <STAGE_ID> --claim-id CLAIM_ID --generation G
+//!                     [--reason TEXT] ...
+//! olor stage recover  <STAGE_ID> --claim-id CLAIM_ID --generation G
+//!                     [--reason TEXT] ...
+//! olor stage transfer <STAGE_ID> --claim-id CLAIM_ID --generation G --to ACTOR
+//!                     [--lease-ms MS] [--reason TEXT] ...
+//! olor stage submit   <STAGE_ID> --claim-id CLAIM_ID --generation G
+//!                     --outcome <succeeded|failed|blocked> [--reason TEXT]
+//!                     [--self-accept] [--complete-task] ...
+//! olor stage accept   <STAGE_ID> --attempt ATTEMPT_ID [--reason TEXT] ...
+//! olor stage reject   <STAGE_ID> --attempt ATTEMPT_ID --reason TEXT ...
+//! ```
+//!
+//! The `...` tail of every Phase 3 verb is
+//! `--idempotency-key KEY --actor NAME [--session ID] [--harness ID]`.
+//! Every Phase 3 write verb validates its typed ids, positive counters, lease
+//! bounds and flag combinations *before* any database is opened, so a bad
+//! invocation is a `usage` failure that never creates or migrates storage.
+//!
 //! `task edit` is deliberately absent: the approved plan never asked for a task
 //! title/description edit verb (`docs/phase-2-contract.md` §1, §7). `stage
 //! depends add/remove` edits the task-local DAG and compares the task version;
@@ -82,18 +119,23 @@ use serde_json::json;
 use crate::discovery;
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
-use crate::ids::{RepositoryId, StageId, TaskId, WorkItemId};
+use crate::ids::{AttemptId, ClaimId, RepositoryId, StageId, TaskId, WorkItemId};
 use crate::models::{
-    ActorMetadata, AddStageDependencyRequest, AddStageRequest, CreateTaskRequest,
-    CreateWorkItemRequest, EditStageRequest, RegisterRepositoryRequest,
-    RemoveStageDependencyRequest, RemoveStageRequest, RepositoryList, SetTaskApproverRequest,
-    SetTaskEditorsRequest, StageApproverRequest, WorkItemList, validate_actor,
-    validate_description, validate_title,
+    AcceptAttemptRequest, ActorMetadata, AddStageDependencyRequest, AddStageRequest,
+    AssignStageRequest, ClaimStageRequest, CloseTaskRequest, CreateSimpleClaimedTaskRequest,
+    CreateTaskRequest, CreateWorkItemRequest, EditStageRequest, RecoverClaimRequest,
+    RegisterRepositoryRequest, RejectAttemptRequest, ReleaseClaimRequest,
+    RemoveStageDependencyRequest, RemoveStageRequest, RenewClaimRequest, RepositoryList,
+    SetTaskApproverRequest, SetTaskEditorsRequest, StageApproverRequest, SubmitAttemptRequest,
+    SubmitOutcomeKind, SupersedeStageRequest, TaskClosureOutcomeKind, TransferClaimRequest,
+    WorkItemList, validate_actor, validate_description, validate_optional_reason, validate_reason,
+    validate_title,
 };
 use crate::output::{ErrorDocument, SuccessDocument, render};
 use crate::status;
 use crate::storage::Database;
-use crate::version::Version;
+use crate::time::LeaseDuration;
+use crate::version::{Generation, Version};
 
 /// Frozen `command` ids used in the JSON envelope.
 pub const COMMAND_STATUS: &str = "status";
@@ -116,6 +158,19 @@ pub const COMMAND_STAGE_APPROVER_SET: &str = "stage.approver.set";
 pub const COMMAND_STAGE_REMOVE: &str = "stage.remove";
 pub const COMMAND_STAGE_DEPENDS_ADD: &str = "stage.depends.add";
 pub const COMMAND_STAGE_DEPENDS_REMOVE: &str = "stage.depends.remove";
+pub const COMMAND_TASK_COMPLETE: &str = "task.complete";
+pub const COMMAND_TASK_FAIL: &str = "task.fail";
+pub const COMMAND_TASK_CANCEL: &str = "task.cancel";
+pub const COMMAND_STAGE_ASSIGN: &str = "stage.assign";
+pub const COMMAND_STAGE_SUPERSEDE: &str = "stage.supersede";
+pub const COMMAND_STAGE_CLAIM: &str = "stage.claim";
+pub const COMMAND_STAGE_RENEW: &str = "stage.renew";
+pub const COMMAND_STAGE_RELEASE: &str = "stage.release";
+pub const COMMAND_STAGE_RECOVER: &str = "stage.recover";
+pub const COMMAND_STAGE_TRANSFER: &str = "stage.transfer";
+pub const COMMAND_STAGE_SUBMIT: &str = "stage.submit";
+pub const COMMAND_STAGE_ACCEPT: &str = "stage.accept";
+pub const COMMAND_STAGE_REJECT: &str = "stage.reject";
 
 /// Directory created under the state root for Olorin's own storage.
 const STATE_DIR_NAME: &str = "olorin";
@@ -260,12 +315,14 @@ pub enum TaskCommand {
     ///
     /// The acting caller becomes the owner. `--simple` also creates exactly one
     /// required stage derived from the task, in the same transaction; nothing
-    /// is ever marked accepted and no claim is created.
+    /// is ever marked accepted and no claim is created. `--claim` is the
+    /// simple-task shortcut: it additionally acquires the first claim and its
+    /// `active` attempt for the caller, in that same transaction.
     Create {
         /// Caller-supplied idempotency key for this exact request.
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
-        /// Advisory actor; becomes the task owner.
+        /// Advisory actor; becomes the task owner (and first holder with `--claim`).
         #[arg(long, value_name = "NAME")]
         actor: String,
         /// Existing work item id in canonical text form.
@@ -286,6 +343,12 @@ pub enum TaskCommand {
         /// Also create one required stage from this task, atomically.
         #[arg(long)]
         simple: bool,
+        /// Also claim the simple stage: requires `--simple`.
+        #[arg(long)]
+        claim: bool,
+        /// Lease for the `--claim` claim, in milliseconds; requires `--claim`.
+        #[arg(long, value_name = "MS")]
+        lease_ms: Option<i64>,
     },
     /// Show one task with its stages and dependency edges (read-only).
     Show {
@@ -301,6 +364,79 @@ pub enum TaskCommand {
     Approver {
         #[command(subcommand)]
         command: TaskApproverCommand,
+    },
+    /// Close the task as completed (owner only).
+    ///
+    /// Requires every non-superseded required stage to have an accepted attempt,
+    /// and atomically invalidates any open claim still held on an optional
+    /// stage. Terminal: no later verb reopens it.
+    Complete {
+        /// Task id in canonical text form.
+        task: String,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_version: i64,
+        /// Optional closing reason.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the recorded owner.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the closure.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the closure.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Close the task as failed (owner only); requires `--reason`.
+    Fail {
+        /// Task id in canonical text form.
+        task: String,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_version: i64,
+        /// Why the task failed.
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the recorded owner.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the closure.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the closure.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Close the task as cancelled (owner only); requires `--reason`.
+    Cancel {
+        /// Task id in canonical text form.
+        task: String,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_version: i64,
+        /// Why the task was cancelled.
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the recorded owner.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the closure.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the closure.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
     },
 }
 
@@ -455,6 +591,327 @@ pub enum StageCommand {
         #[arg(long, value_name = "NAME")]
         actor: String,
     },
+    /// Set or clear the explicit assignee of one stage (owner or editor).
+    ///
+    /// Assignment is coordination metadata: it restricts *who may claim* and
+    /// grants nothing else. Advances the stage version only, never the
+    /// definition revision; an unchanged assignee is an applied no-op.
+    Assign {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_stage_version: i64,
+        /// Actor who alone may claim; omitting the pair is `usage`.
+        #[arg(long, value_name = "ACTOR", conflicts_with = "clear_assignee")]
+        assignee: Option<String>,
+        /// Remove the stored assignee so any actor may claim.
+        #[arg(long = "clear-assignee")]
+        clear_assignee: bool,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the owner or an editor.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the change.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the change.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Replace a stage definition with a superseding stage (owner or editor).
+    ///
+    /// The superseded stage keeps every attempt and acceptance it ever had, no
+    /// dependency edge is rewritten, and both the task version and the old
+    /// stage version advance.
+    Supersede {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Title of the superseding stage.
+        #[arg(long, value_name = "TITLE")]
+        title: String,
+        /// Optional description of the superseding stage.
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        /// The superseding stage must complete before the task closes.
+        #[arg(long, conflicts_with = "optional")]
+        required: bool,
+        /// The superseding stage is informational.
+        #[arg(long)]
+        optional: bool,
+        /// Task version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_task_version: i64,
+        /// Stage version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_stage_version: i64,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the owner or an editor.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the supersession.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the supersession.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Acquire the exclusive claim of one eligible stage.
+    ///
+    /// The claim and its `active` attempt (with the stage-definition snapshot)
+    /// are written by one transaction. Claiming is refused while another claim
+    /// is open, active or stale, and while the stage is assigned to another
+    /// actor.
+    Claim {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Lease in milliseconds; defaults to 15 minutes.
+        #[arg(long, value_name = "MS")]
+        lease_ms: Option<i64>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; becomes the claim holder.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the claim.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the claim.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Extend the lease of the caller's own claim.
+    ///
+    /// An expired claim is refused (`claim_stale`): only an authorized actor can
+    /// `recover`, `transfer` or `release` it.
+    Renew {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Claim the caller holds, in canonical text form.
+        #[arg(long, value_name = "CLAIM_ID")]
+        claim_id: String,
+        /// Fencing generation of that claim.
+        #[arg(long, value_name = "G")]
+        generation: i64,
+        /// New lease in milliseconds; defaults to 15 minutes.
+        #[arg(long, value_name = "MS")]
+        lease_ms: Option<i64>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the current claim holder.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the renewal.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the renewal.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// End an open claim administratively without an execution outcome.
+    ///
+    /// Works on active **and** stale claims; the attempt becomes `interrupted`
+    /// with `claim_released`, never a fabricated execution outcome.
+    Release {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Claim to end, in canonical text form.
+        #[arg(long, value_name = "CLAIM_ID")]
+        claim_id: String,
+        /// Fencing generation of that claim.
+        #[arg(long, value_name = "G")]
+        generation: i64,
+        /// Optional note stored with the interruption.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the holder, the owner or an editor.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the release.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the release.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Recover a **stale** claim (owner or editor).
+    ///
+    /// Refused with `claim_not_stale` while the lease is still valid, so a live
+    /// holder is never overridden by an administrative verb.
+    Recover {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Stale claim to recover, in canonical text form.
+        #[arg(long, value_name = "CLAIM_ID")]
+        claim_id: String,
+        /// Fencing generation of that claim.
+        #[arg(long, value_name = "G")]
+        generation: i64,
+        /// Optional note stored with the interruption.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the owner or an editor.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the recovery.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the recovery.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Hand a claim to another actor (owner or editor).
+    ///
+    /// Ends the previous claim and interrupts its attempt, then atomically
+    /// creates the next claim (`generation + 1`) and attempt for `--to`.
+    Transfer {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Claim being transferred, in canonical text form.
+        #[arg(long, value_name = "CLAIM_ID")]
+        claim_id: String,
+        /// Fencing generation of that claim.
+        #[arg(long, value_name = "G")]
+        generation: i64,
+        /// Actor who receives the new claim.
+        #[arg(long, value_name = "ACTOR")]
+        to: String,
+        /// New lease in milliseconds; defaults to 15 minutes.
+        #[arg(long, value_name = "MS")]
+        lease_ms: Option<i64>,
+        /// Optional note stored with the interruption.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the owner or an editor.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the transfer.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the transfer.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Submit the caller's fenced claim with an execution outcome.
+    ///
+    /// `failed`/`blocked` require `--reason`; `--self-accept` requires
+    /// `--outcome succeeded`; `--complete-task` requires `--self-accept`.
+    Submit {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Claim the caller holds, in canonical text form.
+        #[arg(long, value_name = "CLAIM_ID")]
+        claim_id: String,
+        /// Fencing generation of that claim.
+        #[arg(long, value_name = "G")]
+        generation: i64,
+        /// Execution outcome to record.
+        #[arg(long, value_name = "OUTCOME")]
+        outcome: SubmitOutcomeArg,
+        /// Note; mandatory for `failed` and `blocked`.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Accept the attempt in the same transaction (approver only).
+        #[arg(long = "self-accept")]
+        self_accept: bool,
+        /// Complete the task in the same transaction (owner only).
+        #[arg(long = "complete-task")]
+        complete_task: bool,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the claim holder.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the submission.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the submission.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Accept one `succeeded` attempt awaiting review (approver only).
+    Accept {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Attempt awaiting review, in canonical text form.
+        #[arg(long, value_name = "ATTEMPT_ID")]
+        attempt: String,
+        /// Optional review note.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the stage's effective approver.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the review.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the review.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Reject one `succeeded` attempt awaiting review (approver only).
+    ///
+    /// The rejected attempt is preserved as a historical fact and the stage
+    /// becomes eligible again.
+    Reject {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Attempt awaiting review, in canonical text form.
+        #[arg(long, value_name = "ATTEMPT_ID")]
+        attempt: String,
+        /// Why the attempt is rejected; required.
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must be the stage's effective approver.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the review.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the review.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+}
+
+/// `--outcome` of `stage submit`, spelled exactly as it is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SubmitOutcomeArg {
+    Succeeded,
+    Failed,
+    Blocked,
+}
+
+impl SubmitOutcomeArg {
+    const fn kind(self) -> SubmitOutcomeKind {
+        match self {
+            Self::Succeeded => SubmitOutcomeKind::Succeeded,
+            Self::Failed => SubmitOutcomeKind::Failed,
+            Self::Blocked => SubmitOutcomeKind::Blocked,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -576,6 +1033,9 @@ fn command_id(command: &Command) -> &'static str {
             TaskCommand::Approver {
                 command: TaskApproverCommand::Set { .. },
             } => COMMAND_TASK_APPROVER_SET,
+            TaskCommand::Complete { .. } => COMMAND_TASK_COMPLETE,
+            TaskCommand::Fail { .. } => COMMAND_TASK_FAIL,
+            TaskCommand::Cancel { .. } => COMMAND_TASK_CANCEL,
         },
         Command::Stage { command } => match command {
             StageCommand::Add { .. } => COMMAND_STAGE_ADD,
@@ -589,6 +1049,16 @@ fn command_id(command: &Command) -> &'static str {
                 StageDependsCommand::Remove { .. } => COMMAND_STAGE_DEPENDS_REMOVE,
             },
             StageCommand::Remove { .. } => COMMAND_STAGE_REMOVE,
+            StageCommand::Assign { .. } => COMMAND_STAGE_ASSIGN,
+            StageCommand::Supersede { .. } => COMMAND_STAGE_SUPERSEDE,
+            StageCommand::Claim { .. } => COMMAND_STAGE_CLAIM,
+            StageCommand::Renew { .. } => COMMAND_STAGE_RENEW,
+            StageCommand::Release { .. } => COMMAND_STAGE_RELEASE,
+            StageCommand::Recover { .. } => COMMAND_STAGE_RECOVER,
+            StageCommand::Transfer { .. } => COMMAND_STAGE_TRANSFER,
+            StageCommand::Submit { .. } => COMMAND_STAGE_SUBMIT,
+            StageCommand::Accept { .. } => COMMAND_STAGE_ACCEPT,
+            StageCommand::Reject { .. } => COMMAND_STAGE_REJECT,
         },
         Command::Worktree { command } => match command {
             WorktreeCommand::Inspect { .. } => COMMAND_WORKTREE_INSPECT,
@@ -746,10 +1216,21 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 session,
                 harness,
                 simple,
+                claim,
+                lease_ms,
             } => {
-                let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
-                    OlorError::usage(format!("invalid --idempotency-key: {error}"))
-                })?;
+                // `--claim` needs the one stage `--simple` creates, and a lease
+                // only exists once there is a claim to bound. Both are refused
+                // before the database is opened.
+                if claim && !simple {
+                    return Err(OlorError::usage("--claim requires --simple")
+                        .with_detail("field", json!("claim")));
+                }
+                if lease_ms.is_some() && !claim {
+                    return Err(OlorError::usage("--lease-ms requires --claim")
+                        .with_detail("field", json!("lease_ms")));
+                }
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
                 let actor = ActorMetadata::parse(actor, session, harness)?;
                 let work_item_id = WorkItemId::parse(&work).map_err(|error| {
                     OlorError::usage(format!("invalid --work work item id: {error}"))
@@ -757,18 +1238,31 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 })?;
                 let title = validate_title(&title)?;
                 let description = validate_description(description.as_deref())?;
+                let lease_ms = parse_lease_ms(lease_ms)?;
 
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let mut database = Database::open_read_write(&db_path)?;
-                let request = CreateTaskRequest {
-                    idempotency_key,
-                    actor,
-                    work_item_id,
-                    title,
-                    description,
-                    simple,
+                // Both shortcuts keep the plain `task.create` receipt and
+                // return the same outcome type, so the envelope is identical.
+                let outcome = if claim {
+                    database.create_simple_claimed_task(&CreateSimpleClaimedTaskRequest {
+                        idempotency_key,
+                        actor,
+                        work_item_id,
+                        title,
+                        description,
+                        lease_ms,
+                    })?
+                } else {
+                    database.create_task(&CreateTaskRequest {
+                        idempotency_key,
+                        actor,
+                        work_item_id,
+                        title,
+                        description,
+                        simple,
+                    })?
                 };
-                let outcome = database.create_task(&request)?;
                 Ok(emit_success(COMMAND_TASK_CREATE, &outcome))
             }
             TaskCommand::Show { task } => {
@@ -864,6 +1358,69 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let outcome = database.set_task_approver(&request)?;
                 Ok(emit_success(COMMAND_TASK_APPROVER_SET, &outcome))
             }
+            TaskCommand::Complete {
+                task,
+                expected_version,
+                reason,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => close_task(
+                TaskClosureOutcomeKind::Completed,
+                CloseTaskArgs {
+                    task,
+                    expected_version,
+                    reason,
+                    idempotency_key,
+                    actor,
+                    session,
+                    harness,
+                    db_path,
+                },
+            ),
+            TaskCommand::Fail {
+                task,
+                expected_version,
+                reason,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => close_task(
+                TaskClosureOutcomeKind::Failed,
+                CloseTaskArgs {
+                    task,
+                    expected_version,
+                    reason: Some(reason),
+                    idempotency_key,
+                    actor,
+                    session,
+                    harness,
+                    db_path,
+                },
+            ),
+            TaskCommand::Cancel {
+                task,
+                expected_version,
+                reason,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => close_task(
+                TaskClosureOutcomeKind::Cancelled,
+                CloseTaskArgs {
+                    task,
+                    expected_version,
+                    reason: Some(reason),
+                    idempotency_key,
+                    actor,
+                    session,
+                    harness,
+                    db_path,
+                },
+            ),
         },
         Command::Stage { command } => match command {
             StageCommand::Add {
@@ -1102,6 +1659,351 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let outcome = database.remove_stage(&request)?;
                 Ok(emit_success(COMMAND_STAGE_REMOVE, &outcome))
             }
+            StageCommand::Assign {
+                stage,
+                expected_stage_version,
+                assignee,
+                clear_assignee,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let stage_id = parse_stage_id(&stage)?;
+                let expected_stage_version = parse_stage_version(expected_stage_version)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                // The verb assigns or clears; silence is not a request.
+                let assignee = match (assignee, clear_assignee) {
+                    (Some(value), false) => Some(validate_actor(&value)?),
+                    (None, true) => None,
+                    (None, false) => {
+                        return Err(OlorError::usage(
+                            "one of --assignee ACTOR or --clear-assignee is required",
+                        ));
+                    }
+                    (Some(_), true) => {
+                        return Err(OlorError::usage(
+                            "--assignee and --clear-assignee are mutually exclusive",
+                        ));
+                    }
+                };
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = AssignStageRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    assignee,
+                    expected_stage_version,
+                };
+                let outcome = database.assign_stage(&request)?;
+                Ok(emit_success(COMMAND_STAGE_ASSIGN, &outcome))
+            }
+            StageCommand::Supersede {
+                stage,
+                title,
+                description,
+                required,
+                optional,
+                expected_task_version,
+                expected_stage_version,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let stage_id = parse_stage_id(&stage)?;
+                let required = match resolve_required_flag(required, optional)? {
+                    Some(value) => value,
+                    None => {
+                        return Err(OlorError::usage(
+                            "one of --required or --optional is required on `stage supersede`",
+                        ));
+                    }
+                };
+                let expected_task_version = parse_expected_version(expected_task_version)?;
+                let expected_stage_version = parse_stage_version(expected_stage_version)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+                let title = validate_title(&title)?;
+                let description = validate_description(description.as_deref())?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = SupersedeStageRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    title,
+                    description,
+                    required,
+                    expected_task_version,
+                    expected_stage_version,
+                };
+                let outcome = database.supersede_stage(&request)?;
+                Ok(emit_success(COMMAND_STAGE_SUPERSEDE, &outcome))
+            }
+            StageCommand::Claim {
+                stage,
+                lease_ms,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let stage_id = parse_stage_id(&stage)?;
+                let lease_ms = parse_lease_ms(lease_ms)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = ClaimStageRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    lease_ms,
+                };
+                let outcome = database.claim_stage(&request)?;
+                Ok(emit_success(COMMAND_STAGE_CLAIM, &outcome))
+            }
+            StageCommand::Renew {
+                stage,
+                claim_id,
+                generation,
+                lease_ms,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let (stage_id, claim_id, generation) =
+                    parse_claim_fence(&stage, &claim_id, generation)?;
+                let lease_ms = parse_lease_ms(lease_ms)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = RenewClaimRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    claim_id,
+                    generation,
+                    lease_ms,
+                };
+                let outcome = database.renew_claim(&request)?;
+                Ok(emit_success(COMMAND_STAGE_RENEW, &outcome))
+            }
+            StageCommand::Release {
+                stage,
+                claim_id,
+                generation,
+                reason,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let (stage_id, claim_id, generation) =
+                    parse_claim_fence(&stage, &claim_id, generation)?;
+                let reason = validate_optional_reason(reason.as_deref())?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = ReleaseClaimRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    claim_id,
+                    generation,
+                    reason,
+                };
+                let outcome = database.release_claim(&request)?;
+                Ok(emit_success(COMMAND_STAGE_RELEASE, &outcome))
+            }
+            StageCommand::Recover {
+                stage,
+                claim_id,
+                generation,
+                reason,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let (stage_id, claim_id, generation) =
+                    parse_claim_fence(&stage, &claim_id, generation)?;
+                let reason = validate_optional_reason(reason.as_deref())?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = RecoverClaimRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    claim_id,
+                    generation,
+                    reason,
+                };
+                let outcome = database.recover_claim(&request)?;
+                Ok(emit_success(COMMAND_STAGE_RECOVER, &outcome))
+            }
+            StageCommand::Transfer {
+                stage,
+                claim_id,
+                generation,
+                to,
+                lease_ms,
+                reason,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let (stage_id, claim_id, generation) =
+                    parse_claim_fence(&stage, &claim_id, generation)?;
+                let to_actor = validate_actor(&to)?;
+                let lease_ms = parse_lease_ms(lease_ms)?;
+                let reason = validate_optional_reason(reason.as_deref())?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = TransferClaimRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    claim_id,
+                    generation,
+                    to_actor,
+                    lease_ms,
+                    reason,
+                };
+                let outcome = database.transfer_claim(&request)?;
+                Ok(emit_success(COMMAND_STAGE_TRANSFER, &outcome))
+            }
+            StageCommand::Submit {
+                stage,
+                claim_id,
+                generation,
+                outcome,
+                reason,
+                self_accept,
+                complete_task,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let (stage_id, claim_id, generation) =
+                    parse_claim_fence(&stage, &claim_id, generation)?;
+                let outcome = outcome.kind();
+                // `failed`/`blocked` explain themselves; `succeeded` may speak.
+                let reason = match outcome {
+                    SubmitOutcomeKind::Failed | SubmitOutcomeKind::Blocked => {
+                        Some(validate_reason(reason.as_deref().ok_or_else(|| {
+                            OlorError::usage("reason is required for failed or blocked submissions")
+                                .with_detail("field", json!("reason"))
+                        })?)?)
+                    }
+                    SubmitOutcomeKind::Succeeded => validate_optional_reason(reason.as_deref())?,
+                };
+                // A task is completed by accepting the stage that finished it.
+                if complete_task && !self_accept {
+                    return Err(OlorError::usage("--complete-task requires --self-accept")
+                        .with_detail("field", json!("complete_task")));
+                }
+                // Only an accepted attempt can complete a task, and only
+                // `succeeded` carries a review state at all.
+                if self_accept && outcome != SubmitOutcomeKind::Succeeded {
+                    return Err(
+                        OlorError::usage("--self-accept requires --outcome succeeded")
+                            .with_detail("field", json!("self_accept")),
+                    );
+                }
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = SubmitAttemptRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    claim_id,
+                    generation,
+                    outcome,
+                    reason,
+                    self_accept,
+                    complete_task,
+                };
+                let outcome = database.submit_attempt(&request)?;
+                Ok(emit_success(COMMAND_STAGE_SUBMIT, &outcome))
+            }
+            StageCommand::Accept {
+                stage,
+                attempt,
+                reason,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let stage_id = parse_stage_id(&stage)?;
+                let attempt_id = parse_attempt_id(&attempt)?;
+                let reason = validate_optional_reason(reason.as_deref())?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = AcceptAttemptRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    attempt_id,
+                    reason,
+                };
+                let outcome = database.accept_attempt(&request)?;
+                Ok(emit_success(COMMAND_STAGE_ACCEPT, &outcome))
+            }
+            StageCommand::Reject {
+                stage,
+                attempt,
+                reason,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let stage_id = parse_stage_id(&stage)?;
+                let attempt_id = parse_attempt_id(&attempt)?;
+                let reason = validate_reason(&reason)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = RejectAttemptRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    attempt_id,
+                    reason,
+                };
+                let outcome = database.reject_attempt(&request)?;
+                Ok(emit_success(COMMAND_STAGE_REJECT, &outcome))
+            }
         },
         Command::Worktree { command } => match command {
             WorktreeCommand::Inspect { path } => {
@@ -1125,6 +2027,109 @@ fn parse_stage_id(text: &str) -> Result<StageId, OlorError> {
     StageId::parse(text).map_err(|error| {
         OlorError::usage(format!("invalid stage id: {error}")).with_detail("id", json!(text))
     })
+}
+
+fn parse_attempt_id(text: &str) -> Result<AttemptId, OlorError> {
+    AttemptId::parse(text).map_err(|error| {
+        OlorError::usage(format!("invalid --attempt id: {error}")).with_detail("id", json!(text))
+    })
+}
+
+/// A caller-supplied receipt key; the same text used by every write verb.
+fn parse_idempotency_key(key: &str) -> Result<IdempotencyKey, OlorError> {
+    IdempotencyKey::parse(key)
+        .map_err(|error| OlorError::usage(format!("invalid --idempotency-key: {error}")))
+}
+
+/// `--lease-ms`, validated against the frozen lease bounds (§1.4).
+fn parse_lease_ms(lease_ms: Option<i64>) -> Result<Option<LeaseDuration>, OlorError> {
+    lease_ms.map(LeaseDuration::from_millis).transpose()
+}
+
+/// `--generation`, validated as a positive fencing counter.
+fn parse_generation(value: i64) -> Result<Generation, OlorError> {
+    Generation::new(value).map_err(|error| {
+        OlorError::usage(format!("invalid --generation: {error}"))
+            .with_detail("field", json!("generation"))
+    })
+}
+
+/// `--expected-stage-version`, validated as a positive counter.
+fn parse_stage_version(value: i64) -> Result<Version, OlorError> {
+    Version::new(value).map_err(|error| {
+        OlorError::usage(format!(
+            "invalid --expected-stage-version: {}",
+            error.message()
+        ))
+        .with_detail("field", json!("expected_stage_version"))
+    })
+}
+
+/// The `(stage, claim, generation)` identity every claim verb fences with.
+fn parse_claim_fence(
+    stage: &str,
+    claim_id: &str,
+    generation: i64,
+) -> Result<(StageId, ClaimId, Generation), OlorError> {
+    let stage_id = parse_stage_id(stage)?;
+    let claim_id = ClaimId::parse(claim_id).map_err(|error| {
+        OlorError::usage(format!("invalid --claim-id: {error}")).with_detail("id", json!(claim_id))
+    })?;
+    Ok((stage_id, claim_id, parse_generation(generation)?))
+}
+
+/// Arguments shared by `task complete`, `task fail` and `task cancel`.
+struct CloseTaskArgs {
+    task: String,
+    expected_version: i64,
+    reason: Option<String>,
+    idempotency_key: String,
+    actor: String,
+    session: Option<String>,
+    harness: Option<String>,
+    db_path: Option<PathBuf>,
+}
+
+/// Shared body of the three terminal task verbs.
+///
+/// Only the outcome and the frozen envelope id differ. The reason rules are
+/// validated before the database is opened, so a bad invocation never mutates
+/// storage.
+fn close_task(kind: TaskClosureOutcomeKind, args: CloseTaskArgs) -> Result<ExitCode, OlorError> {
+    let task_id = parse_task_id(&args.task)?;
+    let expected_version = parse_expected_version(args.expected_version)?;
+    let idempotency_key = parse_idempotency_key(&args.idempotency_key)?;
+    let actor = ActorMetadata::parse(args.actor, args.session, args.harness)?;
+    let reason = match kind {
+        TaskClosureOutcomeKind::Completed => validate_optional_reason(args.reason.as_deref())?,
+        TaskClosureOutcomeKind::Failed | TaskClosureOutcomeKind::Cancelled => Some(
+            validate_reason(args.reason.as_deref().ok_or_else(|| {
+                OlorError::usage("reason is required for failed or cancelled tasks")
+                    .with_detail("field", json!("reason"))
+            })?)?,
+        ),
+    };
+
+    let db_path = resolve_db_path(args.db_path.as_deref())?;
+    let mut database = Database::open_read_write(&db_path)?;
+    let request = CloseTaskRequest {
+        idempotency_key,
+        actor,
+        task_id,
+        outcome: kind,
+        reason,
+        expected_version,
+    };
+    let outcome = database.close_task(&request)?;
+    Ok(emit_success(close_task_command(kind), &outcome))
+}
+
+const fn close_task_command(kind: TaskClosureOutcomeKind) -> &'static str {
+    match kind {
+        TaskClosureOutcomeKind::Completed => COMMAND_TASK_COMPLETE,
+        TaskClosureOutcomeKind::Failed => COMMAND_TASK_FAIL,
+        TaskClosureOutcomeKind::Cancelled => COMMAND_TASK_CANCEL,
+    }
 }
 
 /// Shared parsing of the two `stage depends` verbs.
