@@ -1,14 +1,18 @@
-//! Schema v1 and the additive v2 migration of the Phase 2 work model.
+//! Additive v2 and v3 migrations of the Phase 2 work model and the Phase 3
+//! execution model.
 //!
 //! `PRAGMA user_version` is set inside the same `BEGIN IMMEDIATE` transaction
 //! that creates or extends the tables, so an interrupted or failing migration
 //! leaves neither a table nor a version behind. A database that already holds
-//! objects we do not own is refused instead of being adopted; a v1 database
-//! containing an object whose name v2 needs is refused as a collision.
+//! objects we do not own is refused instead of being adopted; an older database
+//! containing a table whose name the next version needs is refused as a
+//! collision.
 //!
 //! v1 is frozen and never rewritten: its DDL text, its four tables and every
 //! stored row, receipt included, stay exactly as the Foundation left them. v2
-//! is additive and is the final Phase 2 DDL (`docs/phase-2-contract.md` §3).
+//! is the frozen Phase 2 DDL (`docs/phase-2-contract.md` §3) and v3 is the
+//! frozen Phase 3 DDL (`docs/phase-3-contract.md` §3.1); both are purely
+//! additive: no `ALTER TABLE`, no rewritten row.
 
 use std::cmp::Ordering;
 use std::path::Path;
@@ -27,8 +31,8 @@ pub(crate) const V1_TABLES: [&str; 4] = [
     "idempotency_keys",
 ];
 
-/// Every table this binary owns, in creation order.
-pub(crate) const OWNED_TABLES: [&str; 10] = [
+/// The ten tables of v1 + v2, in creation order.
+pub(crate) const V2_TABLES: [&str; 10] = [
     "repositories",
     "repository_remotes",
     "worktrees",
@@ -39,6 +43,25 @@ pub(crate) const OWNED_TABLES: [&str; 10] = [
     "task_editors",
     "stages",
     "stage_dependencies",
+];
+
+/// Every table this binary owns, in creation order.
+pub(crate) const OWNED_TABLES: [&str; 15] = [
+    "repositories",
+    "repository_remotes",
+    "worktrees",
+    "idempotency_keys",
+    "work_items",
+    "work_item_repositories",
+    "tasks",
+    "task_editors",
+    "stages",
+    "stage_dependencies",
+    "task_closures",
+    "stage_assignments",
+    "stage_supersessions",
+    "attempts",
+    "claims",
 ];
 
 /// Every v2 object name (tables and indexes) that a v1 database must not use.
@@ -54,6 +77,22 @@ const V2_OBJECT_NAMES: [&str; 11] = [
     "stages_task",
     "stage_dependencies",
     "stage_dependencies_predecessor",
+];
+
+/// Every v3 object name (tables and indexes) that a v2 database must not use.
+const V3_OBJECT_NAMES: [&str; 12] = [
+    "task_closures",
+    "stage_assignments",
+    "stage_assignments_task",
+    "stage_supersessions",
+    "stage_supersessions_task",
+    "attempts",
+    "attempts_task_stage",
+    "attempts_one_accepted_per_stage",
+    "attempts_one_pending_review_per_stage",
+    "claims",
+    "claims_one_open_per_stage",
+    "claims_open_by_task",
 ];
 
 /// Schema v1, verbatim from `docs/implementation-contract.md` §10.3.
@@ -198,6 +237,217 @@ CREATE INDEX stage_dependencies_predecessor
     ON stage_dependencies (task_id, depends_on_stage_id);
 "#;
 
+/// Schema v3, verbatim from `docs/phase-3-contract.md` §3.1.
+///
+/// Additive throughout: five new tables and seven new indexes, no `ALTER
+/// TABLE`, and no v1 or v2 object or row is touched. The `CHECK` constraints
+/// encode the execution lifecycle, so a row that contradicts itself cannot be
+/// stored even by hand.
+pub(crate) const V3_DDL: &str = r#"
+CREATE TABLE task_closures (
+    task_id           BLOB    NOT NULL PRIMARY KEY
+                              REFERENCES tasks(id) ON DELETE RESTRICT
+                              CHECK (typeof(task_id) = 'blob' AND length(task_id) = 16),
+    outcome           TEXT    NOT NULL
+                              CHECK (outcome IN ('completed', 'failed', 'cancelled')),
+    reason            TEXT,
+    closed_at_ms      INTEGER NOT NULL,
+    closed_by_actor   TEXT    NOT NULL CHECK (length(closed_by_actor) > 0),
+    closed_by_session TEXT,
+    closed_by_harness TEXT,
+    CHECK (
+        (outcome = 'completed' AND (reason IS NULL OR length(reason) > 0))
+        OR (outcome IN ('failed', 'cancelled') AND reason IS NOT NULL AND length(reason) > 0)
+    )
+) STRICT;
+
+CREATE TABLE stage_assignments (
+    stage_id            BLOB    NOT NULL PRIMARY KEY
+                                CHECK (typeof(stage_id) = 'blob' AND length(stage_id) = 16),
+    task_id             BLOB    NOT NULL
+                                CHECK (typeof(task_id) = 'blob' AND length(task_id) = 16),
+    assignee_actor      TEXT    NOT NULL CHECK (length(assignee_actor) > 0),
+    assigned_at_ms      INTEGER NOT NULL,
+    assigned_by_actor   TEXT    NOT NULL CHECK (length(assigned_by_actor) > 0),
+    assigned_by_session TEXT,
+    assigned_by_harness TEXT,
+    FOREIGN KEY (task_id, stage_id)
+        REFERENCES stages (task_id, id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE INDEX stage_assignments_task
+    ON stage_assignments (task_id, stage_id);
+
+CREATE TABLE stage_supersessions (
+    superseded_stage_id   BLOB    NOT NULL PRIMARY KEY
+                                  CHECK (typeof(superseded_stage_id) = 'blob' AND length(superseded_stage_id) = 16),
+    superseding_stage_id  BLOB    NOT NULL UNIQUE
+                                  CHECK (typeof(superseding_stage_id) = 'blob' AND length(superseding_stage_id) = 16),
+    task_id               BLOB    NOT NULL
+                                  CHECK (typeof(task_id) = 'blob' AND length(task_id) = 16),
+    superseded_at_ms      INTEGER NOT NULL,
+    superseded_by_actor   TEXT    NOT NULL CHECK (length(superseded_by_actor) > 0),
+    superseded_by_session TEXT,
+    superseded_by_harness TEXT,
+    CHECK (superseded_stage_id <> superseding_stage_id),
+    FOREIGN KEY (task_id, superseded_stage_id)
+        REFERENCES stages (task_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (task_id, superseding_stage_id)
+        REFERENCES stages (task_id, id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE INDEX stage_supersessions_task
+    ON stage_supersessions (task_id, superseded_stage_id);
+
+CREATE TABLE attempts (
+    id                      BLOB    NOT NULL PRIMARY KEY
+                                    CHECK (typeof(id) = 'blob' AND length(id) = 16),
+    task_id                 BLOB    NOT NULL
+                                    CHECK (typeof(task_id) = 'blob' AND length(task_id) = 16),
+    stage_id                BLOB    NOT NULL
+                                    CHECK (typeof(stage_id) = 'blob' AND length(stage_id) = 16),
+    attempt_number          INTEGER NOT NULL CHECK (attempt_number > 0),
+    claim_id                BLOB    NOT NULL UNIQUE
+                                    CHECK (typeof(claim_id) = 'blob' AND length(claim_id) = 16),
+    generation              INTEGER NOT NULL CHECK (generation > 0),
+    executor_actor          TEXT    NOT NULL CHECK (length(executor_actor) > 0),
+    executor_session        TEXT,
+    executor_harness        TEXT,
+    definition_revision     INTEGER NOT NULL CHECK (definition_revision > 0),
+    definition_title        TEXT    NOT NULL CHECK (length(definition_title) > 0),
+    definition_description  TEXT,
+    definition_required     INTEGER NOT NULL CHECK (definition_required IN (0, 1)),
+    started_at_ms           INTEGER NOT NULL,
+    lifecycle               TEXT    NOT NULL
+                                    CHECK (lifecycle IN ('active', 'interrupted', 'submitted')),
+    interruption_reason     TEXT
+                                    CHECK (interruption_reason IS NULL OR interruption_reason IN (
+                                        'claim_released', 'claim_recovered', 'claim_transferred',
+                                        'task_completed', 'task_failed', 'task_cancelled'
+                                    )),
+    interruption_note       TEXT    CHECK (interruption_note IS NULL OR length(interruption_note) > 0),
+    interrupted_at_ms       INTEGER,
+    interrupted_by_actor    TEXT    CHECK (interrupted_by_actor IS NULL OR length(interrupted_by_actor) > 0),
+    interrupted_by_session  TEXT,
+    interrupted_by_harness  TEXT,
+    execution_outcome       TEXT
+                                    CHECK (execution_outcome IS NULL OR execution_outcome IN ('succeeded', 'failed', 'blocked')),
+    outcome_reason          TEXT    CHECK (outcome_reason IS NULL OR length(outcome_reason) > 0),
+    submitted_at_ms         INTEGER,
+    review_state            TEXT
+                                    CHECK (review_state IS NULL OR review_state IN ('pending_review', 'accepted', 'rejected')),
+    review_reason           TEXT    CHECK (review_reason IS NULL OR length(review_reason) > 0),
+    reviewed_at_ms          INTEGER,
+    reviewed_by_actor       TEXT    CHECK (reviewed_by_actor IS NULL OR length(reviewed_by_actor) > 0),
+    reviewed_by_session     TEXT,
+    reviewed_by_harness     TEXT,
+    UNIQUE (stage_id, attempt_number),
+    UNIQUE (stage_id, generation),
+    UNIQUE (task_id, stage_id, id),
+    FOREIGN KEY (task_id, stage_id)
+        REFERENCES stages (task_id, id) ON DELETE RESTRICT,
+    CHECK (
+        (lifecycle = 'active'
+            AND interruption_reason IS NULL AND interruption_note IS NULL
+            AND interrupted_at_ms IS NULL AND interrupted_by_actor IS NULL
+            AND interrupted_by_session IS NULL AND interrupted_by_harness IS NULL
+            AND execution_outcome IS NULL AND outcome_reason IS NULL AND submitted_at_ms IS NULL
+            AND review_state IS NULL AND review_reason IS NULL AND reviewed_at_ms IS NULL
+            AND reviewed_by_actor IS NULL AND reviewed_by_session IS NULL AND reviewed_by_harness IS NULL)
+        OR
+        (lifecycle = 'interrupted'
+            AND interruption_reason IS NOT NULL AND interrupted_at_ms IS NOT NULL
+            AND interrupted_by_actor IS NOT NULL
+            AND execution_outcome IS NULL AND outcome_reason IS NULL AND submitted_at_ms IS NULL
+            AND review_state IS NULL AND review_reason IS NULL AND reviewed_at_ms IS NULL
+            AND reviewed_by_actor IS NULL AND reviewed_by_session IS NULL AND reviewed_by_harness IS NULL)
+        OR
+        (lifecycle = 'submitted'
+            AND interruption_reason IS NULL AND interruption_note IS NULL
+            AND interrupted_at_ms IS NULL AND interrupted_by_actor IS NULL
+            AND interrupted_by_session IS NULL AND interrupted_by_harness IS NULL
+            AND execution_outcome IS NOT NULL AND submitted_at_ms IS NOT NULL
+            AND (
+                (execution_outcome IN ('failed', 'blocked')
+                    AND outcome_reason IS NOT NULL
+                    AND review_state IS NULL AND review_reason IS NULL AND reviewed_at_ms IS NULL
+                    AND reviewed_by_actor IS NULL AND reviewed_by_session IS NULL AND reviewed_by_harness IS NULL)
+                OR
+                (execution_outcome = 'succeeded'
+                    AND (
+                        (review_state = 'pending_review'
+                            AND review_reason IS NULL AND reviewed_at_ms IS NULL
+                            AND reviewed_by_actor IS NULL AND reviewed_by_session IS NULL AND reviewed_by_harness IS NULL)
+                        OR
+                        (review_state = 'accepted'
+                            AND reviewed_at_ms IS NOT NULL AND reviewed_by_actor IS NOT NULL)
+                        OR
+                        (review_state = 'rejected'
+                            AND review_reason IS NOT NULL
+                            AND reviewed_at_ms IS NOT NULL AND reviewed_by_actor IS NOT NULL)
+                    ))
+            ))
+    )
+) STRICT;
+
+CREATE INDEX attempts_task_stage
+    ON attempts (task_id, stage_id, attempt_number);
+
+CREATE UNIQUE INDEX attempts_one_accepted_per_stage
+    ON attempts (stage_id)
+    WHERE review_state = 'accepted';
+
+CREATE UNIQUE INDEX attempts_one_pending_review_per_stage
+    ON attempts (stage_id)
+    WHERE review_state = 'pending_review';
+
+CREATE TABLE claims (
+    id               BLOB    NOT NULL PRIMARY KEY
+                             CHECK (typeof(id) = 'blob' AND length(id) = 16),
+    task_id          BLOB    NOT NULL
+                             CHECK (typeof(task_id) = 'blob' AND length(task_id) = 16),
+    stage_id         BLOB    NOT NULL
+                             CHECK (typeof(stage_id) = 'blob' AND length(stage_id) = 16),
+    attempt_id       BLOB    NOT NULL UNIQUE
+                             CHECK (typeof(attempt_id) = 'blob' AND length(attempt_id) = 16),
+    generation       INTEGER NOT NULL CHECK (generation > 0),
+    holder_actor     TEXT    NOT NULL CHECK (length(holder_actor) > 0),
+    holder_session   TEXT,
+    holder_harness   TEXT,
+    lease_ms         INTEGER NOT NULL CHECK (lease_ms > 0),
+    acquired_at_ms   INTEGER NOT NULL,
+    renewed_at_ms    INTEGER,
+    expires_at_ms    INTEGER NOT NULL CHECK (expires_at_ms > acquired_at_ms),
+    ended_at_ms      INTEGER,
+    end_reason       TEXT    CHECK (end_reason IS NULL OR end_reason IN (
+                                'submitted', 'released', 'recovered', 'transferred',
+                                'task_completed', 'task_failed', 'task_cancelled'
+                            )),
+    ended_by_actor   TEXT    CHECK (ended_by_actor IS NULL OR length(ended_by_actor) > 0),
+    ended_by_session TEXT,
+    ended_by_harness TEXT,
+    UNIQUE (stage_id, generation),
+    FOREIGN KEY (task_id, stage_id, attempt_id)
+        REFERENCES attempts (task_id, stage_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (id)
+        REFERENCES attempts (claim_id) ON DELETE RESTRICT,
+    CHECK (
+        (ended_at_ms IS NULL AND end_reason IS NULL AND ended_by_actor IS NULL
+            AND ended_by_session IS NULL AND ended_by_harness IS NULL)
+        OR
+        (ended_at_ms IS NOT NULL AND end_reason IS NOT NULL AND ended_by_actor IS NOT NULL)
+    )
+) STRICT;
+
+CREATE UNIQUE INDEX claims_one_open_per_stage
+    ON claims (stage_id)
+    WHERE ended_at_ms IS NULL;
+
+CREATE INDEX claims_open_by_task
+    ON claims (task_id, stage_id)
+    WHERE ended_at_ms IS NULL;
+"#;
+
 /// Read `PRAGMA user_version`; `0` means no schema has ever been applied.
 pub(crate) fn user_version(conn: &Connection, db_path: &Path) -> Result<i64, OlorError> {
     conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -233,35 +483,45 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<(),
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| conn::sql_failure(db_path, "begin the schema check", error))?;
     let found = user_version(&tx, db_path)?;
-    match found.cmp(&SCHEMA_VERSION) {
-        Ordering::Greater => Err(OlorError::schema_too_new(db_path, found, SCHEMA_VERSION)),
-        Ordering::Equal => {
-            ensure_tables_present(&tx, db_path, &OWNED_TABLES)?;
-            tx.commit()
-                .map_err(|error| conn::sql_failure(db_path, "close the schema check", error))
-        }
-        Ordering::Less => {
-            if found == 0 {
-                let existing = existing_objects(&tx, db_path)?;
-                if !existing.is_empty() {
-                    // Dropping the transaction rolls back; the file is untouched.
-                    return Err(refuse_foreign_schema(db_path, &existing));
-                }
-                apply_ddl(&tx, db_path, V1_DDL, "apply schema v1")?;
-            } else if found == 1 {
-                ensure_tables_present(&tx, db_path, &V1_TABLES)?;
-                refuse_v2_collision(&tx, db_path)?;
-            } else {
-                return Err(unsupported_version(db_path, found));
-            }
-
-            apply_ddl(&tx, db_path, V2_DDL, "apply schema v2")?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(|error| conn::sql_failure(db_path, "record the schema version", error))?;
-            tx.commit()
-                .map_err(|error| conn::sql_failure(db_path, "commit the schema migration", error))
-        }
+    if found > SCHEMA_VERSION {
+        return Err(OlorError::schema_too_new(db_path, found, SCHEMA_VERSION));
     }
+    if found == SCHEMA_VERSION {
+        ensure_tables_present(&tx, db_path, &OWNED_TABLES)?;
+        return tx
+            .commit()
+            .map_err(|error| conn::sql_failure(db_path, "close the schema check", error));
+    }
+    match found {
+        0 => {
+            let existing = existing_objects(&tx, db_path)?;
+            if !existing.is_empty() {
+                // Dropping the transaction rolls back; the file is untouched.
+                return Err(refuse_foreign_schema(db_path, &existing));
+            }
+            apply_ddl(&tx, db_path, V1_DDL, "apply schema v1")?;
+            apply_ddl(&tx, db_path, V2_DDL, "apply schema v2")?;
+            apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
+        }
+        1 => {
+            ensure_tables_present(&tx, db_path, &V1_TABLES)?;
+            refuse_collision(&tx, db_path, &V2_OBJECT_NAMES, 2)?;
+            refuse_collision(&tx, db_path, &V3_OBJECT_NAMES, 3)?;
+            apply_ddl(&tx, db_path, V2_DDL, "apply schema v2")?;
+            apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
+        }
+        2 => {
+            ensure_tables_present(&tx, db_path, &V2_TABLES)?;
+            refuse_collision(&tx, db_path, &V3_OBJECT_NAMES, 3)?;
+            apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
+        }
+        other => return Err(unsupported_version(db_path, other)),
+    }
+
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|error| conn::sql_failure(db_path, "record the schema version", error))?;
+    tx.commit()
+        .map_err(|error| conn::sql_failure(db_path, "commit the schema migration", error))
 }
 
 fn unsupported_version(db_path: &Path, found: i64) -> OlorError {
@@ -305,25 +565,30 @@ fn ensure_tables_present(
     }
 }
 
-/// A v1 database may not already hold a **table** whose name v2 needs: the
-/// migration is add-only, so adopting that name would silently take over a
-/// foreign or partial object.
+/// An older database may not already hold a **table** whose name the next
+/// version needs: the migration is add-only, so adopting that name would
+/// silently take over a foreign or partial object.
 ///
 /// Only tables are refused here, exactly like the v0 ownership check. A view or
-/// index that happens to use a v2 name is left to SQLite: the `CREATE`
+/// index that happens to use a needed name is left to SQLite: the `CREATE`
 /// statement fails inside the migration transaction and the whole migration
-/// rolls back, version included (see the rollback test).
-fn refuse_v2_collision(conn: &Connection, db_path: &Path) -> Result<(), OlorError> {
+/// rolls back, version included (see the rollback tests).
+fn refuse_collision(
+    conn: &Connection,
+    db_path: &Path,
+    names: &[&str],
+    target_version: i64,
+) -> Result<(), OlorError> {
     let existing = existing_objects(conn, db_path)?;
     let collided = existing
         .iter()
-        .find(|(kind, name)| kind == "table" && V2_OBJECT_NAMES.contains(&name.as_str()));
+        .find(|(kind, name)| kind == "table" && names.contains(&name.as_str()));
     match collided {
         None => Ok(()),
-        Some((kind, name)) => Err(OlorError::storage(
-            "refusing to migrate to schema v2: the database already contains a table that \
-             v2 needs",
-        )
+        Some((kind, name)) => Err(OlorError::storage(format!(
+            "refusing to migrate to schema v{target_version}: the database already contains a \
+             table that v{target_version} needs"
+        ))
         .with_detail("db_path", conn::path_detail(db_path))
         .with_detail("reason", json!("schema_collision"))
         .with_detail("kind", json!(kind))
@@ -425,6 +690,20 @@ mod tests {
             .expect("collect")
     }
 
+    fn index_names(conn: &Connection) -> Vec<String> {
+        let mut statement = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' \
+                 ORDER BY name",
+            )
+            .expect("prepare");
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect")
+    }
+
     #[test]
     fn v1_and_v2_ddl_create_exactly_the_frozen_tables() {
         let conn = in_memory();
@@ -437,10 +716,148 @@ mod tests {
         });
 
         apply_ddl(&conn, Path::new(":memory:"), V2_DDL, "apply v2").expect("v2 applies");
+        let mut expected: Vec<String> = V2_TABLES.iter().map(|name| (*name).to_owned()).collect();
+        expected.sort();
+        assert_eq!(table_names(&conn), expected);
+    }
+
+    #[test]
+    fn the_v3_ddl_is_additive_and_creates_the_execution_tables() {
+        let conn = in_memory();
+        for (ddl, context) in [
+            (V1_DDL, "apply v1"),
+            (V2_DDL, "apply v2"),
+            (V3_DDL, "apply v3"),
+        ] {
+            apply_ddl(&conn, Path::new(":memory:"), ddl, context).expect(context);
+        }
+
         let mut expected: Vec<String> =
             OWNED_TABLES.iter().map(|name| (*name).to_owned()).collect();
         expected.sort();
-        assert_eq!(table_names(&conn), expected);
+        assert_eq!(
+            table_names(&conn),
+            expected,
+            "v3 adds no table we do not own"
+        );
+        assert_eq!(OWNED_TABLES.len(), 15);
+
+        // The v3 indexes are exactly the four plain ones and the three partial
+        // unique constraints the execution state machine relies on.
+        let indexes = index_names(&conn);
+        for index in [
+            "stage_assignments_task",
+            "stage_supersessions_task",
+            "attempts_task_stage",
+            "attempts_one_accepted_per_stage",
+            "attempts_one_pending_review_per_stage",
+            "claims_one_open_per_stage",
+            "claims_open_by_task",
+        ] {
+            assert!(indexes.iter().any(|name| name == index), "missing {index}");
+        }
+        assert!(
+            V3_OBJECT_NAMES
+                .iter()
+                .all(|name| table_names(&conn).iter().any(|table| table == name)
+                    || indexes.iter().any(|index| index == name)),
+            "every reserved v3 name must exist after the v3 DDL"
+        );
+    }
+
+    #[test]
+    fn the_v3_partial_indexes_and_lifecycle_check_reject_contradictory_rows() {
+        let conn = in_memory();
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("pragma");
+        for (ddl, context) in [
+            (V1_DDL, "apply v1"),
+            (V2_DDL, "apply v2"),
+            (V3_DDL, "apply v3"),
+        ] {
+            apply_ddl(&conn, Path::new(":memory:"), ddl, context).expect(context);
+        }
+
+        conn.execute(
+            "INSERT INTO work_items (id, title, description, version, created_at_ms, \
+             created_by_actor) VALUES (?1, 'work', NULL, 1, 1, 'agent-1')",
+            rusqlite::params![vec![1_u8; 16]],
+        )
+        .expect("work item");
+        conn.execute(
+            "INSERT INTO tasks (id, work_item_id, title, description, owner_actor, \
+             default_approver_actor, version, created_at_ms, created_by_actor) \
+             VALUES (?1, ?2, 'task', NULL, 'agent-1', NULL, 1, 1, 'agent-1')",
+            rusqlite::params![vec![2_u8; 16], vec![1_u8; 16]],
+        )
+        .expect("task");
+        conn.execute(
+            "INSERT INTO stages (id, task_id, title, description, required, approver_actor, \
+             definition_revision, version, created_at_ms, created_by_actor) \
+             VALUES (?1, ?2, 'stage', NULL, 1, NULL, 1, 1, 1, 'agent-1')",
+            rusqlite::params![vec![3_u8; 16], vec![2_u8; 16]],
+        )
+        .expect("stage");
+
+        // One open claim per stage, even when the open claim has expired.
+        let claim = |id: u8, attempt: u8| {
+            conn.execute(
+                "INSERT INTO attempts (id, task_id, stage_id, attempt_number, claim_id, \
+                 generation, executor_actor, definition_revision, definition_title, \
+                 definition_required, started_at_ms, lifecycle) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?4, 'agent-1', 1, 'stage', 1, 1, 'active')",
+                rusqlite::params![
+                    vec![attempt; 16],
+                    vec![2_u8; 16],
+                    vec![3_u8; 16],
+                    i64::from(attempt),
+                    vec![id; 16]
+                ],
+            )
+        };
+        claim(10, 20).expect("first attempt");
+        conn.execute(
+            "INSERT INTO claims (id, task_id, stage_id, attempt_id, generation, holder_actor, \
+             lease_ms, acquired_at_ms, expires_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, 20, 'agent-1', 1, 1_000, 1_001)",
+            rusqlite::params![
+                vec![10_u8; 16],
+                vec![2_u8; 16],
+                vec![3_u8; 16],
+                vec![20_u8; 16]
+            ],
+        )
+        .expect("first open claim");
+
+        claim(11, 21).expect("second attempt");
+        conn.execute(
+            "INSERT INTO claims (id, task_id, stage_id, attempt_id, generation, holder_actor, \
+             lease_ms, acquired_at_ms, expires_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, 21, 'agent-1', 1, 5_000, 5_001)",
+            rusqlite::params![
+                vec![11_u8; 16],
+                vec![2_u8; 16],
+                vec![3_u8; 16],
+                vec![21_u8; 16]
+            ],
+        )
+        .expect_err("an expired open claim still occupies the stage");
+
+        // `failed` + `accepted` is unrepresentable, and a submitted failure owes
+        // a reason.
+        conn.execute(
+            "UPDATE attempts SET lifecycle = 'submitted', execution_outcome = 'failed', \
+             outcome_reason = 'boom', submitted_at_ms = 2, review_state = 'accepted', \
+             reviewed_at_ms = 3, reviewed_by_actor = 'agent-1' WHERE id = ?1",
+            rusqlite::params![vec![20_u8; 16]],
+        )
+        .expect_err("failed + accepted must be rejected");
+        conn.execute(
+            "UPDATE attempts SET lifecycle = 'submitted', execution_outcome = 'failed', \
+             submitted_at_ms = 2 WHERE id = ?1",
+            rusqlite::params![vec![20_u8; 16]],
+        )
+        .expect_err("a failed outcome owes a reason");
     }
 
     #[test]

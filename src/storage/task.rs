@@ -189,6 +189,7 @@ impl Database {
                 Ok(CreateTaskOutcome {
                     task,
                     stages,
+                    initial_claim: None,
                     replayed: false,
                 })
             },

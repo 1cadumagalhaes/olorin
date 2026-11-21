@@ -12,13 +12,15 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::error::OlorError;
-use crate::ids::{RepositoryId, StageId, TaskId, WorkItemId, WorktreeId};
+use crate::ids::{AttemptId, ClaimId, RepositoryId, StageId, TaskId, WorkItemId, WorktreeId};
 use crate::models::{
-    ActorMetadata, GitLocation, PhysicalGitContext, RepositoryRecord, StageDependency, StageRecord,
-    TaskRecord, WorkItemRecord, WorktreeRecord,
+    ActorMetadata, AttemptInterruptionReason, AttemptLifecycle, AttemptRecord, AttemptSubmission,
+    ClaimEndReason, ClaimRecord, GitLocation, PhysicalGitContext, RepositoryRecord, ReviewState,
+    StageDefinitionSnapshot, StageDependency, StageRecord, TaskRecord, TaskStatus, WorkItemRecord,
+    WorktreeRecord,
 };
-use crate::time::Timestamp;
-use crate::version::Version;
+use crate::time::{LeaseDuration, Timestamp};
+use crate::version::{Generation, Version};
 
 /// Canonical identity of the registration target.
 ///
@@ -160,6 +162,11 @@ pub(crate) fn text(row: &Row<'_>, table: &str, column: &str) -> Result<String, O
 
 fn optional_text(row: &Row<'_>, table: &str, column: &str) -> Result<Option<String>, OlorError> {
     row.get::<_, Option<String>>(column)
+        .map_err(|error| type_mismatch(table, column, &error))
+}
+
+fn optional_integer(row: &Row<'_>, table: &str, column: &str) -> Result<Option<i64>, OlorError> {
+    row.get::<_, Option<i64>>(column)
         .map_err(|error| type_mismatch(table, column, &error))
 }
 
@@ -357,4 +364,774 @@ pub(crate) fn stage_dependency_record(row: &Row<'_>) -> Result<StageDependency, 
             "created_at_ms",
         )?),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 execution rows (`docs/phase-3-contract.md` §3, §4, §6)
+//
+// The v3 tables are `STRICT` and their `CHECK` constraints already refuse a
+// self-contradictory row. Every value is nonetheless validated again here: a
+// row written by an older or foreign writer must surface as
+// `invalid_persisted_data`, never as a panic and never as a silently repaired
+// record.
+// ---------------------------------------------------------------------------
+
+fn timestamp(row: &Row<'_>, table: &str, column: &str) -> Result<Timestamp, OlorError> {
+    Ok(Timestamp::from_unix_millis(integer(row, table, column)?))
+}
+
+fn optional_timestamp(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<Option<Timestamp>, OlorError> {
+    Ok(optional_integer(row, table, column)?.map(Timestamp::from_unix_millis))
+}
+
+/// Decode a required actor identity plus its optional session/harness pair.
+fn actor(
+    row: &Row<'_>,
+    table: &str,
+    actor_column: &str,
+    session_column: &str,
+    harness_column: &str,
+) -> Result<ActorMetadata, OlorError> {
+    let actor = required_text(row, table, actor_column)?;
+    let session = optional_text(row, table, session_column)?;
+    let harness = optional_text(row, table, harness_column)?;
+    ActorMetadata::parse(actor, session, harness).map_err(|error| {
+        invalid(
+            table,
+            actor_column,
+            "invalid_actor",
+            format!("stored {table}.{actor_column} is not valid actor metadata: {error}"),
+        )
+    })
+}
+
+/// A reason that the domain requires to be present and non-empty.
+fn required_reason(reason: Option<String>, table: &str, column: &str) -> Result<String, OlorError> {
+    match reason {
+        Some(text) if !text.is_empty() => Ok(text),
+        Some(_) => Err(invalid(
+            table,
+            column,
+            "empty_text",
+            format!("stored {table}.{column} is empty"),
+        )),
+        None => Err(invalid(
+            table,
+            column,
+            "missing_reason",
+            format!("stored {table}.{column} is required for this row"),
+        )),
+    }
+}
+
+fn inconsistent(table: &str, column: &str, reason: &str, message: String) -> OlorError {
+    invalid(table, column, reason, message)
+}
+
+pub(crate) fn attempt_id(row: &Row<'_>, table: &str, column: &str) -> Result<AttemptId, OlorError> {
+    let bytes = blob(row, table, column)?;
+    AttemptId::from_blob(&bytes).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "id_blob_length",
+            format!("stored {table}.{column} is not a 16-byte attempt id: {error}"),
+        )
+    })
+}
+
+pub(crate) fn claim_id(row: &Row<'_>, table: &str, column: &str) -> Result<ClaimId, OlorError> {
+    let bytes = blob(row, table, column)?;
+    ClaimId::from_blob(&bytes).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "id_blob_length",
+            format!("stored {table}.{column} is not a 16-byte claim id: {error}"),
+        )
+    })
+}
+
+/// Decode a stored `Generation` column, rejecting `0` and negative values.
+pub(crate) fn generation(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<Generation, OlorError> {
+    let value = integer(row, table, column)?;
+    Generation::from_db(value).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "invalid_generation",
+            format!("stored {table}.{column} is not a positive generation: {error}"),
+        )
+    })
+}
+
+/// Decode a stored lease duration, re-checking the contract bounds.
+pub(crate) fn lease_duration(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<LeaseDuration, OlorError> {
+    let value = integer(row, table, column)?;
+    LeaseDuration::from_db(value).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "invalid_lease_ms",
+            format!("stored {table}.{column} is not a valid lease duration: {error}"),
+        )
+    })
+}
+
+fn interruption_reason(value: &str) -> Option<AttemptInterruptionReason> {
+    match value {
+        "claim_released" => Some(AttemptInterruptionReason::ClaimReleased),
+        "claim_recovered" => Some(AttemptInterruptionReason::ClaimRecovered),
+        "claim_transferred" => Some(AttemptInterruptionReason::ClaimTransferred),
+        "task_completed" => Some(AttemptInterruptionReason::TaskCompleted),
+        "task_failed" => Some(AttemptInterruptionReason::TaskFailed),
+        "task_cancelled" => Some(AttemptInterruptionReason::TaskCancelled),
+        _ => None,
+    }
+}
+
+fn claim_end_reason(value: &str) -> Option<ClaimEndReason> {
+    match value {
+        "submitted" => Some(ClaimEndReason::Submitted),
+        "released" => Some(ClaimEndReason::Released),
+        "recovered" => Some(ClaimEndReason::Recovered),
+        "transferred" => Some(ClaimEndReason::Transferred),
+        "task_completed" => Some(ClaimEndReason::TaskCompleted),
+        "task_failed" => Some(ClaimEndReason::TaskFailed),
+        "task_cancelled" => Some(ClaimEndReason::TaskCancelled),
+        _ => None,
+    }
+}
+
+/// Decode one `task_closures` row into the task's terminal status.
+///
+/// The absence of a row is [`TaskStatus::Open`]; that decision belongs to the
+/// caller, which distinguishes "no closure" from "undecodable closure".
+pub(crate) fn task_closure_record(row: &Row<'_>) -> Result<TaskStatus, OlorError> {
+    const TABLE: &str = "task_closures";
+    let outcome = required_text(row, TABLE, "outcome")?;
+    let reason = optional_text(row, TABLE, "reason")?;
+    if reason.as_deref() == Some("") {
+        return Err(invalid(
+            TABLE,
+            "reason",
+            "empty_text",
+            "stored task_closures.reason is empty".to_owned(),
+        ));
+    }
+    let closed_at_ms = timestamp(row, TABLE, "closed_at_ms")?;
+    let closed_by = actor(
+        row,
+        TABLE,
+        "closed_by_actor",
+        "closed_by_session",
+        "closed_by_harness",
+    )?;
+    match outcome.as_str() {
+        "completed" => Ok(TaskStatus::Completed {
+            reason,
+            closed_at_ms,
+            closed_by,
+        }),
+        "failed" => Ok(TaskStatus::Failed {
+            reason: required_reason(reason, TABLE, "reason")?,
+            closed_at_ms,
+            closed_by,
+        }),
+        "cancelled" => Ok(TaskStatus::Cancelled {
+            reason: required_reason(reason, TABLE, "reason")?,
+            closed_at_ms,
+            closed_by,
+        }),
+        other => Err(invalid(
+            TABLE,
+            "outcome",
+            "unknown_outcome",
+            format!("stored task_closures.outcome is not a terminal outcome: `{other}`"),
+        )),
+    }
+}
+
+/// Optional review state of a `succeeded` submission.
+fn review_record(row: &Row<'_>) -> Result<Option<ReviewState>, OlorError> {
+    const TABLE: &str = "attempts";
+    let state = optional_text(row, TABLE, "review_state")?;
+    let reason = optional_text(row, TABLE, "review_reason")?;
+    let reviewed_at_ms = optional_timestamp(row, TABLE, "reviewed_at_ms")?;
+    let has_reviewer = optional_text(row, TABLE, "reviewed_by_actor")?.is_some()
+        || optional_text(row, TABLE, "reviewed_by_session")?.is_some()
+        || optional_text(row, TABLE, "reviewed_by_harness")?.is_some();
+
+    let Some(state) = state else {
+        if reason.is_some() || reviewed_at_ms.is_some() || has_reviewer {
+            return Err(inconsistent(
+                TABLE,
+                "review_state",
+                "review_inconsistent",
+                "stored attempts row carries review fields without a review state".to_owned(),
+            ));
+        }
+        return Ok(None);
+    };
+
+    match state.as_str() {
+        "pending_review" => {
+            if reason.is_some() || reviewed_at_ms.is_some() || has_reviewer {
+                return Err(inconsistent(
+                    TABLE,
+                    "review_state",
+                    "review_inconsistent",
+                    "a pending review carries no reviewer and no reason".to_owned(),
+                ));
+            }
+            Ok(Some(ReviewState::PendingReview))
+        }
+        "accepted" => Ok(Some(ReviewState::Accepted {
+            reason,
+            reviewed_at_ms: required_timestamp(row, TABLE, "reviewed_at_ms")?,
+            reviewed_by: actor(
+                row,
+                TABLE,
+                "reviewed_by_actor",
+                "reviewed_by_session",
+                "reviewed_by_harness",
+            )?,
+        })),
+        "rejected" => Ok(Some(ReviewState::Rejected {
+            reason: required_reason(reason, TABLE, "review_reason")?,
+            reviewed_at_ms: required_timestamp(row, TABLE, "reviewed_at_ms")?,
+            reviewed_by: actor(
+                row,
+                TABLE,
+                "reviewed_by_actor",
+                "reviewed_by_session",
+                "reviewed_by_harness",
+            )?,
+        })),
+        other => Err(invalid(
+            TABLE,
+            "review_state",
+            "unknown_review_state",
+            format!("stored attempts.review_state is not a review state: `{other}`"),
+        )),
+    }
+}
+
+fn required_timestamp(row: &Row<'_>, table: &str, column: &str) -> Result<Timestamp, OlorError> {
+    optional_timestamp(row, table, column)?.ok_or_else(|| {
+        invalid(
+            table,
+            column,
+            "missing_timestamp",
+            format!("stored {table}.{column} is required for this row"),
+        )
+    })
+}
+
+/// Decode one `attempts` row, validating lifecycle/outcome/review consistency.
+pub(crate) fn attempt_record(row: &Row<'_>) -> Result<AttemptRecord, OlorError> {
+    const TABLE: &str = "attempts";
+    let lifecycle = required_text(row, TABLE, "lifecycle")?;
+    let interruption = optional_interruption(row)?;
+    let submission = optional_submission(row)?;
+
+    let state = match lifecycle.as_str() {
+        "active" => {
+            if interruption.is_some() || submission.is_some() {
+                return Err(inconsistent(
+                    TABLE,
+                    "lifecycle",
+                    "lifecycle_inconsistent",
+                    "an active attempt carries submission or interruption fields".to_owned(),
+                ));
+            }
+            AttemptLifecycle::Active
+        }
+        "interrupted" => match interruption {
+            Some((interruption_reason, reason, interrupted_at_ms, interrupted_by)) => {
+                AttemptLifecycle::Interrupted {
+                    interruption_reason,
+                    reason,
+                    interrupted_at_ms,
+                    interrupted_by,
+                }
+            }
+            None => {
+                return Err(inconsistent(
+                    TABLE,
+                    "interruption_reason",
+                    "lifecycle_inconsistent",
+                    "an interrupted attempt owes an interruption reason".to_owned(),
+                ));
+            }
+        },
+        "submitted" => {
+            if interruption.is_some() {
+                return Err(inconsistent(
+                    TABLE,
+                    "lifecycle",
+                    "lifecycle_inconsistent",
+                    "a submitted attempt carries interruption fields".to_owned(),
+                ));
+            }
+            AttemptLifecycle::Submitted {
+                submission: submission.ok_or_else(|| {
+                    inconsistent(
+                        TABLE,
+                        "execution_outcome",
+                        "lifecycle_inconsistent",
+                        "a submitted attempt owes an execution outcome".to_owned(),
+                    )
+                })?,
+            }
+        }
+        other => {
+            return Err(invalid(
+                TABLE,
+                "lifecycle",
+                "unknown_lifecycle",
+                format!("stored attempts.lifecycle is not a lifecycle: `{other}`"),
+            ));
+        }
+    };
+
+    Ok(AttemptRecord {
+        id: attempt_id(row, TABLE, "id")?,
+        stage_id: stage_id(row, TABLE, "stage_id")?,
+        task_id: task_id(row, TABLE, "task_id")?,
+        attempt_number: version(row, TABLE, "attempt_number")?,
+        claim_id: claim_id(row, TABLE, "claim_id")?,
+        generation: generation(row, TABLE, "generation")?,
+        executor: actor(
+            row,
+            TABLE,
+            "executor_actor",
+            "executor_session",
+            "executor_harness",
+        )?,
+        definition: StageDefinitionSnapshot {
+            definition_revision: version(row, TABLE, "definition_revision")?,
+            title: required_text(row, TABLE, "definition_title")?,
+            description: optional_text(row, TABLE, "definition_description")?,
+            required: boolean(row, TABLE, "definition_required")?,
+        },
+        started_at_ms: timestamp(row, TABLE, "started_at_ms")?,
+        state,
+    })
+}
+
+/// The interruption tuple of an attempts row, present only when the lifecycle
+/// is `interrupted`; a partially written interruption is rejected.
+type InterruptionFields = (
+    AttemptInterruptionReason,
+    Option<String>,
+    Timestamp,
+    ActorMetadata,
+);
+
+fn optional_interruption(row: &Row<'_>) -> Result<Option<InterruptionFields>, OlorError> {
+    const TABLE: &str = "attempts";
+    let interruption_reason = optional_text(row, TABLE, "interruption_reason")?;
+    let note = optional_text(row, TABLE, "interruption_note")?;
+    let interrupted_at_ms = optional_timestamp(row, TABLE, "interrupted_at_ms")?;
+    let has_actor = optional_text(row, TABLE, "interrupted_by_actor")?.is_some()
+        || optional_text(row, TABLE, "interrupted_by_session")?.is_some()
+        || optional_text(row, TABLE, "interrupted_by_harness")?.is_some();
+
+    let Some(reason) = interruption_reason else {
+        if note.is_some() || interrupted_at_ms.is_some() || has_actor {
+            return Err(inconsistent(
+                TABLE,
+                "interruption_reason",
+                "lifecycle_inconsistent",
+                "stored attempts row carries interruption fields without a reason".to_owned(),
+            ));
+        }
+        return Ok(None);
+    };
+    let reason = interruption_reason_value(&reason, TABLE)?;
+    let interrupted_at_ms = interrupted_at_ms.ok_or_else(|| {
+        inconsistent(
+            TABLE,
+            "interrupted_at_ms",
+            "lifecycle_inconsistent",
+            "an interrupted attempt owes an interruption instant".to_owned(),
+        )
+    })?;
+    let interrupted_by = actor(
+        row,
+        TABLE,
+        "interrupted_by_actor",
+        "interrupted_by_session",
+        "interrupted_by_harness",
+    )?;
+    Ok(Some((reason, note, interrupted_at_ms, interrupted_by)))
+}
+
+fn interruption_reason_value(
+    value: &str,
+    table: &str,
+) -> Result<AttemptInterruptionReason, OlorError> {
+    interruption_reason(value).ok_or_else(|| {
+        invalid(
+            table,
+            "interruption_reason",
+            "unknown_interruption_reason",
+            format!("stored attempts.interruption_reason is not an interruption reason: `{value}`"),
+        )
+    })
+}
+
+/// The execution outcome of a submitted attempts row.
+fn optional_submission(row: &Row<'_>) -> Result<Option<AttemptSubmission>, OlorError> {
+    const TABLE: &str = "attempts";
+    let outcome = optional_text(row, TABLE, "execution_outcome")?;
+    let reason = optional_text(row, TABLE, "outcome_reason")?;
+    let submitted_at_ms = optional_timestamp(row, TABLE, "submitted_at_ms")?;
+    let review = review_record(row)?;
+
+    let Some(outcome) = outcome else {
+        if reason.is_some() || submitted_at_ms.is_some() || review.is_some() {
+            return Err(inconsistent(
+                TABLE,
+                "execution_outcome",
+                "lifecycle_inconsistent",
+                "stored attempts row carries submission fields without an outcome".to_owned(),
+            ));
+        }
+        return Ok(None);
+    };
+
+    let submitted_at_ms = submitted_at_ms.ok_or_else(|| {
+        inconsistent(
+            TABLE,
+            "submitted_at_ms",
+            "lifecycle_inconsistent",
+            "a submitted attempt owes a submission instant".to_owned(),
+        )
+    })?;
+    match outcome.as_str() {
+        "succeeded" => {
+            let review = review.ok_or_else(|| {
+                inconsistent(
+                    TABLE,
+                    "review_state",
+                    "review_inconsistent",
+                    "a succeeded submission owes a review state".to_owned(),
+                )
+            })?;
+            Ok(Some(AttemptSubmission::Succeeded {
+                reason,
+                submitted_at_ms,
+                review,
+            }))
+        }
+        "failed" => {
+            if review.is_some() {
+                return Err(inconsistent(
+                    TABLE,
+                    "review_state",
+                    "review_inconsistent",
+                    "only a succeeded submission can be reviewed".to_owned(),
+                ));
+            }
+            Ok(Some(AttemptSubmission::Failed {
+                reason: required_reason(reason, TABLE, "outcome_reason")?,
+                submitted_at_ms,
+            }))
+        }
+        "blocked" => {
+            if review.is_some() {
+                return Err(inconsistent(
+                    TABLE,
+                    "review_state",
+                    "review_inconsistent",
+                    "only a succeeded submission can be reviewed".to_owned(),
+                ));
+            }
+            Ok(Some(AttemptSubmission::Blocked {
+                reason: required_reason(reason, TABLE, "outcome_reason")?,
+                submitted_at_ms,
+            }))
+        }
+        other => Err(invalid(
+            TABLE,
+            "execution_outcome",
+            "unknown_execution_outcome",
+            format!("stored attempts.execution_outcome is not an outcome: `{other}`"),
+        )),
+    }
+}
+
+/// Decode one `claims` row, deriving `Active`/`Stale` from `now`.
+pub(crate) fn claim_record(row: &Row<'_>, now: Timestamp) -> Result<ClaimRecord, OlorError> {
+    const TABLE: &str = "claims";
+    let ended_at_ms = optional_timestamp(row, TABLE, "ended_at_ms")?;
+    let end_reason = optional_text(row, TABLE, "end_reason")?;
+    let ended_by_actor = optional_text(row, TABLE, "ended_by_actor")?;
+    let ended_by_session = optional_text(row, TABLE, "ended_by_session")?;
+    let ended_by_harness = optional_text(row, TABLE, "ended_by_harness")?;
+
+    let ended = match (ended_at_ms, end_reason) {
+        (None, None) => {
+            if ended_by_actor.is_some() || ended_by_session.is_some() || ended_by_harness.is_some()
+            {
+                return Err(inconsistent(
+                    TABLE,
+                    "ended_by_actor",
+                    "claim_end_inconsistent",
+                    "an open claim carries no ending actor".to_owned(),
+                ));
+            }
+            None
+        }
+        (Some(ended_at_ms), Some(end_reason)) => Some((
+            claim_end_reason_value(&end_reason, TABLE)?,
+            ended_at_ms,
+            actor(
+                row,
+                TABLE,
+                "ended_by_actor",
+                "ended_by_session",
+                "ended_by_harness",
+            )?,
+        )),
+        _ => {
+            return Err(inconsistent(
+                TABLE,
+                "ended_at_ms",
+                "claim_end_inconsistent",
+                "stored claims row has a partial claim end".to_owned(),
+            ));
+        }
+    };
+
+    let acquired_at_ms = timestamp(row, TABLE, "acquired_at_ms")?;
+    let expires_at_ms = timestamp(row, TABLE, "expires_at_ms")?;
+    if expires_at_ms <= acquired_at_ms {
+        return Err(invalid(
+            TABLE,
+            "expires_at_ms",
+            "invalid_lease_window",
+            format!(
+                "stored claims.expires_at_ms ({}) must be later than acquired_at_ms ({})",
+                expires_at_ms.unix_millis(),
+                acquired_at_ms.unix_millis()
+            ),
+        ));
+    }
+
+    Ok(ClaimRecord {
+        id: claim_id(row, TABLE, "id")?,
+        stage_id: stage_id(row, TABLE, "stage_id")?,
+        task_id: task_id(row, TABLE, "task_id")?,
+        attempt_id: attempt_id(row, TABLE, "attempt_id")?,
+        generation: generation(row, TABLE, "generation")?,
+        holder: actor(
+            row,
+            TABLE,
+            "holder_actor",
+            "holder_session",
+            "holder_harness",
+        )?,
+        lease_ms: lease_duration(row, TABLE, "lease_ms")?,
+        acquired_at_ms,
+        renewed_at_ms: optional_timestamp(row, TABLE, "renewed_at_ms")?,
+        expires_at_ms,
+        status: crate::execution::derive_claim_status(ended, expires_at_ms, now),
+    })
+}
+
+fn claim_end_reason_value(value: &str, table: &str) -> Result<ClaimEndReason, OlorError> {
+    claim_end_reason(value).ok_or_else(|| {
+        invalid(
+            table,
+            "end_reason",
+            "unknown_end_reason",
+            format!("stored claims.end_reason is not an end reason: `{value}`"),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use rusqlite::Connection;
+
+    /// Run one decoder over a single-row query, surfacing the decoder's own
+    /// error instead of a rusqlite one.
+    fn decoded<T>(
+        conn: &Connection,
+        sql: &str,
+        decode: impl Fn(&Row<'_>) -> Result<T, OlorError>,
+    ) -> Result<T, OlorError> {
+        conn.query_row(sql, [], |row| {
+            decode(row).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Blob,
+                    Box::new(error),
+                )
+            })
+        })
+        .map_err(|error| match error {
+            rusqlite::Error::FromSqlConversionFailure(_, _, boxed) => *boxed
+                .downcast::<OlorError>()
+                .expect("the decoder error is an OlorError"),
+            other => panic!("unexpected rusqlite error: {other}"),
+        })
+    }
+
+    /// A deliberately unconstrained copy of the v3 column names, so a value the
+    /// `STRICT`/`CHECK` schema would refuse can still reach the decoder. That is
+    /// exactly the row a foreign or older writer leaves behind.
+    fn unconstrained(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE attempts (
+                id BLOB, task_id BLOB, stage_id BLOB, attempt_number INTEGER,
+                claim_id BLOB, generation INTEGER, executor_actor TEXT,
+                executor_session TEXT, executor_harness TEXT, definition_revision INTEGER,
+                definition_title TEXT, definition_description TEXT, definition_required INTEGER,
+                started_at_ms INTEGER, lifecycle TEXT, interruption_reason TEXT,
+                interruption_note TEXT, interrupted_at_ms INTEGER, interrupted_by_actor TEXT,
+                interrupted_by_session TEXT, interrupted_by_harness TEXT, execution_outcome TEXT,
+                outcome_reason TEXT, submitted_at_ms INTEGER, review_state TEXT, review_reason TEXT,
+                reviewed_at_ms INTEGER, reviewed_by_actor TEXT, reviewed_by_session TEXT,
+                reviewed_by_harness TEXT
+            );
+            CREATE TABLE claims (
+                id BLOB, task_id BLOB, stage_id BLOB, attempt_id BLOB, generation INTEGER,
+                holder_actor TEXT, holder_session TEXT, holder_harness TEXT, lease_ms INTEGER,
+                acquired_at_ms INTEGER, renewed_at_ms INTEGER, expires_at_ms INTEGER,
+                ended_at_ms INTEGER, end_reason TEXT, ended_by_actor TEXT, ended_by_session TEXT,
+                ended_by_harness TEXT
+            );
+            CREATE TABLE task_closures (
+                task_id BLOB, outcome TEXT, reason TEXT, closed_at_ms INTEGER,
+                closed_by_actor TEXT, closed_by_session TEXT, closed_by_harness TEXT
+            );",
+        )
+        .expect("unconstrained fixture schema");
+    }
+
+    fn seed_attempt(conn: &Connection, patch: &str) {
+        conn.execute_batch(&format!(
+            "INSERT INTO attempts (id, task_id, stage_id, attempt_number, claim_id, generation, \
+             executor_actor, definition_revision, definition_title, definition_required, \
+             started_at_ms, lifecycle) VALUES (x'01010101010101010101010101010101', \
+             x'02020202020202020202020202020202', x'03030303030303030303030303030303', 1, \
+             x'04040404040404040404040404040404', 1, 'agent-1', 1, 'stage', 1, 5, 'active');\
+             {patch}"
+        ))
+        .expect("seed attempt");
+    }
+
+    #[test]
+    fn a_consistent_active_attempt_decodes_with_its_definition_snapshot() {
+        let conn = Connection::open_in_memory().expect("database");
+        unconstrained(&conn);
+        seed_attempt(&conn, "");
+        let record =
+            decoded(&conn, "SELECT * FROM attempts", attempt_record).expect("active attempt");
+        assert_eq!(record.state, AttemptLifecycle::Active);
+        assert_eq!(record.definition.title, "stage");
+        assert_eq!(record.definition.definition_revision, Version::INITIAL);
+        assert!(record.definition.required);
+    }
+
+    #[test]
+    fn inconsistent_attempt_rows_are_invalid_persisted_data() {
+        let cases = [
+            (
+                "UPDATE attempts SET execution_outcome = 'succeeded', submitted_at_ms = 6, \
+                 review_state = 'pending_review'",
+                "lifecycle_inconsistent",
+            ),
+            (
+                "UPDATE attempts SET interruption_reason = 'claim_released'",
+                "lifecycle_inconsistent",
+            ),
+            (
+                "UPDATE attempts SET lifecycle = 'submitted', submitted_at_ms = 6",
+                "lifecycle_inconsistent",
+            ),
+            (
+                "UPDATE attempts SET lifecycle = 'submitted', execution_outcome = 'failed', \
+                 submitted_at_ms = 6",
+                "missing_reason",
+            ),
+            (
+                "UPDATE attempts SET lifecycle = 'submitted', execution_outcome = 'succeeded', \
+                 submitted_at_ms = 6, review_state = 'rejected', reviewed_at_ms = 7, \
+                 reviewed_by_actor = 'agent-1'",
+                "missing_reason",
+            ),
+            (
+                "UPDATE attempts SET lifecycle = 'submitted', execution_outcome = 'succeeded', \
+                 submitted_at_ms = 6",
+                "review_inconsistent",
+            ),
+            (
+                "UPDATE attempts SET lifecycle = 'submitted', execution_outcome = 'exploded', \
+                 submitted_at_ms = 6",
+                "unknown_execution_outcome",
+            ),
+            ("UPDATE attempts SET executor_actor = ''", "empty_text"),
+        ];
+
+        for (patch, expected) in cases {
+            let conn = Connection::open_in_memory().expect("database");
+            unconstrained(&conn);
+            seed_attempt(&conn, patch);
+            let error = decoded(&conn, "SELECT * FROM attempts", attempt_record)
+                .expect_err("the row must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidPersistedData, "{patch}");
+            assert_eq!(error.details()["table"], json!("attempts"), "{patch}");
+            assert_eq!(error.details()["reason"], json!(expected), "{patch}");
+        }
+    }
+
+    #[test]
+    fn an_inverted_claim_window_and_a_reasonless_closure_are_rejected() {
+        let conn = Connection::open_in_memory().expect("database");
+        unconstrained(&conn);
+        conn.execute_batch(
+            "INSERT INTO claims (id, task_id, stage_id, attempt_id, generation, holder_actor, \
+             lease_ms, acquired_at_ms, expires_at_ms) VALUES \
+             (x'01010101010101010101010101010101', x'02020202020202020202020202020202', \
+             x'03030303030303030303030303030303', x'04040404040404040404040404040404', 1, \
+             'agent-1', 1, 100, 99);",
+        )
+        .expect("claim");
+        let now = Timestamp::from_unix_millis(0);
+        let error = decoded(&conn, "SELECT * FROM claims", |row| claim_record(row, now))
+            .expect_err("an inverted lease window must be rejected");
+        assert_eq!(error.code(), ErrorCode::InvalidPersistedData);
+        assert_eq!(error.details()["column"], json!("expires_at_ms"));
+        assert_eq!(error.details()["reason"], json!("invalid_lease_window"));
+
+        conn.execute_batch(
+            "INSERT INTO task_closures (task_id, outcome, reason, closed_at_ms, closed_by_actor) \
+             VALUES (x'02020202020202020202020202020202', 'cancelled', NULL, 1, 'agent-1');",
+        )
+        .expect("closure");
+        let error = decoded(&conn, "SELECT * FROM task_closures", task_closure_record)
+            .expect_err("a cancelled closure owes a reason");
+        assert_eq!(error.code(), ErrorCode::InvalidPersistedData);
+        assert_eq!(error.details()["table"], json!("task_closures"));
+        assert_eq!(error.details()["reason"], json!("missing_reason"));
+    }
 }

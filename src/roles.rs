@@ -35,17 +35,33 @@ pub const REASON_ACTOR_NOT_OWNER: &str = "actor_not_owner";
 /// `details.reason` code for graph/definition edits attempted by a reader.
 pub const REASON_ACTOR_NOT_OWNER_OR_EDITOR: &str = "actor_not_owner_or_editor";
 
+/// `details.reason` code for acceptance/rejection attempted by a non-approver.
+pub const REASON_ACTOR_NOT_APPROVER: &str = "actor_not_approver";
+
+/// `details.reason` code for claiming a stage assigned to another actor.
+pub const REASON_ACTOR_NOT_ASSIGNEE: &str = "actor_not_assignee";
+
+/// `details.reason` code for renew/submit attempted by a non-holder.
+pub const REASON_ACTOR_NOT_CLAIM_HOLDER: &str = "actor_not_claim_holder";
+
+/// `details.reason` code for release attempted by neither the holder nor an owner/editor.
+pub const REASON_ACTOR_NOT_HOLDER_OR_EDITOR: &str = "actor_not_holder_or_editor";
+
 /// Resolve who may accept a stage: explicit stage override, then the task's
 /// explicit default approver, then the owner.
 ///
-/// Pure resolution only; Phase 2 has no acceptance verb, and an approver never
-/// gains edit authority from this answer.
+/// Pure resolution only; an approver never gains edit authority from this answer.
 pub fn effective_approver<'a>(
     stage: Option<&'a str>,
     task: Option<&'a str>,
     owner: &'a str,
 ) -> &'a str {
     stage.or(task).unwrap_or(owner)
+}
+
+/// Whether `actor` is the effective approver for a stage.
+pub fn may_approve(actor: &str, stage: Option<&str>, task: Option<&str>, owner: &str) -> bool {
+    actor == effective_approver(stage, task, owner)
 }
 
 /// Classify `actor` against the recorded responsibilities of one task.

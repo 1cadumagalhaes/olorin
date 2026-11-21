@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
-use crate::ids::{RepositoryId, StageId, TaskId, WorkItemId, WorktreeId};
-use crate::time::Timestamp;
-use crate::version::Version;
+use crate::ids::{AttemptId, ClaimId, RepositoryId, StageId, TaskId, WorkItemId, WorktreeId};
+use crate::time::{LeaseDuration, Timestamp};
+use crate::version::{Generation, Version};
 
 /// Maximum accepted length for advisory identity fields (actor/session/harness).
 pub const MAX_IDENTITY_FIELD_BYTES: usize = 200;
@@ -25,6 +25,9 @@ pub const MAX_TITLE_BYTES: usize = 200;
 
 /// Maximum accepted length of a work item description, in bytes.
 pub const MAX_DESCRIPTION_BYTES: usize = 8192;
+
+/// Maximum accepted length of an operational reason (failure, block, rejection, closure, release).
+pub const MAX_REASON_BYTES: usize = 4096;
 
 /// Advisory caller identity. Olorin records it; it never authenticates anyone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +283,23 @@ pub fn validate_description(description: Option<&str>) -> Result<Option<String>,
     }
 }
 
+/// Validate a required operational reason (failed, blocked, rejected, failed/cancelled task).
+///
+/// Non-empty, at most [`MAX_REASON_BYTES`] bytes, newlines and tabs allowed, no
+/// other control characters, and no leading or trailing whitespace.
+pub fn validate_reason(reason: &str) -> Result<String, OlorError> {
+    validate_text("reason", reason, MAX_REASON_BYTES, true)?;
+    Ok(reason.to_owned())
+}
+
+/// Validate an optional operational reason.
+pub fn validate_optional_reason(reason: Option<&str>) -> Result<Option<String>, OlorError> {
+    match reason {
+        None => Ok(None),
+        Some(text) => Ok(Some(validate_reason(text)?)),
+    }
+}
+
 fn validate_text(
     field: &str,
     value: &str,
@@ -396,6 +416,10 @@ pub struct CreateTaskOutcome {
     pub task: TaskRecord,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<StageRecord>,
+    /// Populated only by `--simple --claim`; omitted otherwise so v2 receipts
+    /// keep their exact wire bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_claim: Option<ClaimExecutionOutcome>,
     /// Internal marker, excluded from JSON so replay returns the same result.
     #[serde(skip)]
     pub replayed: bool,
@@ -725,6 +749,503 @@ pub struct StatusReport {
 pub struct RepositoryInspection {
     pub git: PhysicalGitContext,
     pub context: ContextResolution,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 — Execution correctness DTOs (`docs/phase-3-contract.md`)
+// ---------------------------------------------------------------------------
+
+/// Terminal or open lifecycle status of a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TaskStatus {
+    Open,
+    Completed {
+        reason: Option<String>,
+        closed_at_ms: Timestamp,
+        closed_by: ActorMetadata,
+    },
+    Failed {
+        reason: String,
+        closed_at_ms: Timestamp,
+        closed_by: ActorMetadata,
+    },
+    Cancelled {
+        reason: String,
+        closed_at_ms: Timestamp,
+        closed_by: ActorMetadata,
+    },
+}
+
+impl TaskStatus {
+    pub fn is_open(&self) -> bool {
+        matches!(self, Self::Open)
+    }
+
+    pub const fn state_name(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Completed { .. } => "completed",
+            Self::Failed { .. } => "failed",
+            Self::Cancelled { .. } => "cancelled",
+        }
+    }
+}
+
+/// Terminal outcome requested by `task complete` / `task fail` / `task cancel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskClosureOutcomeKind {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskClosureOutcomeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Review state of a `succeeded` attempt submission.
+///
+/// Only exists inside [`AttemptSubmission::Succeeded`], so `Failed + Accepted`
+/// is unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReviewState {
+    PendingReview,
+    Accepted {
+        reason: Option<String>,
+        reviewed_at_ms: Timestamp,
+        reviewed_by: ActorMetadata,
+    },
+    Rejected {
+        reason: String,
+        reviewed_at_ms: Timestamp,
+        reviewed_by: ActorMetadata,
+    },
+}
+
+/// Execution outcome of a submitted attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum AttemptSubmission {
+    Succeeded {
+        reason: Option<String>,
+        submitted_at_ms: Timestamp,
+        review: ReviewState,
+    },
+    Failed {
+        reason: String,
+        submitted_at_ms: Timestamp,
+    },
+    Blocked {
+        reason: String,
+        submitted_at_ms: Timestamp,
+    },
+}
+
+/// Why an unsubmitted active attempt was administratively closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptInterruptionReason {
+    ClaimReleased,
+    ClaimRecovered,
+    ClaimTransferred,
+    TaskCompleted,
+    TaskFailed,
+    TaskCancelled,
+}
+
+impl AttemptInterruptionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaimReleased => "claim_released",
+            Self::ClaimRecovered => "claim_recovered",
+            Self::ClaimTransferred => "claim_transferred",
+            Self::TaskCompleted => "task_completed",
+            Self::TaskFailed => "task_failed",
+            Self::TaskCancelled => "task_cancelled",
+        }
+    }
+}
+
+/// Administrative lifecycle of an attempt, distinct from execution outcomes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "lifecycle", rename_all = "snake_case")]
+pub enum AttemptLifecycle {
+    Active,
+    Interrupted {
+        interruption_reason: AttemptInterruptionReason,
+        reason: Option<String>,
+        interrupted_at_ms: Timestamp,
+        interrupted_by: ActorMetadata,
+    },
+    Submitted {
+        submission: AttemptSubmission,
+    },
+}
+
+/// Immutable snapshot of the stage definition captured when an attempt starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageDefinitionSnapshot {
+    pub definition_revision: Version,
+    pub title: String,
+    pub description: Option<String>,
+    pub required: bool,
+}
+
+/// One immutable execution attempt of a stage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptRecord {
+    pub id: AttemptId,
+    pub stage_id: StageId,
+    pub task_id: TaskId,
+    pub attempt_number: Version,
+    pub claim_id: ClaimId,
+    pub generation: Generation,
+    pub executor: ActorMetadata,
+    pub definition: StageDefinitionSnapshot,
+    pub started_at_ms: Timestamp,
+    pub state: AttemptLifecycle,
+}
+
+impl AttemptRecord {
+    pub fn is_accepted(&self) -> bool {
+        matches!(
+            &self.state,
+            AttemptLifecycle::Submitted {
+                submission: AttemptSubmission::Succeeded {
+                    review: ReviewState::Accepted { .. },
+                    ..
+                }
+            }
+        )
+    }
+
+    pub fn is_pending_review(&self) -> bool {
+        matches!(
+            &self.state,
+            AttemptLifecycle::Submitted {
+                submission: AttemptSubmission::Succeeded {
+                    review: ReviewState::PendingReview,
+                    ..
+                }
+            }
+        )
+    }
+}
+
+/// Why an exclusive claim ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimEndReason {
+    Submitted,
+    Released,
+    Recovered,
+    Transferred,
+    TaskCompleted,
+    TaskFailed,
+    TaskCancelled,
+}
+
+impl ClaimEndReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Submitted => "submitted",
+            Self::Released => "released",
+            Self::Recovered => "recovered",
+            Self::Transferred => "transferred",
+            Self::TaskCompleted => "task_completed",
+            Self::TaskFailed => "task_failed",
+            Self::TaskCancelled => "task_cancelled",
+        }
+    }
+}
+
+/// Current derived state of a claim. `Active` vs `Stale` is derived from `now`
+/// and `expires_at_ms` whenever the claim has not ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ClaimStatus {
+    Active,
+    Stale,
+    Ended {
+        end_reason: ClaimEndReason,
+        ended_at_ms: Timestamp,
+        ended_by: ActorMetadata,
+    },
+}
+
+/// One exclusive execution claim on a stage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimRecord {
+    pub id: ClaimId,
+    pub stage_id: StageId,
+    pub task_id: TaskId,
+    pub attempt_id: AttemptId,
+    pub generation: Generation,
+    pub holder: ActorMetadata,
+    pub lease_ms: LeaseDuration,
+    pub acquired_at_ms: Timestamp,
+    pub renewed_at_ms: Option<Timestamp>,
+    pub expires_at_ms: Timestamp,
+    pub status: ClaimStatus,
+}
+
+/// Derived execution state of one stage inside its task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageExecutionState {
+    BlockedByDependencies,
+    Eligible,
+    Claimed,
+    Stale,
+    Submitted,
+    Accepted,
+    Superseded,
+    TaskClosed,
+}
+
+/// Per-stage execution summary embedded in `TaskDetail`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageExecutionSummary {
+    pub stage_id: StageId,
+    pub state: StageExecutionState,
+    pub eligible: bool,
+    pub assignee: Option<String>,
+    pub superseded_by: Option<StageId>,
+    pub open_claim: Option<ClaimRecord>,
+    pub latest_attempt: Option<AttemptRecord>,
+}
+
+/// Execution outcome chosen when calling `stage submit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmitOutcomeKind {
+    Succeeded,
+    Failed,
+    Blocked,
+}
+
+impl SubmitOutcomeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+/// Request for `olor task create --simple --claim [--lease-ms MS]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSimpleClaimedTaskRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub work_item_id: WorkItemId,
+    pub title: String,
+    pub description: Option<String>,
+    pub lease_ms: Option<LeaseDuration>,
+}
+
+/// Request for `olor stage assign`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignStageRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub assignee: Option<String>,
+    pub expected_stage_version: Version,
+}
+
+/// Outcome of `olor stage assign`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignStageOutcome {
+    pub stage: StageRecord,
+    pub assignee: Option<String>,
+    pub applied: bool,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Request for `olor stage supersede`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupersedeStageRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub title: String,
+    pub description: Option<String>,
+    pub required: bool,
+    pub expected_task_version: Version,
+    pub expected_stage_version: Version,
+}
+
+/// Outcome of `olor stage supersede`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupersedeStageOutcome {
+    pub superseded_stage: StageRecord,
+    pub superseding_stage: StageRecord,
+    pub task_version: Version,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Request for `olor stage claim`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimStageRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub lease_ms: Option<LeaseDuration>,
+}
+
+/// Request for `olor stage renew`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenewClaimRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub claim_id: ClaimId,
+    pub generation: Generation,
+    pub lease_ms: Option<LeaseDuration>,
+}
+
+/// Request for `olor stage release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseClaimRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub claim_id: ClaimId,
+    pub generation: Generation,
+    pub reason: Option<String>,
+}
+
+/// Request for `olor stage recover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverClaimRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub claim_id: ClaimId,
+    pub generation: Generation,
+    pub reason: Option<String>,
+}
+
+/// Request for `olor stage transfer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferClaimRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub claim_id: ClaimId,
+    pub generation: Generation,
+    pub to_actor: String,
+    pub lease_ms: Option<LeaseDuration>,
+    pub reason: Option<String>,
+}
+
+/// Outcome of `stage claim`, `stage renew`, `stage release`, `stage recover`,
+/// and the initial claim inside `task create --simple --claim`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimExecutionOutcome {
+    pub claim: ClaimRecord,
+    pub attempt: AttemptRecord,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Outcome of `olor stage transfer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferClaimOutcome {
+    pub previous_claim: ClaimRecord,
+    pub previous_attempt: AttemptRecord,
+    pub claim: ClaimRecord,
+    pub attempt: AttemptRecord,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Request for `olor stage submit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitAttemptRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub claim_id: ClaimId,
+    pub generation: Generation,
+    pub outcome: SubmitOutcomeKind,
+    pub reason: Option<String>,
+    pub self_accept: bool,
+    pub complete_task: bool,
+}
+
+/// Outcome of `olor stage submit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitAttemptOutcome {
+    pub claim: ClaimRecord,
+    pub attempt: AttemptRecord,
+    pub task_status: TaskStatus,
+    pub eligible_stage_ids: Vec<StageId>,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Request for `olor stage accept`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptAttemptRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub attempt_id: AttemptId,
+    pub reason: Option<String>,
+}
+
+/// Request for `olor stage reject`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectAttemptRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub attempt_id: AttemptId,
+    pub reason: String,
+}
+
+/// Outcome of `olor stage accept` and `olor stage reject`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewAttemptOutcome {
+    pub attempt: AttemptRecord,
+    pub eligible_stage_ids: Vec<StageId>,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Request for `olor task complete` / `olor task fail` / `olor task cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseTaskRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub task_id: TaskId,
+    pub outcome: TaskClosureOutcomeKind,
+    pub reason: Option<String>,
+    pub expected_version: Version,
+}
+
+/// Outcome of `olor task complete` / `olor task fail` / `olor task cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseTaskOutcome {
+    pub task: TaskRecord,
+    pub status: TaskStatus,
+    pub invalidated_claim_ids: Vec<ClaimId>,
+    #[serde(skip)]
+    pub replayed: bool,
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ pub mod cli;
 pub mod dag;
 pub mod discovery;
 pub mod error;
+pub mod execution;
 pub mod idempotency;
 pub mod ids;
 pub mod models;

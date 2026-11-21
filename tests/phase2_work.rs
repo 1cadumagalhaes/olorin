@@ -24,7 +24,7 @@ use olorin::models::{
     ActorMetadata, CreateWorkItemRequest, GitLocation, PhysicalGitContext,
     RegisterRepositoryRequest, RegistrationOutcome,
 };
-use olorin::storage::{Database, SchemaState};
+use olorin::storage::{Database, SCHEMA_VERSION, SchemaState};
 use olorin::version::Version;
 use rusqlite::Connection;
 use serde_json::json;
@@ -389,7 +389,7 @@ fn a_v1_database_migrates_to_v2_and_still_replays_its_receipt_byte_for_byte() {
         reader.schema_state().expect("state"),
         SchemaState::Older {
             found: 1,
-            required: 2
+            required: SCHEMA_VERSION
         }
     );
     drop(reader);
@@ -399,24 +399,29 @@ fn a_v1_database_migrates_to_v2_and_still_replays_its_receipt_byte_for_byte() {
     // The write path performs the additive migration.
     let mut db = Database::open_read_write(&db_path).expect("v1 migrates");
     assert_eq!(db.schema_state().expect("state"), SchemaState::Current);
-    assert_eq!(user_version(&db_path), 2);
+    assert_eq!(user_version(&db_path), SCHEMA_VERSION);
     assert_eq!(journal_mode(&db_path).to_lowercase(), "wal");
     assert_eq!(v1_rows(&db_path), before, "no v1 row may change");
     assert_eq!(
         table_names(&db_path),
         vec![
+            "attempts".to_owned(),
+            "claims".to_owned(),
             "idempotency_keys".to_owned(),
             "repositories".to_owned(),
             "repository_remotes".to_owned(),
+            "stage_assignments".to_owned(),
             "stage_dependencies".to_owned(),
+            "stage_supersessions".to_owned(),
             "stages".to_owned(),
+            "task_closures".to_owned(),
             "task_editors".to_owned(),
             "tasks".to_owned(),
             "work_item_repositories".to_owned(),
             "work_items".to_owned(),
             "worktrees".to_owned(),
         ],
-        "the migration only adds the Phase 2 tables"
+        "the migration only adds the Phase 2 and Phase 3 tables"
     );
     for table in [
         "work_items",
@@ -499,7 +504,7 @@ fn a_failing_v2_statement_rolls_the_whole_migration_back() {
         .expect("drop view");
     let db = Database::open_read_write(&db_path).expect("v1 migrates after cleanup");
     assert_eq!(db.schema_state().expect("state"), SchemaState::Current);
-    assert_eq!(user_version(&db_path), 2);
+    assert_eq!(user_version(&db_path), SCHEMA_VERSION);
     assert_eq!(v1_rows(&db_path), before);
 }
 
@@ -569,7 +574,7 @@ fn a_current_database_missing_a_v2_table_is_refused() {
     assert_eq!(error.code(), ErrorCode::Storage);
     assert_eq!(reasons(&error), &json!("schema_incomplete"));
     assert_eq!(error.details()["table"], json!("stage_dependencies"));
-    assert_eq!(user_version(&db_path), 2);
+    assert_eq!(user_version(&db_path), SCHEMA_VERSION);
     assert_eq!(count(&db_path, "work_items"), 0);
 }
 

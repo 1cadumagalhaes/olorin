@@ -173,11 +173,16 @@ fn migration_creates_schema_v2_atomically_and_idempotently() {
     assert_eq!(
         table_names(&db_path),
         vec![
+            "attempts".to_owned(),
+            "claims".to_owned(),
             "idempotency_keys".to_owned(),
             "repositories".to_owned(),
             "repository_remotes".to_owned(),
+            "stage_assignments".to_owned(),
             "stage_dependencies".to_owned(),
+            "stage_supersessions".to_owned(),
             "stages".to_owned(),
+            "task_closures".to_owned(),
             "task_editors".to_owned(),
             "tasks".to_owned(),
             "work_item_repositories".to_owned(),
@@ -189,7 +194,7 @@ fn migration_creates_schema_v2_atomically_and_idempotently() {
     // A second open is a no-op: no duplicate DDL, same version.
     drop(Database::open_read_write(&db_path).expect("second open"));
     assert_eq!(user_version(&db_path), SCHEMA_VERSION);
-    assert_eq!(table_names(&db_path).len(), 10);
+    assert_eq!(table_names(&db_path).len(), 15);
 }
 
 #[test]
@@ -1506,11 +1511,16 @@ fn concurrent_fresh_opens_migrate_once_and_every_registration_succeeds() {
     assert_eq!(
         table_names(&db_path),
         vec![
+            "attempts".to_owned(),
+            "claims".to_owned(),
             "idempotency_keys".to_owned(),
             "repositories".to_owned(),
             "repository_remotes".to_owned(),
+            "stage_assignments".to_owned(),
             "stage_dependencies".to_owned(),
+            "stage_supersessions".to_owned(),
             "stages".to_owned(),
+            "task_closures".to_owned(),
             "task_editors".to_owned(),
             "tasks".to_owned(),
             "work_item_repositories".to_owned(),

@@ -1,12 +1,16 @@
-//! SQLite registry and Phase 2 work model — **OWNER: storage lane**.
+//! SQLite registry, Phase 2 work model and Phase 3 execution model —
+//! **OWNER: storage lane**.
 //!
 //! Schema v1 holds the repository registry (`repositories`,
 //! `repository_remotes`), the worktree registry (`worktrees`) and the global
 //! idempotency receipt table (`idempotency_keys`). Schema v2 is additive and
 //! holds the Phase 2 core work model: `work_items`, the explicit
 //! `work_item_repositories` association, `tasks`, `task_editors`, `stages` and
-//! the task-local `stage_dependencies` graph. Both are frozen in
-//! `docs/implementation-contract.md` §10.3 and `docs/phase-2-contract.md` §3.
+//! the task-local `stage_dependencies` graph. Schema v3 is additive on top of
+//! both and holds the Phase 3 execution model: `task_closures`,
+//! `stage_assignments`, `stage_supersessions`, `attempts` and `claims`. All
+//! three are frozen in `docs/implementation-contract.md` §10.3,
+//! `docs/phase-2-contract.md` §3 and `docs/phase-3-contract.md` §3.
 //!
 //! Guarantees implemented here (frozen by those documents):
 //!
@@ -16,9 +20,10 @@
 //!   mode is never touched.
 //! * `open_read_write` is the only creation/migration path: it creates parent
 //!   directories, enables foreign keys and a bounded busy timeout, applies the
-//!   schema inside one `BEGIN IMMEDIATE` transaction (`0 → 1 → 2`, or the
-//!   additive `1 → 2`), and only afterwards switches the database to WAL. An
-//!   existing database that is not ours (partial, colliding or foreign), is
+//!   schema inside one `BEGIN IMMEDIATE` transaction (`0 → 3`, the additive
+//!   `1 → 3`, or the additive `2 → 3`), and only afterwards switches the
+//!   database to WAL. An existing database that is not ours (partial, colliding
+//!   or foreign), is
 //!   incomplete, or is newer than this binary is refused without being
 //!   modified, and without touching its journal mode.
 //! * Every mutation runs through [`Database::mutate_idempotent`]: one
@@ -48,6 +53,7 @@
 mod codec;
 mod conn;
 mod dag;
+mod execution;
 mod schema;
 mod stage;
 mod task;
@@ -71,7 +77,7 @@ use crate::models::{
 use crate::time::Timestamp;
 
 /// Schema version this binary writes and requires.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Frozen command id stored with every registration receipt. It is the
 /// standalone operation discriminator compared on replay.

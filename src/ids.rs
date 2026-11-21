@@ -178,6 +178,20 @@ entity_id!(
     "stage"
 );
 
+entity_id!(
+    /// Identity of one execution attempt of a stage.
+    AttemptId,
+    "att_",
+    "attempt"
+);
+
+entity_id!(
+    /// Identity of one exclusive execution claim on a stage.
+    ClaimId,
+    "claim_",
+    "claim"
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +297,22 @@ mod tests {
             TaskId::parse(&task.to_string()).map(|id| id.to_blob()),
             Ok(task.to_blob())
         );
+    }
+
+    #[test]
+    fn phase_three_ids_have_distinct_prefixes_and_never_cross_parse() {
+        let attempt = AttemptId::generate();
+        let claim = ClaimId::generate();
+
+        assert!(attempt.to_string().starts_with("att_"));
+        assert!(claim.to_string().starts_with("claim_"));
+        assert_eq!(attempt.to_string().len(), "att_".len() + 36);
+        assert_eq!(claim.to_string().len(), "claim_".len() + 36);
+        assert_eq!(AttemptId::parse(&attempt.to_string()), Ok(attempt));
+        assert_eq!(ClaimId::parse(&claim.to_string()), Ok(claim));
+        assert!(AttemptId::parse(&claim.to_string()).is_err());
+        assert!(ClaimId::parse(&attempt.to_string()).is_err());
+        assert_eq!(AttemptId::from_blob(&attempt.to_blob()), Ok(attempt));
+        assert_eq!(ClaimId::from_blob(&claim.to_blob()), Ok(claim));
     }
 }
