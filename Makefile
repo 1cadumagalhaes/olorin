@@ -1,10 +1,10 @@
 CARGO ?= cargo
 
-.PHONY: all check fmt fmt-check clippy test build clean
+.PHONY: all check fmt fmt-check clippy test build release install clean
 
 all: check
 
-## check: the Foundation gates (fmt, clippy with warnings as errors, tests)
+## check: formatting, clippy with warnings as errors, and full test suite
 check: fmt-check clippy test
 
 fmt:
@@ -21,6 +21,12 @@ test:
 
 build:
 	$(CARGO) build --workspace
+
+release:
+	$(CARGO) build --workspace --release
+
+install:
+	$(CARGO) install --path . --locked
 
 clean:
 	$(CARGO) clean

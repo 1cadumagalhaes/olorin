@@ -137,14 +137,13 @@
 //! `stage remove` refuses while any edge is incident and lists the ids to
 //! detach.
 //!
-//! `--db-path` is an optional override for every command that uses storage. It
-//! defaults to `$XDG_STATE_HOME/olorin/olorin.sqlite3`, else
-//! `$HOME/.local/state/olorin/olorin.sqlite3`; an empty or relative
-//! `XDG_STATE_HOME` is ignored. Write intent comes from an explicit write verb
-//! (`repo register`, `work create`, `task create`, `task editors set`,
-//! `task approver set`, `stage add`, `stage edit`, `stage approver set`,
-//! `stage remove`, `stage depends add`, `stage depends remove`), never from
-//! naming a database path.
+//! `--db-path` is an optional override for every command that uses storage.
+//! Default resolution is delegated to [`crate::paths::resolve_db_path`]
+//! (`$XDG_STATE_HOME/olorin/olorin.sqlite3` or
+//! `$HOME/.local/state/olorin/olorin.sqlite3` on Linux/Unix,
+//! `$HOME/Library/Application Support/olorin/olorin.sqlite3` on macOS,
+//! `%LOCALAPPDATA%\olorin\olorin.sqlite3` on Windows). Write intent comes from
+//! an explicit write verb, never from naming a database path.
 //!
 //! Exactly one JSON document is written to stdout per invocation; the process
 //! exit code carries the error class.
@@ -228,11 +227,6 @@ pub const COMMAND_REF_ADD: &str = "ref.add";
 pub const COMMAND_REF_LIST: &str = "ref.list";
 pub const COMMAND_WORKTREE_BIND: &str = "worktree.bind";
 pub const COMMAND_WORKTREE_UNBIND: &str = "worktree.unbind";
-
-/// Directory created under the state root for Olorin's own storage.
-const STATE_DIR_NAME: &str = "olorin";
-/// Default database file name inside [`STATE_DIR_NAME`].
-const DATABASE_FILE_NAME: &str = "olorin.sqlite3";
 
 /// `olor` command line.
 #[derive(Debug, Parser)]
@@ -2973,27 +2967,9 @@ fn resolve_path(path: Option<PathBuf>) -> Result<PathBuf, OlorError> {
     }
 }
 
-/// `--db-path`, else the absolute XDG state directory, else the absolute HOME
-/// fallback. An empty or relative `XDG_STATE_HOME` is ignored, not honoured.
+/// `--db-path`, else the platform-default Olorin SQLite database path.
 fn resolve_db_path(explicit: Option<&Path>) -> Result<PathBuf, OlorError> {
-    if let Some(path) = explicit {
-        return Ok(path.to_path_buf());
-    }
-
-    let state_root = absolute_env_path("XDG_STATE_HOME")
-        .or_else(|| absolute_env_path("HOME").map(|home| home.join(".local").join("state")));
-
-    match state_root {
-        Some(root) => Ok(root.join(STATE_DIR_NAME).join(DATABASE_FILE_NAME)),
-        None => Err(OlorError::usage(
-            "cannot resolve the default state database path: neither XDG_STATE_HOME nor HOME \
-             is set to an absolute path",
-        )
-        .with_next_action(
-            "pass-db-path",
-            "pass --db-path <PATH> to choose the database location explicitly",
-        )),
-    }
+    crate::paths::resolve_db_path(explicit)
 }
 
 /// `--expected-version`, validated as a positive counter.
@@ -3001,18 +2977,6 @@ fn parse_expected_version(value: i64) -> Result<Version, OlorError> {
     Version::new(value).map_err(|error| {
         OlorError::usage(format!("invalid --expected-version: {}", error.message()))
     })
-}
-
-fn absolute_env_path(name: &str) -> Option<PathBuf> {
-    let value = std::env::var_os(name)?;
-    if value.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(value);
-    if !path.is_absolute() {
-        return None;
-    }
-    Some(path)
 }
 
 fn emit_parse_failure(error: &clap::Error) -> ExitCode {

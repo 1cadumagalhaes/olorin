@@ -29,3 +29,8 @@ uuid = { version = "1.28", features = ["v7"] }
 # the dependency is part of the frozen manifest, so do not report it as unused.
 [lints.cargo]
 unused_dependencies = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
