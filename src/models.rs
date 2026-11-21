@@ -264,12 +264,15 @@ pub struct CreateWorkItemOutcome {
     pub replayed: bool,
 }
 
-/// One work item together with its associated repositories.
+/// One work item together with its associated repositories and explicitly bound worktrees.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItemDetail {
     pub work_item: WorkItemRecord,
     /// Associated repositories, sorted by `canonical_git_common_dir`.
     pub repositories: Vec<RepositoryRecord>,
+    /// Explicitly bound worktree ids, sorted by canonical id.
+    #[serde(default)]
+    pub bound_worktree_ids: Vec<WorktreeId>,
 }
 
 /// Payload of `olor work list`.
@@ -835,11 +838,15 @@ pub struct ContextCandidate {
     pub worktrees: Vec<WorktreeRecord>,
 }
 
-/// Milestone honesty flag: workflow entities do not exist yet, so nothing about
-/// them is counted.
+/// Concise repo-aware workflow status embedded in `olor status`.
+///
+/// `summary` is `Some` only when storage is current and the inspected path
+/// resolved to a registered repository; otherwise `None` (no counts are ever
+/// fabricated for missing, unregistered, or ambiguous contexts).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowStatus {
     pub implemented: bool,
+    pub summary: Option<RepositoryWorkflowSummary>,
 }
 
 /// Payload of `olor status`.
@@ -1732,13 +1739,17 @@ mod tests {
             storage: StorageStatus::NotInitialized {
                 db_path: "/state/olorin.sqlite3".to_owned(),
             },
-            workflow: WorkflowStatus { implemented: false },
+            workflow: WorkflowStatus {
+                implemented: true,
+                summary: None,
+            },
         };
 
         let value = serde_json::to_value(&report).expect("serializes");
         assert_eq!(value["context"]["state"], "unregistered");
         assert_eq!(value["storage"]["state"], "not_initialized");
-        assert_eq!(value["workflow"]["implemented"], false);
+        assert_eq!(value["workflow"]["implemented"], true);
+        assert!(value["workflow"]["summary"].is_null());
         // No invented task/stage/finding statistics anywhere in the payload.
         let text = serde_json::to_string(&report).expect("serializes");
         for forbidden in ["task_count", "stage_count", "finding_count", "active_tasks"] {

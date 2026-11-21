@@ -193,10 +193,12 @@ impl Database {
         self.read_snapshot(|db| {
             let records = work_items(&db.conn, &db.db_path, repository)?;
             let mut grouped = associations(&db.conn, &db.db_path, repository)?;
+            let mut bindings = bound_worktrees(&db.conn, &db.db_path)?;
             Ok(records
                 .into_iter()
                 .map(|work_item| WorkItemDetail {
                     repositories: grouped.remove(&work_item.id).unwrap_or_default(),
+                    bound_worktree_ids: bindings.remove(&work_item.id).unwrap_or_default(),
                     work_item,
                 })
                 .collect())
@@ -209,9 +211,13 @@ impl Database {
             let record = work_item_by_id(&db.conn, &db.db_path, work_item)?
                 .ok_or_else(|| OlorError::not_found(WorkItemId::ENTITY, work_item))?;
             let repositories = repositories_of(&db.conn, &db.db_path, work_item)?;
+            let bound_worktree_ids = bound_worktrees(&db.conn, &db.db_path)?
+                .remove(&work_item)
+                .unwrap_or_default();
             Ok(WorkItemDetail {
                 work_item: record,
                 repositories,
+                bound_worktree_ids,
             })
         })
     }
@@ -391,6 +397,34 @@ fn collect_association(
     let repository = codec::repository_record(row)?;
     grouped.entry(work_item).or_default().push(repository);
     Ok(())
+}
+
+/// Load explicit worktree bindings in one indexed query, grouped by work item.
+/// BLOB ordering matches canonical WorktreeId ordering.
+fn bound_worktrees(
+    conn: &Connection,
+    db_path: &Path,
+) -> Result<HashMap<WorkItemId, Vec<crate::ids::WorktreeId>>, OlorError> {
+    let mut statement = conn
+        .prepare("SELECT * FROM worktree_work_item_bindings ORDER BY work_item_id, worktree_id")
+        .map_err(|error| {
+            super::conn::sql_failure(db_path, "prepare bound worktree listing", error)
+        })?;
+    let mut rows = statement
+        .query([])
+        .map_err(|error| super::conn::sql_failure(db_path, "list bound worktrees", error))?;
+    let mut grouped: HashMap<WorkItemId, Vec<crate::ids::WorktreeId>> = HashMap::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| super::conn::sql_failure(db_path, "list bound worktrees", error))?
+    {
+        let binding = codec::worktree_binding_record(row)?;
+        grouped
+            .entry(binding.work_item_id)
+            .or_default()
+            .push(binding.worktree_id);
+    }
+    Ok(grouped)
 }
 
 #[cfg(test)]

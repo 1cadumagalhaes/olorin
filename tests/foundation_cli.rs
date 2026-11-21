@@ -250,7 +250,10 @@ fn status_reports_not_initialized_without_creating_storage() {
         result["context"]["reason"],
         json!("storage_not_initialized")
     );
-    assert_eq!(result["workflow"], json!({ "implemented": false }));
+    assert_eq!(
+        result["workflow"],
+        json!({ "implemented": true, "summary": null })
+    );
     assert_eq!(result["git"]["location"]["kind"], json!("worktree"));
 
     assert!(
@@ -288,7 +291,23 @@ fn status_reports_the_current_schema_with_real_counts() {
         result["context"]["worktree"]["canonical_path"],
         json!(text(&repository))
     );
-    assert_eq!(result["workflow"]["implemented"], json!(false));
+    assert_eq!(result["workflow"]["implemented"], json!(true));
+    assert_eq!(
+        result["workflow"]["summary"],
+        json!({
+            "repository_id": registered.json()["result"]["repository"]["id"],
+            "bound_work_item_id": null,
+            "active_tasks": [],
+            "stage_counts": {
+                "eligible": 0,
+                "claimed": 0,
+                "stale": 0,
+                "submitted": 0,
+                "blocked_by_dependencies": 0
+            },
+            "unresolved_findings": 0
+        })
+    );
 }
 
 #[test]
@@ -1010,7 +1029,12 @@ fn work_create_list_and_show_use_the_frozen_envelope() {
     assert_eq!(shown.exit, 0, "{}", shown.stdout);
     let shown_document = shown.json();
     assert_eq!(shown_document["command"], json!("work.show"));
-    assert_eq!(shown_document["result"], *result);
+    assert_eq!(shown_document["result"]["work_item"], result["work_item"]);
+    assert_eq!(
+        shown_document["result"]["repositories"],
+        result["repositories"]
+    );
+    assert_eq!(shown_document["result"]["bound_worktree_ids"], json!([]));
     assert_eq!(
         shown_document["result"]["work_item"]["created_at_ms"],
         result["work_item"]["created_at_ms"]
@@ -1026,7 +1050,22 @@ fn work_create_list_and_show_use_the_frozen_envelope() {
     );
     assert_eq!(
         status.json()["result"]["workflow"],
-        json!({ "implemented": false })
+        json!({
+            "implemented": true,
+            "summary": {
+                "repository_id": alpha_id,
+                "bound_work_item_id": null,
+                "active_tasks": [],
+                "stage_counts": {
+                    "eligible": 0,
+                    "claimed": 0,
+                    "stale": 0,
+                    "submitted": 0,
+                    "blocked_by_dependencies": 0
+                },
+                "unresolved_findings": 0
+            }
+        })
     );
 }
 

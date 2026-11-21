@@ -1,0 +1,546 @@
+//! Lightweight evidence, external references, and explicit worktree bindings.
+use std::path::Path;
+
+use rusqlite::{Connection, params};
+use serde_json::json;
+
+use crate::error::OlorError;
+use crate::idempotency::IdempotencyKey;
+use crate::ids::{EvidenceId, ExternalRefId, WorktreeId};
+use crate::models::*;
+
+use super::{Database, codec};
+
+pub(super) const ADD_EVIDENCE_OPERATION: &str = "evidence.add";
+pub(super) const ADD_EXTERNAL_REF_OPERATION: &str = "ref.add";
+pub(super) const BIND_WORKTREE_OPERATION: &str = "worktree.bind";
+pub(super) const UNBIND_WORKTREE_OPERATION: &str = "worktree.unbind";
+
+impl Database {
+    pub fn add_evidence(
+        &mut self,
+        request: &AddEvidenceRequest,
+    ) -> Result<AddEvidenceOutcome, OlorError> {
+        let actor = actor(&request.actor)?;
+        let key = key(&request.idempotency_key)?;
+        let kind = validate_evidence_kind(&request.kind)?;
+        let reference = request
+            .reference
+            .as_deref()
+            .map(|s| validate_reference("reference", s))
+            .transpose()?;
+        let inline = request
+            .inline_text
+            .as_deref()
+            .map(validate_inline_evidence)
+            .transpose()?;
+        let description = validate_description(request.description.as_deref())?;
+        let source = request.source.as_deref().map(validate_source).transpose()?;
+        if reference.is_none() && inline.is_none() {
+            return Err(
+                OlorError::usage("evidence requires at least one of --ref or --inline")
+                    .with_detail("field", json!("evidence")),
+            );
+        }
+        let bytes = serde_json::to_vec(&(
+            ADD_EVIDENCE_OPERATION,
+            &actor,
+            request.target,
+            &kind,
+            &reference,
+            &inline,
+            &description,
+            &source,
+        ))
+        .map_err(|e| OlorError::internal(e.to_string()))?;
+        let result = self.mutate_idempotent(
+            ADD_EVIDENCE_OPERATION,
+            key.as_str(),
+            &bytes,
+            |conn, path, now| {
+                match request.target {
+                    EvidenceTarget::Attempt { attempt_id } => {
+                        let attempt = super::execution::load_attempt_by_id(conn, path, attempt_id)?
+                            .ok_or_else(|| unknown("attempt", attempt_id, "unknown_attempt"))?;
+                        let task = super::task::load_task(conn, path, attempt.task_id)?
+                            .ok_or_else(|| unknown("task", attempt.task_id, "unknown_task"))?;
+                        let status = super::execution::load_task_closure(conn, path, task.id)?;
+                        crate::execution::require_task_open(&task, &status)?;
+                    }
+                    EvidenceTarget::Finding { finding_id } => ensure_exists(
+                        conn,
+                        path,
+                        "findings",
+                        "id",
+                        finding_id.to_blob().as_slice(),
+                        "finding",
+                        finding_id,
+                        "unknown_finding",
+                    )?,
+                }
+                let record = EvidenceRecord {
+                    id: EvidenceId::generate(),
+                    target: request.target,
+                    kind: kind.clone(),
+                    reference: reference.clone(),
+                    inline_text: inline.clone(),
+                    description: description.clone(),
+                    source: source.clone(),
+                    created_at_ms: now,
+                    created_by: actor.clone(),
+                };
+                insert_evidence(conn, path, &record)?;
+                Ok(AddEvidenceOutcome {
+                    evidence: record,
+                    replayed: false,
+                })
+            },
+        )?;
+        let mut value = result.value;
+        value.replayed = result.replayed;
+        Ok(value)
+    }
+
+    pub fn list_evidence(&self, target: EvidenceTarget) -> Result<Vec<EvidenceRecord>, OlorError> {
+        self.read_snapshot(|db| {
+            match target {
+                EvidenceTarget::Attempt { attempt_id } => {
+                    super::execution::load_attempt_by_id(&db.conn, &db.db_path, attempt_id)?
+                        .ok_or_else(|| unknown("attempt", attempt_id, "unknown_attempt"))?;
+                }
+                EvidenceTarget::Finding { finding_id } => ensure_exists(
+                    &db.conn,
+                    &db.db_path,
+                    "findings",
+                    "id",
+                    finding_id.to_blob().as_slice(),
+                    "finding",
+                    finding_id,
+                    "unknown_finding",
+                )?,
+            }
+            let (column, id) = match target {
+                EvidenceTarget::Attempt { attempt_id } => {
+                    ("attempt_id", attempt_id.to_blob().to_vec())
+                }
+                EvidenceTarget::Finding { finding_id } => {
+                    ("finding_id", finding_id.to_blob().to_vec())
+                }
+            };
+            list_rows(
+                &db.conn,
+                &db.db_path,
+                &format!(
+                    "SELECT id, target_entity, attempt_id, finding_id, kind, reference, \
+                     inline_text, description, source, created_at_ms, created_by_actor, \
+                     created_by_session, created_by_harness \
+                     FROM evidence WHERE {column} = ?1 ORDER BY created_at_ms, id"
+                ),
+                id,
+                codec::evidence_record,
+            )
+        })
+    }
+
+    pub fn add_external_ref(
+        &mut self,
+        request: &AddExternalRefRequest,
+    ) -> Result<AddExternalRefOutcome, OlorError> {
+        let actor = actor(&request.actor)?;
+        let key = key(&request.idempotency_key)?;
+        let system = validate_external_system(&request.system)?;
+        let external_id = request
+            .external_id
+            .as_deref()
+            .map(validate_external_id)
+            .transpose()?;
+        let url = request
+            .url
+            .as_deref()
+            .map(|s| validate_reference("url", s))
+            .transpose()?;
+        let title = request.title.as_deref().map(validate_title).transpose()?;
+        if external_id.is_none() && url.is_none() {
+            return Err(OlorError::usage(
+                "external reference requires at least one of --external-id or --url",
+            )
+            .with_detail("field", json!("reference")));
+        }
+        let bytes = serde_json::to_vec(&(
+            ADD_EXTERNAL_REF_OPERATION,
+            &actor,
+            request.target,
+            &system,
+            &external_id,
+            &url,
+            &title,
+        ))
+        .map_err(|e| OlorError::internal(e.to_string()))?;
+        let result = self.mutate_idempotent(
+            ADD_EXTERNAL_REF_OPERATION,
+            key.as_str(),
+            &bytes,
+            |conn, path, now| {
+                verify_external_target(conn, path, request.target, true)?;
+                let record = ExternalRefRecord {
+                    id: ExternalRefId::generate(),
+                    target: request.target,
+                    system: system.clone(),
+                    external_id: external_id.clone(),
+                    url: url.clone(),
+                    title: title.clone(),
+                    created_at_ms: now,
+                    created_by: actor.clone(),
+                };
+                insert_external_ref(conn, path, &record)?;
+                Ok(AddExternalRefOutcome {
+                    external_ref: record,
+                    replayed: false,
+                })
+            },
+        )?;
+        let mut value = result.value;
+        value.replayed = result.replayed;
+        Ok(value)
+    }
+
+    pub fn list_external_refs(
+        &self,
+        target: ExternalRefTarget,
+    ) -> Result<Vec<ExternalRefRecord>, OlorError> {
+        self.read_snapshot(|db| {
+            verify_external_target(&db.conn, &db.db_path, target, false)?;
+            let (column, id) = external_column(target);
+            list_rows(
+                &db.conn,
+                &db.db_path,
+                &format!(
+                    "SELECT id, target_entity, work_item_id, task_id, stage_id, attempt_id, \
+                     finding_id, system, external_id, url, title, created_at_ms, \
+                     created_by_actor, created_by_session, created_by_harness \
+                     FROM external_refs WHERE {column} = ?1 ORDER BY created_at_ms, id"
+                ),
+                id,
+                codec::external_ref_record,
+            )
+        })
+    }
+
+    pub fn bind_worktree(
+        &mut self,
+        request: &BindWorktreeRequest,
+    ) -> Result<BindWorktreeOutcome, OlorError> {
+        let actor = actor(&request.actor)?;
+        let key = key(&request.idempotency_key)?;
+        let bytes = serde_json::to_vec(&(
+            BIND_WORKTREE_OPERATION,
+            &actor,
+            request.worktree_id,
+            request.work_item_id,
+        ))
+        .map_err(|e| OlorError::internal(e.to_string()))?;
+        let result=self.mutate_idempotent(BIND_WORKTREE_OPERATION,key.as_str(),&bytes,|conn,path,now| {
+            super::worktree_by_id(conn,path,request.worktree_id)?.ok_or_else(|| unknown("worktree",request.worktree_id,"unknown_worktree"))?;
+            super::work::work_item_by_id(conn,path,request.work_item_id)?.ok_or_else(|| unknown("work item",request.work_item_id,"unknown_work_item"))?;
+            if let Some(existing)=binding_by_worktree(conn,path,request.worktree_id)? {
+                if existing.work_item_id != request.work_item_id { return Err(OlorError::conflict("worktree is already bound to a different work item").with_detail("reason",json!("worktree_already_bound")).with_detail("worktree_id",json!(request.worktree_id.to_string())).with_detail("current_work_item_id",json!(existing.work_item_id.to_string()))); }
+                return Ok(BindWorktreeOutcome { binding:existing, applied:false,replayed:false });
+            }
+            let binding=WorktreeBindingRecord { worktree_id:request.worktree_id,work_item_id:request.work_item_id,bound_at_ms:now,bound_by:actor.clone() };
+            conn.execute("INSERT INTO worktree_work_item_bindings (worktree_id,work_item_id,bound_at_ms,bound_by_actor,bound_by_session,bound_by_harness) VALUES (?1,?2,?3,?4,?5,?6)",params![binding.worktree_id.to_blob().to_vec(),binding.work_item_id.to_blob().to_vec(),now.unix_millis(),actor.actor,actor.session,actor.harness]).map_err(|e| super::conn::sql_failure(path,"bind a worktree",e))?;
+            Ok(BindWorktreeOutcome {binding,applied:true,replayed:false})
+        })?;
+        let mut value = result.value;
+        value.replayed = result.replayed;
+        Ok(value)
+    }
+
+    pub fn unbind_worktree(
+        &mut self,
+        request: &UnbindWorktreeRequest,
+    ) -> Result<UnbindWorktreeOutcome, OlorError> {
+        let actor = actor(&request.actor)?;
+        let key = key(&request.idempotency_key)?;
+        let bytes = serde_json::to_vec(&(UNBIND_WORKTREE_OPERATION, &actor, request.worktree_id))
+            .map_err(|e| OlorError::internal(e.to_string()))?;
+        let result = self.mutate_idempotent(
+            UNBIND_WORKTREE_OPERATION,
+            key.as_str(),
+            &bytes,
+            |conn, path, _now| {
+                super::worktree_by_id(conn, path, request.worktree_id)?
+                    .ok_or_else(|| unknown("worktree", request.worktree_id, "unknown_worktree"))?;
+                let existing =
+                    binding_by_worktree(conn, path, request.worktree_id)?.ok_or_else(|| {
+                        OlorError::not_found("worktree binding", request.worktree_id)
+                            .with_detail("reason", json!("worktree_not_bound"))
+                            .with_detail("worktree_id", json!(request.worktree_id.to_string()))
+                    })?;
+                conn.execute(
+                    "DELETE FROM worktree_work_item_bindings WHERE worktree_id=?1",
+                    params![request.worktree_id.to_blob().to_vec()],
+                )
+                .map_err(|e| super::conn::sql_failure(path, "unbind a worktree", e))?;
+                Ok(UnbindWorktreeOutcome {
+                    worktree_id: request.worktree_id,
+                    previous_work_item_id: existing.work_item_id,
+                    replayed: false,
+                })
+            },
+        )?;
+        let mut value = result.value;
+        value.replayed = result.replayed;
+        Ok(value)
+    }
+}
+
+fn actor(value: &ActorMetadata) -> Result<ActorMetadata, OlorError> {
+    ActorMetadata::parse(
+        value.actor.clone(),
+        value.session.clone(),
+        value.harness.clone(),
+    )
+}
+fn key(value: &IdempotencyKey) -> Result<IdempotencyKey, OlorError> {
+    IdempotencyKey::parse(value.as_str()).map_err(|e| OlorError::usage(e.message().to_owned()))
+}
+fn unknown<T: std::fmt::Display>(entity: &str, id: T, reason: &str) -> OlorError {
+    OlorError::not_found(entity, id).with_detail("reason", json!(reason))
+}
+#[allow(clippy::too_many_arguments)]
+fn ensure_exists<T: std::fmt::Display>(
+    conn: &Connection,
+    path: &Path,
+    table: &str,
+    column: &str,
+    id: &[u8],
+    entity: &str,
+    display: T,
+    reason: &str,
+) -> Result<(), OlorError> {
+    let sql = format!("SELECT 1 FROM {table} WHERE {column}=?1");
+    let found: Option<i64> = conn
+        .query_row(&sql, params![id], |r| r.get(0))
+        .optional()
+        .map_err(|e| super::conn::sql_failure(path, "verify context target", e))?;
+    if found.is_none() {
+        return Err(unknown(entity, display, reason));
+    }
+    Ok(())
+}
+use rusqlite::OptionalExtension;
+
+fn verify_external_target(
+    conn: &Connection,
+    path: &Path,
+    target: ExternalRefTarget,
+    require_open: bool,
+) -> Result<(), OlorError> {
+    match target {
+        ExternalRefTarget::WorkItem { work_item_id } => {
+            super::work::work_item_by_id(conn, path, work_item_id)?
+                .ok_or_else(|| unknown("work item", work_item_id, "unknown_work_item"))?;
+        }
+        ExternalRefTarget::Finding { finding_id } => ensure_exists(
+            conn,
+            path,
+            "findings",
+            "id",
+            finding_id.to_blob().as_slice(),
+            "finding",
+            finding_id,
+            "unknown_finding",
+        )?,
+        ExternalRefTarget::Task { task_id } => {
+            let task = super::task::load_task(conn, path, task_id)?
+                .ok_or_else(|| unknown("task", task_id, "unknown_task"))?;
+            if require_open {
+                let status = super::execution::load_task_closure(conn, path, task_id)?;
+                crate::execution::require_task_open(&task, &status)?;
+            }
+        }
+        ExternalRefTarget::Stage { stage_id } => {
+            let stage = super::stage::load_stage(conn, path, stage_id)?
+                .ok_or_else(|| unknown("stage", stage_id, "unknown_stage"))?;
+            if require_open {
+                let task = super::task::load_task(conn, path, stage.task_id)?
+                    .ok_or_else(|| unknown("task", stage.task_id, "unknown_task"))?;
+                let status = super::execution::load_task_closure(conn, path, task.id)?;
+                crate::execution::require_task_open(&task, &status)?;
+            }
+        }
+        ExternalRefTarget::Attempt { attempt_id } => {
+            let attempt = super::execution::load_attempt_by_id(conn, path, attempt_id)?
+                .ok_or_else(|| unknown("attempt", attempt_id, "unknown_attempt"))?;
+            if require_open {
+                let task = super::task::load_task(conn, path, attempt.task_id)?
+                    .ok_or_else(|| unknown("task", attempt.task_id, "unknown_task"))?;
+                let status = super::execution::load_task_closure(conn, path, task.id)?;
+                crate::execution::require_task_open(&task, &status)?;
+            }
+        }
+    }
+    Ok(())
+}
+fn external_column(target: ExternalRefTarget) -> (&'static str, Vec<u8>) {
+    match target {
+        ExternalRefTarget::WorkItem { work_item_id } => {
+            ("work_item_id", work_item_id.to_blob().to_vec())
+        }
+        ExternalRefTarget::Task { task_id } => ("task_id", task_id.to_blob().to_vec()),
+        ExternalRefTarget::Stage { stage_id } => ("stage_id", stage_id.to_blob().to_vec()),
+        ExternalRefTarget::Attempt { attempt_id } => ("attempt_id", attempt_id.to_blob().to_vec()),
+        ExternalRefTarget::Finding { finding_id } => ("finding_id", finding_id.to_blob().to_vec()),
+    }
+}
+fn insert_evidence(conn: &Connection, path: &Path, r: &EvidenceRecord) -> Result<(), OlorError> {
+    let (entity, attempt, finding) = match r.target {
+        EvidenceTarget::Attempt { attempt_id } => {
+            ("attempt", Some(attempt_id.to_blob().to_vec()), None)
+        }
+        EvidenceTarget::Finding { finding_id } => {
+            ("finding", None, Some(finding_id.to_blob().to_vec()))
+        }
+    };
+    conn.execute("INSERT INTO evidence(id,target_entity,attempt_id,finding_id,kind,reference,inline_text,description,source,created_at_ms,created_by_actor,created_by_session,created_by_harness) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![r.id.to_blob().to_vec(),entity,attempt,finding,r.kind,r.reference,r.inline_text,r.description,r.source,r.created_at_ms.unix_millis(),r.created_by.actor,r.created_by.session,r.created_by.harness]).map_err(|e|super::conn::sql_failure(path,"insert evidence",e))?;
+    Ok(())
+}
+fn insert_external_ref(
+    conn: &Connection,
+    path: &Path,
+    r: &ExternalRefRecord,
+) -> Result<(), OlorError> {
+    let mut ids: Vec<Option<Vec<u8>>> = vec![None; 5];
+    let entity = match r.target {
+        ExternalRefTarget::WorkItem { work_item_id } => {
+            ids[0] = Some(work_item_id.to_blob().to_vec());
+            "work_item"
+        }
+        ExternalRefTarget::Task { task_id } => {
+            ids[1] = Some(task_id.to_blob().to_vec());
+            "task"
+        }
+        ExternalRefTarget::Stage { stage_id } => {
+            ids[2] = Some(stage_id.to_blob().to_vec());
+            "stage"
+        }
+        ExternalRefTarget::Attempt { attempt_id } => {
+            ids[3] = Some(attempt_id.to_blob().to_vec());
+            "attempt"
+        }
+        ExternalRefTarget::Finding { finding_id } => {
+            ids[4] = Some(finding_id.to_blob().to_vec());
+            "finding"
+        }
+    };
+    conn.execute("INSERT INTO external_refs(id,target_entity,work_item_id,task_id,stage_id,attempt_id,finding_id,system,external_id,url,title,created_at_ms,created_by_actor,created_by_session,created_by_harness) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![r.id.to_blob().to_vec(),entity,ids[0],ids[1],ids[2],ids[3],ids[4],r.system,r.external_id,r.url,r.title,r.created_at_ms.unix_millis(),r.created_by.actor,r.created_by.session,r.created_by.harness]).map_err(|e|super::conn::sql_failure(path,"insert external reference",e))?;
+    Ok(())
+}
+fn list_rows<T>(
+    conn: &Connection,
+    path: &Path,
+    sql: &str,
+    id: Vec<u8>,
+    decode: fn(&rusqlite::Row<'_>) -> Result<T, OlorError>,
+) -> Result<Vec<T>, OlorError> {
+    let mut statement = conn
+        .prepare(sql)
+        .map_err(|e| super::conn::sql_failure(path, "prepare context listing", e))?;
+    let mut rows = statement
+        .query(params![id])
+        .map_err(|e| super::conn::sql_failure(path, "list context records", e))?;
+    let mut values = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| super::conn::sql_failure(path, "list context records", e))?
+    {
+        values.push(decode(row)?);
+    }
+    Ok(values)
+}
+fn binding_by_worktree(
+    conn: &Connection,
+    path: &Path,
+    id: WorktreeId,
+) -> Result<Option<WorktreeBindingRecord>, OlorError> {
+    let mut s = conn
+        .prepare(
+            "SELECT worktree_id, work_item_id, bound_at_ms, bound_by_actor, bound_by_session, \
+             bound_by_harness FROM worktree_work_item_bindings WHERE worktree_id=?1",
+        )
+        .map_err(|e| super::conn::sql_failure(path, "prepare worktree binding lookup", e))?;
+    let mut rows = s
+        .query(params![id.to_blob().to_vec()])
+        .map_err(|e| super::conn::sql_failure(path, "read worktree binding", e))?;
+    match rows
+        .next()
+        .map_err(|e| super::conn::sql_failure(path, "read worktree binding", e))?
+    {
+        Some(row) => Ok(Some(codec::worktree_binding_record(row)?)),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn query_plans_use_context_indexes() {
+        let path =
+            std::env::temp_dir().join(format!("olorin-context-plan-{}.sqlite", std::process::id()));
+        let db = Database::open_read_write(&path).expect("db");
+        for (sql, index) in [
+            (
+                "SELECT * FROM evidence WHERE attempt_id=x'00000000000000000000000000000000' ORDER BY created_at_ms,id",
+                "evidence_attempt",
+            ),
+            (
+                "SELECT * FROM evidence WHERE finding_id=x'00000000000000000000000000000000' ORDER BY created_at_ms,id",
+                "evidence_finding",
+            ),
+            (
+                "SELECT * FROM external_refs WHERE work_item_id=x'00000000000000000000000000000000' ORDER BY created_at_ms,id",
+                "external_refs_work_item",
+            ),
+            (
+                "SELECT * FROM external_refs WHERE task_id=x'00000000000000000000000000000000' ORDER BY created_at_ms,id",
+                "external_refs_task",
+            ),
+            (
+                "SELECT * FROM external_refs WHERE stage_id=x'00000000000000000000000000000000' ORDER BY created_at_ms,id",
+                "external_refs_stage",
+            ),
+            (
+                "SELECT * FROM external_refs WHERE attempt_id=x'00000000000000000000000000000000' ORDER BY created_at_ms,id",
+                "external_refs_attempt",
+            ),
+            (
+                "SELECT * FROM external_refs WHERE finding_id=x'00000000000000000000000000000000' ORDER BY created_at_ms,id",
+                "external_refs_finding",
+            ),
+            (
+                "SELECT * FROM worktree_work_item_bindings WHERE work_item_id=x'00000000000000000000000000000000' ORDER BY worktree_id",
+                "worktree_bindings_work_item",
+            ),
+        ] {
+            let plan: String = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare")
+                .query_map([], |r| r.get::<_, String>(3))
+                .expect("query")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect")
+                .join(" ");
+            assert!(plan.contains(index), "{plan} does not use {index}");
+            assert!(
+                !plan.contains("SCAN evidence")
+                    && !plan.contains("SCAN external_refs")
+                    && !plan.contains("SCAN worktree_work_item_bindings"),
+                "{plan}"
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+}

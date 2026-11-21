@@ -33,6 +33,7 @@ use crate::models::{
     RepositoryRecord, StatusReport, StorageStatus, WorkflowStatus, path_to_text,
 };
 use crate::storage::{Database, DatabasePresence, SCHEMA_VERSION, SchemaState, database_presence};
+use crate::time::Timestamp;
 
 /// `reason` code used when the inspected path is not inside any Git repository.
 const REASON_NOT_A_GIT_REPOSITORY: &str = "not_a_git_repository";
@@ -58,17 +59,35 @@ pub fn report(db_path: &Path, path: &Path) -> Result<StatusReport, OlorError> {
             storage: StorageStatus::NotInitialized {
                 db_path: db_path_text,
             },
-            workflow: WorkflowStatus { implemented: false },
+            workflow: WorkflowStatus {
+                implemented: true,
+                summary: None,
+            },
         });
     }
 
     // 3. The file exists: the schema must be current, and one snapshot backs
     //    every count and every registry lookup in the payload.
     let database = open_read_only_current(db_path)?;
-    let (summary, context) = database.read_snapshot(|database| {
+    let (summary, context, workflow_summary) = database.read_snapshot(|database| {
+        let now = Timestamp::now()?;
         let summary = database.summary()?;
         let context = resolve_context(database, &git)?;
-        Ok((summary, context))
+        let workflow_summary = match &context {
+            ContextResolution::Registered {
+                repository,
+                worktree,
+                ..
+            } => Some(database.repository_workflow_summary(
+                repository.id,
+                worktree.as_ref().map(|worktree| worktree.id),
+                now,
+            )?),
+            ContextResolution::Unavailable { .. }
+            | ContextResolution::Unregistered
+            | ContextResolution::NeedsSelection { .. } => None,
+        };
+        Ok((summary, context, workflow_summary))
     })?;
 
     Ok(StatusReport {
@@ -80,7 +99,10 @@ pub fn report(db_path: &Path, path: &Path) -> Result<StatusReport, OlorError> {
             repositories: summary.repositories,
             worktrees: summary.worktrees,
         },
-        workflow: WorkflowStatus { implemented: false },
+        workflow: WorkflowStatus {
+            implemented: true,
+            summary: workflow_summary,
+        },
     })
 }
 

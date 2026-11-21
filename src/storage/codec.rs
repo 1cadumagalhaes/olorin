@@ -1007,19 +1007,13 @@ fn claim_end_reason_value(value: &str, table: &str) -> Result<ClaimEndReason, Ol
 
 // ---------------------------------------------------------------------------
 // Phase 4 durable context rows (`docs/phase-4-contract.md` §2.1, §3)
-//
-// These decoders are consumed by the Phase 4 Wave 2 storage modules. Until
-// those callers land they have no lib-code caller, so each carries
-// `#[allow(dead_code)]` to keep `clippy -D warnings` clean.
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 fn optional_blob(row: &Row<'_>, table: &str, column: &str) -> Result<Option<Vec<u8>>, OlorError> {
     row.get::<_, Option<Vec<u8>>>(column)
         .map_err(|error| type_mismatch(table, column, &error))
 }
 
-#[allow(dead_code)]
 fn optional_non_empty_text(
     row: &Row<'_>,
     table: &str,
@@ -1036,8 +1030,6 @@ fn optional_non_empty_text(
     }
 }
 
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn finding_id(row: &Row<'_>, table: &str, column: &str) -> Result<FindingId, OlorError> {
     let bytes = blob(row, table, column)?;
     FindingId::from_blob(&bytes).map_err(|error| {
@@ -1050,8 +1042,6 @@ pub(crate) fn finding_id(row: &Row<'_>, table: &str, column: &str) -> Result<Fin
     })
 }
 
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn evidence_id(
     row: &Row<'_>,
     table: &str,
@@ -1068,8 +1058,6 @@ pub(crate) fn evidence_id(
     })
 }
 
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn external_ref_id(
     row: &Row<'_>,
     table: &str,
@@ -1086,8 +1074,6 @@ pub(crate) fn external_ref_id(
     })
 }
 
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn optional_work_item_id(
     row: &Row<'_>,
     table: &str,
@@ -1107,8 +1093,6 @@ pub(crate) fn optional_work_item_id(
         .transpose()
 }
 
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn optional_task_id(
     row: &Row<'_>,
     table: &str,
@@ -1128,8 +1112,6 @@ pub(crate) fn optional_task_id(
         .transpose()
 }
 
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn optional_stage_id(
     row: &Row<'_>,
     table: &str,
@@ -1149,8 +1131,6 @@ pub(crate) fn optional_stage_id(
         .transpose()
 }
 
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn optional_attempt_id(
     row: &Row<'_>,
     table: &str,
@@ -1170,8 +1150,6 @@ pub(crate) fn optional_attempt_id(
         .transpose()
 }
 
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn optional_finding_id(
     row: &Row<'_>,
     table: &str,
@@ -1191,8 +1169,6 @@ pub(crate) fn optional_finding_id(
         .transpose()
 }
 
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn finding_disposition(value: &str) -> Option<FindingDisposition> {
     match value {
         "open" => Some(FindingDisposition::Open),
@@ -1205,8 +1181,6 @@ pub(crate) fn finding_disposition(value: &str) -> Option<FindingDisposition> {
 
 /// Decode one `findings` row, enforcing the disposition/reason pairing the DDL
 /// also refuses.
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn finding_record(row: &Row<'_>) -> Result<FindingRecord, OlorError> {
     const TABLE: &str = "findings";
 
@@ -1290,8 +1264,6 @@ pub(crate) fn finding_record(row: &Row<'_>) -> Result<FindingRecord, OlorError> 
 
 /// Decode one `evidence` row, enforcing the single-target rule and the
 /// at-least-one-payload rule the DDL also refuses.
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn evidence_record(row: &Row<'_>) -> Result<EvidenceRecord, OlorError> {
     const TABLE: &str = "evidence";
 
@@ -1354,8 +1326,6 @@ pub(crate) fn evidence_record(row: &Row<'_>) -> Result<EvidenceRecord, OlorError
 
 /// Decode one `external_refs` row, enforcing the single-target rule and the
 /// at-least-one-payload rule the DDL also refuses.
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn external_ref_record(row: &Row<'_>) -> Result<ExternalRefRecord, OlorError> {
     const TABLE: &str = "external_refs";
 
@@ -1435,8 +1405,6 @@ pub(crate) fn external_ref_record(row: &Row<'_>) -> Result<ExternalRefRecord, Ol
 }
 
 /// Decode one `worktree_work_item_bindings` row.
-/// Consumed by Phase 4 Wave 2 storage modules
-#[allow(dead_code)]
 pub(crate) fn worktree_binding_record(row: &Row<'_>) -> Result<WorktreeBindingRecord, OlorError> {
     const TABLE: &str = "worktree_work_item_bindings";
 

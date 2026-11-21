@@ -53,11 +53,14 @@
 mod claim;
 mod codec;
 mod conn;
+mod context;
 mod dag;
 mod execution;
+mod finding;
 mod review;
 mod schema;
 mod stage;
+mod status;
 mod task;
 mod work;
 
@@ -104,6 +107,9 @@ const SQL_WORKTREES_OF: &str = "SELECT id, repository_id, canonical_path, git_di
 const SQL_WORKTREE_AT: &str = "SELECT id, repository_id, canonical_path, git_dir, linked, \
      branch, head_commit, registered_at_ms FROM worktrees \
      WHERE repository_id = ?1 AND canonical_path = ?2";
+
+const SQL_WORKTREE_BY_ID: &str = "SELECT id, repository_id, canonical_path, git_dir, linked, \
+     branch, head_commit, registered_at_ms FROM worktrees WHERE id = ?1";
 
 const SQL_RECEIPT: &str =
     "SELECT operation, request_bytes, response_json FROM idempotency_keys WHERE key = ?1";
@@ -626,7 +632,7 @@ fn repository_by_common_dir(
     }
 }
 
-fn repository_by_id(
+pub(super) fn repository_by_id(
     conn: &Connection,
     db_path: &Path,
     repository: RepositoryId,
@@ -723,6 +729,26 @@ fn worktree_at(
     let row = rows
         .next()
         .map_err(|error| conn::sql_failure(db_path, "read a worktree by path", error))?;
+    match row {
+        Some(row) => Ok(Some(codec::worktree_record(row)?)),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn worktree_by_id(
+    conn: &Connection,
+    db_path: &Path,
+    worktree: WorktreeId,
+) -> Result<Option<WorktreeRecord>, OlorError> {
+    let mut statement = conn
+        .prepare(SQL_WORKTREE_BY_ID)
+        .map_err(|error| conn::sql_failure(db_path, "prepare a worktree lookup by id", error))?;
+    let mut rows = statement
+        .query(params![worktree.to_blob().to_vec()])
+        .map_err(|error| conn::sql_failure(db_path, "read a worktree by id", error))?;
+    let row = rows
+        .next()
+        .map_err(|error| conn::sql_failure(db_path, "read a worktree by id", error))?;
     match row {
         Some(row) => Ok(Some(codec::worktree_record(row)?)),
         None => Ok(None),

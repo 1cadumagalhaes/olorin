@@ -2066,13 +2066,16 @@ fn malformed_invocations_are_usage_errors_that_create_nothing() {
     assert_eq!(run.json()["error"]["details"]["reason"], json!("missing"));
     assert!(!db.exists(), "a read must never create a database");
 
-    // `status` keeps the Phase 2 honesty flag: the repo-aware workflow board
-    // belongs to Phase 4 and Phase 3 does not pretend otherwise.
-    let repository = sandbox.root.join("repository");
+    // An unregistered, non-Git path has no fabricated workflow summary.
+    let non_git_path = sandbox.scratch();
     let status = sandbox
-        .run(&["status", "--path", repository.to_str().expect("path")])
+        .run(&["status", "--path", non_git_path.to_str().expect("path")])
         .ok();
-    assert_eq!(status["workflow"]["implemented"], json!(false));
+    assert_eq!(status["workflow"]["implemented"], json!(true));
+    assert!(
+        status["workflow"]["summary"].is_null(),
+        "workflow should have no summary for an unregistered path: {status}"
+    );
 }
 
 // ---------------------------------------------------------------------------
