@@ -598,17 +598,27 @@ fn review_record(row: &Row<'_>) -> Result<Option<ReviewState>, OlorError> {
             }
             Ok(Some(ReviewState::PendingReview))
         }
-        "accepted" => Ok(Some(ReviewState::Accepted {
-            reason,
-            reviewed_at_ms: required_timestamp(row, TABLE, "reviewed_at_ms")?,
-            reviewed_by: actor(
-                row,
-                TABLE,
-                "reviewed_by_actor",
-                "reviewed_by_session",
-                "reviewed_by_harness",
-            )?,
-        })),
+        "accepted" => {
+            if reason.as_deref() == Some("") {
+                return Err(invalid(
+                    TABLE,
+                    "review_reason",
+                    "empty_text",
+                    "stored attempts.review_reason is empty".to_owned(),
+                ));
+            }
+            Ok(Some(ReviewState::Accepted {
+                reason,
+                reviewed_at_ms: required_timestamp(row, TABLE, "reviewed_at_ms")?,
+                reviewed_by: actor(
+                    row,
+                    TABLE,
+                    "reviewed_by_actor",
+                    "reviewed_by_session",
+                    "reviewed_by_harness",
+                )?,
+            }))
+        }
         "rejected" => Ok(Some(ReviewState::Rejected {
             reason: required_reason(reason, TABLE, "review_reason")?,
             reviewed_at_ms: required_timestamp(row, TABLE, "reviewed_at_ms")?,
@@ -659,24 +669,34 @@ pub(crate) fn attempt_record(row: &Row<'_>) -> Result<AttemptRecord, OlorError> 
             }
             AttemptLifecycle::Active
         }
-        "interrupted" => match interruption {
-            Some((interruption_reason, reason, interrupted_at_ms, interrupted_by)) => {
-                AttemptLifecycle::Interrupted {
-                    interruption_reason,
-                    reason,
-                    interrupted_at_ms,
-                    interrupted_by,
-                }
-            }
-            None => {
+        "interrupted" => {
+            if submission.is_some() {
                 return Err(inconsistent(
                     TABLE,
-                    "interruption_reason",
+                    "lifecycle",
                     "lifecycle_inconsistent",
-                    "an interrupted attempt owes an interruption reason".to_owned(),
+                    "an interrupted attempt carries submission fields".to_owned(),
                 ));
             }
-        },
+            match interruption {
+                Some((interruption_reason, reason, interrupted_at_ms, interrupted_by)) => {
+                    AttemptLifecycle::Interrupted {
+                        interruption_reason,
+                        reason,
+                        interrupted_at_ms,
+                        interrupted_by,
+                    }
+                }
+                None => {
+                    return Err(inconsistent(
+                        TABLE,
+                        "interruption_reason",
+                        "lifecycle_inconsistent",
+                        "an interrupted attempt owes an interruption reason".to_owned(),
+                    ));
+                }
+            }
+        }
         "submitted" => {
             if interruption.is_some() {
                 return Err(inconsistent(
@@ -762,6 +782,14 @@ fn optional_interruption(row: &Row<'_>) -> Result<Option<InterruptionFields>, Ol
         return Ok(None);
     };
     let reason = interruption_reason_value(&reason, TABLE)?;
+    if note.as_deref() == Some("") {
+        return Err(invalid(
+            TABLE,
+            "interruption_note",
+            "empty_text",
+            "stored attempts.interruption_note is empty".to_owned(),
+        ));
+    }
     let interrupted_at_ms = interrupted_at_ms.ok_or_else(|| {
         inconsistent(
             TABLE,
@@ -824,6 +852,14 @@ fn optional_submission(row: &Row<'_>) -> Result<Option<AttemptSubmission>, OlorE
     })?;
     match outcome.as_str() {
         "succeeded" => {
+            if reason.as_deref() == Some("") {
+                return Err(invalid(
+                    TABLE,
+                    "outcome_reason",
+                    "empty_text",
+                    "stored attempts.outcome_reason is empty".to_owned(),
+                ));
+            }
             let review = review.ok_or_else(|| {
                 inconsistent(
                     TABLE,
@@ -1133,5 +1169,45 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::InvalidPersistedData);
         assert_eq!(error.details()["table"], json!("task_closures"));
         assert_eq!(error.details()["reason"], json!("missing_reason"));
+    }
+
+    #[test]
+    fn interrupted_with_submission_and_empty_optional_reasons_are_rejected() {
+        let cases = [
+            (
+                "UPDATE attempts SET lifecycle = 'interrupted', \
+                 interruption_reason = 'claim_released', interrupted_at_ms = 2, \
+                 interrupted_by_actor = 'owner-1', execution_outcome = 'failed', \
+                 outcome_reason = 'boom', submitted_at_ms = 2;",
+                "lifecycle_inconsistent",
+            ),
+            (
+                "UPDATE attempts SET lifecycle = 'interrupted', \
+                 interruption_reason = 'claim_released', interruption_note = '', \
+                 interrupted_at_ms = 2, interrupted_by_actor = 'owner-1';",
+                "empty_text",
+            ),
+            (
+                "UPDATE attempts SET lifecycle = 'submitted', execution_outcome = 'succeeded', \
+                 outcome_reason = '', submitted_at_ms = 2, review_state = 'pending_review';",
+                "empty_text",
+            ),
+            (
+                "UPDATE attempts SET lifecycle = 'submitted', execution_outcome = 'succeeded', \
+                 submitted_at_ms = 2, review_state = 'accepted', review_reason = '', \
+                 reviewed_at_ms = 3, reviewed_by_actor = 'owner-1';",
+                "empty_text",
+            ),
+        ];
+        for (patch, expected) in cases {
+            let conn = Connection::open_in_memory().expect("database");
+            unconstrained(&conn);
+            seed_attempt(&conn, patch);
+            let error = decoded(&conn, "SELECT * FROM attempts", attempt_record)
+                .expect_err("the row must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidPersistedData, "{patch}");
+            assert_eq!(error.details()["table"], json!("attempts"), "{patch}");
+            assert_eq!(error.details()["reason"], json!(expected), "{patch}");
+        }
     }
 }

@@ -1453,14 +1453,19 @@ fn release_refuses_a_reader_and_works_on_a_stale_claim() {
             "k-release-reader",
             stage,
             "carol",
-            claim.claim.id,
-            1,
+            ClaimId::generate(),
+            99,
             None,
         )),
         ErrorCode::InvalidTransition,
         "actor_not_holder_or_editor",
     );
-    assert_eq!(detail_text(&error, "holder"), Some("alice"));
+    assert!(
+        error.details().get("current_claim_id").is_none()
+            && error.details().get("current_generation").is_none()
+            && error.details().get("holder").is_none(),
+        "an unauthorized release must not leak active claim identity: {error}"
+    );
 
     expire_claim(&scratch.db_path(), claim.claim.id);
     let released = db
@@ -2033,6 +2038,31 @@ fn a_superseded_stage_is_frozen_for_every_definition_and_execution_verb() {
         ))
         .expect("superseded");
     assert_eq!(outcome.superseded_stage.version.get(), 2);
+
+    // Outdated expected_stage_version is checked (step 4) before domain
+    // supersession (step 5) consistently across assign, approver, edit, remove.
+    assert_error(
+        db.assign_stage(&assign_request(
+            "k-assign-stale",
+            stage,
+            "owner-1",
+            Some("alice"),
+            1,
+        )),
+        ErrorCode::Conflict,
+        "stale_version",
+    );
+    assert_error(
+        db.set_stage_approver(&olorin::models::StageApproverRequest {
+            idempotency_key: key("k-approver-stale"),
+            actor: actor("owner-1"),
+            stage_id: stage,
+            approver: Some("reviewer".to_owned()),
+            expected_stage_version: version(1),
+        }),
+        ErrorCode::Conflict,
+        "stale_version",
+    );
 
     assert_error(
         db.assign_stage(&assign_request(

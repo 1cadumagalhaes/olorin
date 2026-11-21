@@ -220,17 +220,17 @@ impl Database {
                 stage::require_editor(&actor, &owner)?;
                 let status = helpers::load_task_closure(conn, db_path, owner.id)?;
                 execution::require_task_open(&owner, &status)?;
-                if let Some(superseding) =
-                    helpers::load_stage_supersession(conn, db_path, current.id)?
-                {
-                    return Err(stage::stage_superseded_error(current.id, superseding));
-                }
                 task::require_expected_version(
                     StageId::ENTITY,
                     current.id,
                     request.expected_stage_version,
                     current.version,
                 )?;
+                if let Some(superseding) =
+                    helpers::load_stage_supersession(conn, db_path, current.id)?
+                {
+                    return Err(stage::stage_superseded_error(current.id, superseding));
+                }
 
                 let stored = helpers::load_stage_assignment(conn, db_path, current.id)?;
                 if stored == assignee {
@@ -533,10 +533,14 @@ impl Database {
             &request_bytes,
             |conn, db_path, now| {
                 let (current, owner) = stage::load_stage_and_task(conn, db_path, request.stage_id)?;
-                let status = helpers::load_task_closure(conn, db_path, owner.id)?;
-                execution::require_task_open(&owner, &status)?;
                 let open_claim =
                     helpers::load_open_claim_for_stage(conn, db_path, current.id, now)?;
+                // Authorization before task openness and fencing (§8): a caller
+                // who is neither the current holder nor an owner/editor must not
+                // learn `task_status`, `current_claim_id`, or `current_generation`.
+                require_release_authority(&actor, &owner, current.id, open_claim.as_ref())?;
+                let status = helpers::load_task_closure(conn, db_path, owner.id)?;
+                execution::require_task_open(&owner, &status)?;
                 let claim = execution::require_claim_fenced(
                     current.id,
                     open_claim.as_ref(),
@@ -544,7 +548,6 @@ impl Database {
                     request.generation,
                 )?
                 .clone();
-                require_holder_or_editor(&actor, &owner, &claim)?;
 
                 let (claim, attempt) = helpers::end_claim_and_interrupt_attempt(
                     conn,
@@ -1126,26 +1129,29 @@ fn unmet_predecessors(
         .collect())
 }
 
-/// Release authority: the current holder, or anyone who may edit the task.
-fn require_holder_or_editor(
+/// Release authority: the current open claim holder, or anyone who may edit the task.
+///
+/// Checked before task openness and claim fencing so an unauthorized actor
+/// never learns `task_status`, `current_claim_id`, `current_generation`, or
+/// who holds the claim.
+fn require_release_authority(
     actor: &ActorMetadata,
     task: &TaskRecord,
-    claim: &ClaimRecord,
+    stage_id: StageId,
+    open_claim: Option<&ClaimRecord>,
 ) -> Result<(), OlorError> {
-    if claim.holder.actor == actor.actor {
-        return Ok(());
-    }
     let role = roles::task_role(&actor.actor, &task.owner, &task.editors);
     if roles::may_edit(role) {
         return Ok(());
     }
-    Err(OlorError::invalid_transition(format!(
-        "claim {} may only be released by its holder, the owner or an editor",
-        claim.id
-    ))
+    if open_claim.is_some_and(|claim| claim.holder.actor == actor.actor) {
+        return Ok(());
+    }
+    Err(OlorError::invalid_transition(
+        "only the current claim holder, the task owner, or an editor may release a claim",
+    )
     .with_detail("reason", json!(roles::REASON_ACTOR_NOT_HOLDER_OR_EDITOR))
-    .with_detail("claim_id", json!(claim.id.to_string()))
-    .with_detail("holder", json!(claim.holder.actor)))
+    .with_detail("stage_id", json!(stage_id.to_string())))
 }
 
 fn open_claim_error(stage_id: StageId, claim: &ClaimRecord) -> OlorError {

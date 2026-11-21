@@ -418,17 +418,17 @@ impl Database {
                 require_owner(&actor, &task)?;
                 let status = helpers::load_task_closure(conn, db_path, task.id)?;
                 execution::require_task_open(&task, &status)?;
-                if let Some(superseding) =
-                    helpers::load_stage_supersession(conn, db_path, current.id)?
-                {
-                    return Err(stage_superseded_error(current.id, superseding));
-                }
                 task::require_expected_version(
                     StageId::ENTITY,
                     request.stage_id,
                     request.expected_stage_version,
                     current.version,
                 )?;
+                if let Some(superseding) =
+                    helpers::load_stage_supersession(conn, db_path, current.id)?
+                {
+                    return Err(stage_superseded_error(current.id, superseding));
+                }
 
                 if current.approver == approver {
                     return Ok(StageEditOutcome {

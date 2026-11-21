@@ -1009,6 +1009,48 @@ fn a_colliding_view_rolls_the_v2_to_v3_migration_back_completely() {
     assert_eq!(v2_rows(&db_path), before_v2);
 }
 
+#[test]
+fn a_v1_database_holding_a_v3_table_or_view_refuses_or_rolls_back() {
+    let scratch = Scratch::new("v1-to-v3-collision");
+    let db_path = scratch.db_path();
+    write_v1_fixture(&db_path);
+    let before_v1 = v1_rows(&db_path);
+    {
+        let conn = raw(&db_path);
+        conn.execute_batch("CREATE TABLE claims (id BLOB NOT NULL PRIMARY KEY, note TEXT) STRICT;")
+            .expect("colliding v3 table in v1 db");
+    }
+
+    let error = Database::open_read_write(&db_path).expect_err("v3 table collision is refused");
+    assert_eq!(error.code(), ErrorCode::Storage);
+    assert_eq!(reasons(&error), &json!("schema_collision"));
+    assert_eq!(error.details()["name"], json!("claims"));
+    assert_eq!(user_version(&db_path), 1, "version must stay at 1");
+    assert!(
+        !table_names(&db_path)
+            .iter()
+            .any(|name| name == "work_items" || name == "attempts"),
+        "neither v2 nor v3 tables may survive"
+    );
+    assert_eq!(v1_rows(&db_path), before_v1);
+
+    // Swap the colliding table for a colliding view: DDL fails mid-transaction
+    // after creating v2 + earlier v3 tables, and everything rolls back to v1.
+    raw(&db_path)
+        .execute_batch("DROP TABLE claims; CREATE VIEW claims AS SELECT 1 AS n;")
+        .expect("colliding v3 view");
+    let error = Database::open_read_write(&db_path).expect_err("colliding v3 view rolls back");
+    assert_eq!(error.code(), ErrorCode::Storage);
+    assert_eq!(user_version(&db_path), 1, "version must roll back to 1");
+    assert!(
+        !table_names(&db_path)
+            .iter()
+            .any(|name| name == "work_items" || name == "attempts"),
+        "rolled-back 1->3 migration must leave no v2 or v3 table behind"
+    );
+    assert_eq!(v1_rows(&db_path), before_v1);
+}
+
 // ---------------------------------------------------------------------------
 // SQLite constraints: the rows the state machine must never observe
 // ---------------------------------------------------------------------------
@@ -1211,6 +1253,15 @@ fn the_attempt_lifecycle_check_refuses_contradictory_submissions() {
         true,
     )
     .expect_err("blocked + accepted must be rejected");
+
+    // A succeeded submission must carry a non-NULL review_state (guard against
+    // SQLite 3-valued logic passing CHECK on UNKNOWN).
+    let null_review = submitted(0xc1, 0xd1, 1, "succeeded", None, None, None, false)
+        .expect_err("succeeded with NULL review_state must be rejected");
+    assert!(
+        null_review.to_string().to_lowercase().contains("check"),
+        "unexpected error: {null_review}"
+    );
 
     // A submitted failure owes a reason, and so does a rejection.
     submitted(0xc1, 0xd1, 1, "failed", None, None, None, false)

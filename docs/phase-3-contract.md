@@ -238,6 +238,7 @@ CREATE TABLE attempts (
                     AND reviewed_by_actor IS NULL AND reviewed_by_session IS NULL AND reviewed_by_harness IS NULL)
                 OR
                 (execution_outcome = 'succeeded'
+                    AND review_state IS NOT NULL
                     AND (
                         (review_state = 'pending_review'
                             AND review_reason IS NULL AND reviewed_at_ms IS NULL
