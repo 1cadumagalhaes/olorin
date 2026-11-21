@@ -4,7 +4,7 @@ Durable, repository-aware execution state for coding agents. Olorin stores facts
 validates operations and reports state; it never runs agents, never chooses the
 next step, and never mutates state from a read.
 
-## Status: Foundation and the Phase 2 core work model implemented
+## Status: Foundation, Phase 2 work model, and Phase 3 execution correctness implemented
 
 The Foundation milestone is implemented on top of the frozen contract in
 [`docs/implementation-contract.md`](docs/implementation-contract.md): shared
@@ -12,46 +12,35 @@ types, the SQLite registry with schema v1, read-only Git discovery, explicit
 repository registration, and read-only status/inspection. Every command emits
 one JSON document, and the exit code carries the error class.
 
-Phase 2 slice 1 adds the core work model's first vertical: schema v2 (additive
-on v1), and `work create` / `work list` / `work show` with typed `work_` ids,
-validated text, explicit zero-or-more registered repository associations, stable
-ordering, a read-only per-repository filter, and the shared idempotent mutation
-path.
+Phase 2 adds schema v2 (additive on v1), `work create/list/show`,
+`task create [--simple]` / `task show`, owner-only role metadata
+(`task editors set`, `task approver set`, `stage approver set`), stage
+definitions (`stage add/show/edit/remove`) and the task-local dependency DAG
+(`stage depends add/remove`) backed by pure `roles` and `dag` modules.
 
-Phase 2 slice 2 adds tasks: `task create` (the caller becomes the owner),
-`task show` (the task with its real stages and dependency edges, read from one
-snapshot), `task editors set` and `task approver set` (owner-only role metadata,
-versioned, with successful no-ops), a pure `roles` module for the
-owner/editor/reader decision and the approver fallback, and typed `task_` ids.
+Phase 3 adds execution correctness on top of the frozen contract in
+[`docs/phase-3-contract.md`](docs/phase-3-contract.md): schema v3 (100%
+additive on v1/v2, preserving every v1/v2 row and receipt), pure
+`src/execution.rs` state machine and eligibility evaluator (no SQL/I/O),
+explicit stage assignment (`stage assign`), explicit stage supersession
+(`stage supersede`), atomic exclusive claims with explicit leases and
+claim/generation fencing (`stage claim/renew/release/recover/transfer`),
+immutable attempts with execution-definition snapshots and active-stage edit
+freeze, attempt submission (`stage submit`, including atomic `--self-accept`
+and `--complete-task`), explicit review (`stage accept/reject`), atomic
+simple-task creation-and-claim (`task create --simple --claim`), and
+irreversible terminal task closure (`task complete/fail/cancel`) with atomic
+invalidation of open claims.
 
-Phase 2 slice 3 adds stages: `stage add/show/edit` and `stage remove` (owner or
-editor, with independent local versions; removal is refused while any
-dependency edge is incident, listing the ids to detach), `stage approver set`
-(owner only, because the approver is role metadata), and
-`task create --simple` (exactly one required stage derived from the task, in the
-same SQLite transaction and receipt). Stage definitions advance the stage's own
-`version` and `definition_revision`; adding or removing a stage advances the
-task version.
+Not implemented yet (deferred to Phase 4 / Phase 5): repository findings,
+evidence, external references, explicit worktree-to-work-item binding,
+repo-aware workflow board in `status` (`status` keeps
+`workflow.implemented = false` and fabricates no counts), human-readable
+output, packaging and license selection.
 
-Phase 2 slice 4 adds the dependency graph: `stage depends add` / `stage depends
-remove` over a pure `dag` module (no SQL, no I/O) that rejects self-edges,
-duplicates, cross-task endpoints and cycles and reports one deterministic cycle
-witness. An edge is a task-graph edit: it advances the task version, both
-endpoints must belong to that task (enforced again by the schema's composite
-foreign key), the whole graph is revalidated inside the same `BEGIN IMMEDIATE`
-transaction, and only the owner or an editor may change it. An edge blocks later
-execution regardless of the predecessor's `--optional` flag, and no edge change
-is a no-op.
-
-Not implemented, and deliberately not faked: a task title/description edit verb,
-claims, attempts, reviews, findings, evidence, execution verbs, eligibility
-answers, human-readable output and packaging. `status` reports
-`workflow.implemented = false` and no invented counts, and no command marks a
-task accepted.
-
-The Foundation gates (`fmt`, `clippy` with warnings as errors, the full suite and
-a real CLI smoke) pass with 202 tests and none ignored. The 15 release invariants
-are outside this milestone.
+All gates (`fmt`, `clippy` with warnings as errors, the full suite including
+multi-process claim/transfer races and real-binary CLI smoke tests) pass with
+**394 tests, 0 failed, 0 ignored**.
 
 ## Requirements
 
@@ -87,7 +76,8 @@ olor work create       --idempotency-key KEY --actor NAME --title TITLE
 olor work list         [--repository REPOSITORY_ID] [--db-path PATH]
 olor work show         <WORK_ITEM_ID> [--db-path PATH]
 olor task create       --idempotency-key KEY --actor NAME --work WORK_ITEM_ID
-                       --title TITLE [--description TEXT] [--simple]
+                       --title TITLE [--description TEXT]
+                       [--simple [--claim [--lease-ms MS]]]
                        [--session ID] [--harness ID] [--db-path PATH]
 olor task show         <TASK_ID> [--db-path PATH]
 olor task editors set  <TASK_ID> --expected-version N
@@ -96,6 +86,15 @@ olor task editors set  <TASK_ID> --expected-version N
 olor task approver set <TASK_ID> --expected-version N
                        [--approver ACTOR | --clear-approver]
                        --idempotency-key KEY --actor NAME [--db-path PATH]
+olor task complete     <TASK_ID> --expected-version N [--reason TEXT]
+                       --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                       [--db-path PATH]
+olor task fail         <TASK_ID> --expected-version N --reason TEXT
+                       --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                       [--db-path PATH]
+olor task cancel       <TASK_ID> --expected-version N --reason TEXT
+                       --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                       [--db-path PATH]
 olor stage add   --task TASK_ID --title TITLE [--description TEXT]
                  [--required | --optional] --expected-task-version N
                  --idempotency-key KEY --actor NAME [--db-path PATH]
@@ -107,6 +106,15 @@ olor stage edit  <STAGE_ID> --expected-stage-version N
 olor stage approver set <STAGE_ID> --expected-stage-version N
                  [--approver ACTOR | --clear-approver]
                  --idempotency-key KEY --actor NAME [--db-path PATH]
+olor stage assign <STAGE_ID> --expected-stage-version N
+                 [--assignee ACTOR | --clear-assignee]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage supersede <STAGE_ID> --title TITLE [--description TEXT]
+                 [--required | --optional]
+                 --expected-task-version N --expected-stage-version M
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
 olor stage remove <STAGE_ID> --expected-task-version N
                  --expected-stage-version M
                  --idempotency-key KEY --actor NAME [--db-path PATH]
@@ -116,6 +124,33 @@ olor stage depends add    <STAGE_ID> --on PREDECESSOR_STAGE_ID
 olor stage depends remove <STAGE_ID> --on PREDECESSOR_STAGE_ID
                  --expected-task-version N
                  --idempotency-key KEY --actor NAME [--db-path PATH]
+olor stage claim    <STAGE_ID> [--lease-ms MS]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage renew    <STAGE_ID> --claim-id CLAIM_ID --generation G [--lease-ms MS]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage release  <STAGE_ID> --claim-id CLAIM_ID --generation G [--reason TEXT]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage recover  <STAGE_ID> --claim-id CLAIM_ID --generation G [--reason TEXT]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage transfer <STAGE_ID> --claim-id CLAIM_ID --generation G --to ACTOR
+                 [--lease-ms MS] [--reason TEXT]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage submit   <STAGE_ID> --claim-id CLAIM_ID --generation G
+                 --outcome <succeeded|failed|blocked> [--reason TEXT]
+                 [--self-accept] [--complete-task]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage accept   <STAGE_ID> --attempt ATTEMPT_ID [--reason TEXT]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage reject   <STAGE_ID> --attempt ATTEMPT_ID --reason TEXT
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
 ```
 
 Output is exactly one JSON document on stdout, with nothing else on stdout and
@@ -327,6 +362,7 @@ pretending the database is absent or empty.
 | [`docs/architecture.md`](docs/architecture.md) | architecture decisions and rationale |
 | [`docs/implementation-contract.md`](docs/implementation-contract.md) | frozen Foundation contract: types, schema v1, signatures, errors, CLI |
 | [`docs/phase-2-contract.md`](docs/phase-2-contract.md) | frozen Phase 2 contract: schema v2, work/task/stage/DAG names, versions, reasons |
+| [`docs/phase-3-contract.md`](docs/phase-3-contract.md) | frozen Phase 3 contract: schema v3, claims/leases/fencing, attempts, review, closure |
 | `docs/research/` | reference review and architecture discussion behind the design |
 | `.agents/plans/` | approved plans and execution notes |
 
@@ -348,18 +384,12 @@ pretending the database is absent or empty.
 * **Remote URLs can contain sensitive path components.** Userinfo and URL
   query/fragment are stripped, but a URL such as `file:///srv/secret-project`
   keeps its path, so treat registry output as potentially sensitive.
-* **Single local store, no coordination guarantees yet.** SQLite locking covers a
-  single database file; multi-process claim/lease semantics arrive with the
-  execution milestone. Registry records are insert-only: registration does not
-  synchronize branch, HEAD or remote drift for existing rows, and a work item is
-  create-only in this slice (its `version` column is already 1, but no edit verb
-  exists yet).
-* **The work model is partial by design.** Work items, tasks, stage definitions
-  and the task-local DAG exist; claims, acceptance, eligibility and execution do
-  not, so an edge constrains a future order that nothing evaluates yet. The
-  `stage_dependencies` table is written only by `stage depends add/remove` and
-  read by `task show`, `stage show` and `stage remove`; there is no task
-  title/description edit verb, because it is not in the approved scope.
+* **Single local store, Phase 4 context not yet implemented.** SQLite `BEGIN IMMEDIATE`
+  transactions and partial unique indexes enforce multi-process exclusive claim,
+  fencing, review, and terminal closure semantics on a single local database file.
+  Repository findings, evidence, external references, explicit worktree-to-work-item
+  binding, and the repo-aware workflow board in `status` arrive in Phase 4. Registry
+  records remain insert-only, and work items remain create-only.
 * **Role metadata is advisory, not access control.** The owner, editor and
   approver names are recorded responsibilities supplied by the caller. There is
   no authentication, no account management, no ownership transfer and no

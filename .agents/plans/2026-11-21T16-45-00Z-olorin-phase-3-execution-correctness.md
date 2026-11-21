@@ -30,3 +30,18 @@ Sobre a Fase 2 concluída em `main` (`251c007`; 202 testes), entregar a semânti
    - Validator 1: storage, migração v0/v1/v2→v3, constraints/índices (`EXPLAIN QUERY PLAN`), concorrência, fencing e fault injection.
    - Validator 2: CLI, contrato JSON/exit codes, elegibilidade, papéis, revisão, atalhos de task simples, imutabilidade terminal e invariantes da spec.
 5. **Fechamento (Orquestrador)**: correção de achados confirmados, atualização de `README.md` e deste plano, `make check` verde.
+
+## Execução e encerramento
+
+Implementação entregue em `ead8a5e` (contrato congelado, tipos `AttemptId`/`ClaimId`/`LeaseDuration`/DTOs, máquina de estados pura `src/execution.rs`, schema v3 aditivo com migrações `0/1/2→3`, decoders e helpers indexados), `15e28c5` (`src/storage/claim.rs`, `src/storage/review.rs`, enriquecimento de `TaskDetail`/`StageDetail` e guardas de execução/terminalidade nos verbos da Fase 2) e `1e146b6` (superfície CLI completa em `src/cli/mod.rs` e testes reais multiprocesso em `tests/phase3_cli.rs`), todos implementados por **DeepSeek V4.1 Flash 1017** (OpenCode Go) com propriedade disjunta de arquivos nas Waves 1 e 2.
+
+Duas validações independentes em paralelo no **Gemini 4 Hydrogen** no baseline `1e146b6`: ambas **PASS WITH MINOR FINDINGS** (0 bloqueadores; 14/14 invariantes aplicáveis da spec §7 aprovados; #12 Findings adiado para a Fase 4; 392 testes verdes + 5/5 repetições das corridas multiprocesso + probes reais no binário `olor`).
+
+Achados corrigidos diretamente pela orquestração em `50864f5`:
+1. Fechada brecha de lógica 3-valued no `CHECK` de `attempts` (`review_state IS NOT NULL` exigido quando `execution_outcome = 'succeeded'`) com teste de regressão em `tests/phase3_schema.rs`.
+2. Autorização em `release_claim` movida antes de `require_task_open` e `require_claim_fenced` para que callers sem autoridade não descubram `task_status`, `current_claim_id`, `current_generation` nem `holder`.
+3. Alinhada a ordem §8 (`expected_stage_version` antes de `stage_superseded`) em `assign_stage` e `set_stage_approver`.
+4. Endurecido `src/storage/codec.rs` para rejeitar `interrupted` com campos de `submission` e strings vazias `Some("")` em campos opcionais de razão/nota.
+5. Adicionados teste explícito de colisão/rollback `1→3` com objeto v3 em `tests/phase3_schema.rs` e cobertura CLI de todos os verbos restantes em task fechada + conflito de idempotência em `tests/phase3_cli.rs`.
+
+Gates finais após `50864f5`: `make check` (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) verde com **394 testes passando, 0 falhando, 0 ignorados**; pureza de `src/dag.rs`, `src/roles.rs` e `src/execution.rs` e ausência de SQL/processos em `src/cli/` confirmadas. Sem push ou remoto; Fase 4 ainda não iniciada.
