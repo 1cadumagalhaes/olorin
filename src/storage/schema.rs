@@ -1,5 +1,5 @@
-//! Additive v2 and v3 migrations of the Phase 2 work model and the Phase 3
-//! execution model.
+//! Additive v2, v3 and v4 migrations of the Phase 2 work model, the Phase 3
+//! execution model and the Phase 4 durable context model.
 //!
 //! `PRAGMA user_version` is set inside the same `BEGIN IMMEDIATE` transaction
 //! that creates or extends the tables, so an interrupted or failing migration
@@ -11,8 +11,9 @@
 //! v1 is frozen and never rewritten: its DDL text, its four tables and every
 //! stored row, receipt included, stay exactly as the Foundation left them. v2
 //! is the frozen Phase 2 DDL (`docs/phase-2-contract.md` §3) and v3 is the
-//! frozen Phase 3 DDL (`docs/phase-3-contract.md` §3.1); both are purely
-//! additive: no `ALTER TABLE`, no rewritten row.
+//! frozen Phase 3 DDL (`docs/phase-3-contract.md` §3.1); v4 is the frozen Phase
+//! 4 DDL (`docs/phase-4-contract.md` §2.1). All of them are purely additive: no
+//! `ALTER TABLE`, no rewritten row.
 
 use std::cmp::Ordering;
 use std::path::Path;
@@ -45,8 +46,8 @@ pub(crate) const V2_TABLES: [&str; 10] = [
     "stage_dependencies",
 ];
 
-/// Every table this binary owns, in creation order.
-pub(crate) const OWNED_TABLES: [&str; 15] = [
+/// The fifteen tables of v1 + v2 + v3, in creation order.
+pub(crate) const V3_TABLES: [&str; 15] = [
     "repositories",
     "repository_remotes",
     "worktrees",
@@ -62,6 +63,29 @@ pub(crate) const OWNED_TABLES: [&str; 15] = [
     "stage_supersessions",
     "attempts",
     "claims",
+];
+
+/// Every table this binary owns, in creation order.
+pub(crate) const OWNED_TABLES: [&str; 19] = [
+    "repositories",
+    "repository_remotes",
+    "worktrees",
+    "idempotency_keys",
+    "work_items",
+    "work_item_repositories",
+    "tasks",
+    "task_editors",
+    "stages",
+    "stage_dependencies",
+    "task_closures",
+    "stage_assignments",
+    "stage_supersessions",
+    "attempts",
+    "claims",
+    "findings",
+    "evidence",
+    "external_refs",
+    "worktree_work_item_bindings",
 ];
 
 /// Every v2 object name (tables and indexes) that a v1 database must not use.
@@ -93,6 +117,24 @@ const V3_OBJECT_NAMES: [&str; 12] = [
     "claims",
     "claims_one_open_per_stage",
     "claims_open_by_task",
+];
+
+/// Every v4 object name (tables and indexes) that a v3 database must not use.
+const V4_OBJECT_NAMES: [&str; 14] = [
+    "findings",
+    "findings_created",
+    "findings_repository_disposition",
+    "evidence",
+    "evidence_attempt",
+    "evidence_finding",
+    "external_refs",
+    "external_refs_work_item",
+    "external_refs_task",
+    "external_refs_stage",
+    "external_refs_attempt",
+    "external_refs_finding",
+    "worktree_work_item_bindings",
+    "worktree_bindings_work_item",
 ];
 
 /// Schema v1, verbatim from `docs/implementation-contract.md` §10.3.
@@ -449,6 +491,150 @@ CREATE INDEX claims_open_by_task
     WHERE ended_at_ms IS NULL;
 "#;
 
+/// Schema v4, verbatim from `docs/phase-4-contract.md` §2.1.
+///
+/// Additive throughout: four new `STRICT` tables and ten new indexes, no `ALTER
+/// TABLE`, and no v1, v2 or v3 object or row is touched. The `CHECK` constraints
+/// encode the finding disposition, the one-target rule of evidence and external
+/// references, and the explicit worktree binding, so a row that contradicts
+/// itself cannot be stored even by hand.
+pub(crate) const V4_DDL: &str = r#"
+CREATE TABLE findings (
+    id                  BLOB    NOT NULL PRIMARY KEY
+                                CHECK (typeof(id) = 'blob' AND length(id) = 16),
+    repository_id       BLOB    NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT
+                                CHECK (typeof(repository_id) = 'blob' AND length(repository_id) = 16),
+    title               TEXT    NOT NULL CHECK (length(title) > 0),
+    description         TEXT    CHECK (description IS NULL OR length(description) > 0),
+    disposition         TEXT    NOT NULL
+                                CHECK (disposition IN ('open', 'resolved', 'dismissed', 'deferred')),
+    disposition_reason  TEXT    CHECK (disposition_reason IS NULL OR length(disposition_reason) > 0),
+    work_item_id        BLOB    REFERENCES work_items(id) ON DELETE RESTRICT
+                                CHECK (work_item_id IS NULL OR (typeof(work_item_id) = 'blob' AND length(work_item_id) = 16)),
+    task_id             BLOB    REFERENCES tasks(id) ON DELETE RESTRICT
+                                CHECK (task_id IS NULL OR (typeof(task_id) = 'blob' AND length(task_id) = 16)),
+    stage_id            BLOB    REFERENCES stages(id) ON DELETE RESTRICT
+                                CHECK (stage_id IS NULL OR (typeof(stage_id) = 'blob' AND length(stage_id) = 16)),
+    attempt_id          BLOB    REFERENCES attempts(id) ON DELETE RESTRICT
+                                CHECK (attempt_id IS NULL OR (typeof(attempt_id) = 'blob' AND length(attempt_id) = 16)),
+    version             INTEGER NOT NULL CHECK (version > 0),
+    created_at_ms       INTEGER NOT NULL,
+    created_by_actor    TEXT    NOT NULL CHECK (length(created_by_actor) > 0),
+    created_by_session  TEXT,
+    created_by_harness  TEXT,
+    updated_at_ms       INTEGER NOT NULL,
+    updated_by_actor    TEXT    NOT NULL CHECK (length(updated_by_actor) > 0),
+    updated_by_session  TEXT,
+    updated_by_harness  TEXT,
+    CHECK (
+        (disposition = 'open' AND disposition_reason IS NULL)
+        OR (disposition = 'resolved')
+        OR (disposition IN ('dismissed', 'deferred') AND disposition_reason IS NOT NULL)
+    )
+) STRICT;
+
+CREATE INDEX findings_created ON findings (created_at_ms, id);
+CREATE INDEX findings_repository_disposition
+    ON findings (repository_id, disposition, created_at_ms, id);
+
+CREATE TABLE evidence (
+    id                  BLOB    NOT NULL PRIMARY KEY
+                                CHECK (typeof(id) = 'blob' AND length(id) = 16),
+    target_entity       TEXT    NOT NULL CHECK (target_entity IN ('attempt', 'finding')),
+    attempt_id          BLOB    REFERENCES attempts(id) ON DELETE RESTRICT
+                                CHECK (attempt_id IS NULL OR (typeof(attempt_id) = 'blob' AND length(attempt_id) = 16)),
+    finding_id          BLOB    REFERENCES findings(id) ON DELETE RESTRICT
+                                CHECK (finding_id IS NULL OR (typeof(finding_id) = 'blob' AND length(finding_id) = 16)),
+    kind                TEXT    NOT NULL CHECK (length(kind) > 0),
+    reference           TEXT    CHECK (reference IS NULL OR length(reference) > 0),
+    inline_text         TEXT    CHECK (inline_text IS NULL OR length(inline_text) > 0),
+    description         TEXT    CHECK (description IS NULL OR length(description) > 0),
+    source              TEXT    CHECK (source IS NULL OR length(source) > 0),
+    created_at_ms       INTEGER NOT NULL,
+    created_by_actor    TEXT    NOT NULL CHECK (length(created_by_actor) > 0),
+    created_by_session  TEXT,
+    created_by_harness  TEXT,
+    CHECK (
+        (target_entity = 'attempt' AND attempt_id IS NOT NULL AND finding_id IS NULL)
+        OR (target_entity = 'finding' AND finding_id IS NOT NULL AND attempt_id IS NULL)
+    ),
+    CHECK (reference IS NOT NULL OR inline_text IS NOT NULL)
+) STRICT;
+
+CREATE INDEX evidence_attempt
+    ON evidence (attempt_id, created_at_ms, id)
+    WHERE attempt_id IS NOT NULL;
+
+CREATE INDEX evidence_finding
+    ON evidence (finding_id, created_at_ms, id)
+    WHERE finding_id IS NOT NULL;
+
+CREATE TABLE external_refs (
+    id                  BLOB    NOT NULL PRIMARY KEY
+                                CHECK (typeof(id) = 'blob' AND length(id) = 16),
+    target_entity       TEXT    NOT NULL
+                                CHECK (target_entity IN ('work_item', 'task', 'stage', 'attempt', 'finding')),
+    work_item_id        BLOB    REFERENCES work_items(id) ON DELETE RESTRICT
+                                CHECK (work_item_id IS NULL OR (typeof(work_item_id) = 'blob' AND length(work_item_id) = 16)),
+    task_id             BLOB    REFERENCES tasks(id) ON DELETE RESTRICT
+                                CHECK (task_id IS NULL OR (typeof(task_id) = 'blob' AND length(task_id) = 16)),
+    stage_id            BLOB    REFERENCES stages(id) ON DELETE RESTRICT
+                                CHECK (stage_id IS NULL OR (typeof(stage_id) = 'blob' AND length(stage_id) = 16)),
+    attempt_id          BLOB    REFERENCES attempts(id) ON DELETE RESTRICT
+                                CHECK (attempt_id IS NULL OR (typeof(attempt_id) = 'blob' AND length(attempt_id) = 16)),
+    finding_id          BLOB    REFERENCES findings(id) ON DELETE RESTRICT
+                                CHECK (finding_id IS NULL OR (typeof(finding_id) = 'blob' AND length(finding_id) = 16)),
+    system              TEXT    NOT NULL CHECK (length(system) > 0),
+    external_id         TEXT    CHECK (external_id IS NULL OR length(external_id) > 0),
+    url                 TEXT    CHECK (url IS NULL OR length(url) > 0),
+    title               TEXT    CHECK (title IS NULL OR length(title) > 0),
+    created_at_ms       INTEGER NOT NULL,
+    created_by_actor    TEXT    NOT NULL CHECK (length(created_by_actor) > 0),
+    created_by_session  TEXT,
+    created_by_harness  TEXT,
+    CHECK (
+        (target_entity = 'work_item' AND work_item_id IS NOT NULL AND task_id IS NULL AND stage_id IS NULL AND attempt_id IS NULL AND finding_id IS NULL)
+        OR (target_entity = 'task' AND work_item_id IS NULL AND task_id IS NOT NULL AND stage_id IS NULL AND attempt_id IS NULL AND finding_id IS NULL)
+        OR (target_entity = 'stage' AND work_item_id IS NULL AND task_id IS NULL AND stage_id IS NOT NULL AND attempt_id IS NULL AND finding_id IS NULL)
+        OR (target_entity = 'attempt' AND work_item_id IS NULL AND task_id IS NULL AND stage_id IS NULL AND attempt_id IS NOT NULL AND finding_id IS NULL)
+        OR (target_entity = 'finding' AND work_item_id IS NULL AND task_id IS NULL AND stage_id IS NULL AND attempt_id IS NULL AND finding_id IS NOT NULL)
+    ),
+    CHECK (external_id IS NOT NULL OR url IS NOT NULL)
+) STRICT;
+
+CREATE INDEX external_refs_work_item
+    ON external_refs (work_item_id, created_at_ms, id)
+    WHERE work_item_id IS NOT NULL;
+CREATE INDEX external_refs_task
+    ON external_refs (task_id, created_at_ms, id)
+    WHERE task_id IS NOT NULL;
+CREATE INDEX external_refs_stage
+    ON external_refs (stage_id, created_at_ms, id)
+    WHERE stage_id IS NOT NULL;
+CREATE INDEX external_refs_attempt
+    ON external_refs (attempt_id, created_at_ms, id)
+    WHERE attempt_id IS NOT NULL;
+CREATE INDEX external_refs_finding
+    ON external_refs (finding_id, created_at_ms, id)
+    WHERE finding_id IS NOT NULL;
+
+CREATE TABLE worktree_work_item_bindings (
+    worktree_id      BLOB    NOT NULL PRIMARY KEY
+                             REFERENCES worktrees(id) ON DELETE RESTRICT
+                             CHECK (typeof(worktree_id) = 'blob' AND length(worktree_id) = 16),
+    work_item_id     BLOB    NOT NULL
+                             REFERENCES work_items(id) ON DELETE RESTRICT
+                             CHECK (typeof(work_item_id) = 'blob' AND length(work_item_id) = 16),
+    bound_at_ms      INTEGER NOT NULL,
+    bound_by_actor   TEXT    NOT NULL CHECK (length(bound_by_actor) > 0),
+    bound_by_session TEXT,
+    bound_by_harness TEXT
+) STRICT;
+
+CREATE INDEX worktree_bindings_work_item
+    ON worktree_work_item_bindings (work_item_id, worktree_id);
+"#;
+
 /// Read `PRAGMA user_version`; `0` means no schema has ever been applied.
 pub(crate) fn user_version(conn: &Connection, db_path: &Path) -> Result<i64, OlorError> {
     conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -503,18 +689,28 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<(),
             apply_ddl(&tx, db_path, V1_DDL, "apply schema v1")?;
             apply_ddl(&tx, db_path, V2_DDL, "apply schema v2")?;
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
+            apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
         }
         1 => {
             ensure_tables_present(&tx, db_path, &V1_TABLES)?;
             refuse_collision(&tx, db_path, &V2_OBJECT_NAMES, 2)?;
             refuse_collision(&tx, db_path, &V3_OBJECT_NAMES, 3)?;
+            refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
             apply_ddl(&tx, db_path, V2_DDL, "apply schema v2")?;
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
+            apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
         }
         2 => {
             ensure_tables_present(&tx, db_path, &V2_TABLES)?;
             refuse_collision(&tx, db_path, &V3_OBJECT_NAMES, 3)?;
+            refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
+            apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
+        }
+        3 => {
+            ensure_tables_present(&tx, db_path, &V3_TABLES)?;
+            refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
+            apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
         }
         other => return Err(unsupported_version(db_path, other)),
     }
@@ -733,15 +929,14 @@ mod tests {
             apply_ddl(&conn, Path::new(":memory:"), ddl, context).expect(context);
         }
 
-        let mut expected: Vec<String> =
-            OWNED_TABLES.iter().map(|name| (*name).to_owned()).collect();
+        let mut expected: Vec<String> = V3_TABLES.iter().map(|name| (*name).to_owned()).collect();
         expected.sort();
         assert_eq!(
             table_names(&conn),
             expected,
             "v3 adds no table we do not own"
         );
-        assert_eq!(OWNED_TABLES.len(), 15);
+        assert_eq!(V3_TABLES.len(), 15);
 
         // The v3 indexes are exactly the four plain ones and the three partial
         // unique constraints the execution state machine relies on.
@@ -764,6 +959,250 @@ mod tests {
                     || indexes.iter().any(|index| index == name)),
             "every reserved v3 name must exist after the v3 DDL"
         );
+    }
+
+    #[test]
+    fn the_v4_ddl_is_additive_and_creates_the_durable_context_tables() {
+        let conn = in_memory();
+        for (ddl, context) in [
+            (V1_DDL, "apply v1"),
+            (V2_DDL, "apply v2"),
+            (V3_DDL, "apply v3"),
+            (V4_DDL, "apply v4"),
+        ] {
+            apply_ddl(&conn, Path::new(":memory:"), ddl, context).expect(context);
+        }
+
+        let mut expected: Vec<String> =
+            OWNED_TABLES.iter().map(|name| (*name).to_owned()).collect();
+        expected.sort();
+        let tables = table_names(&conn);
+        assert_eq!(tables, expected, "v4 adds no table we do not own");
+        assert_eq!(OWNED_TABLES.len(), 19);
+
+        // Every v3 table survives the additive v4 DDL untouched.
+        for table in V3_TABLES {
+            assert!(tables.iter().any(|name| name == table), "missing {table}");
+        }
+
+        let indexes = index_names(&conn);
+        for index in [
+            "findings_created",
+            "findings_repository_disposition",
+            "evidence_attempt",
+            "evidence_finding",
+            "external_refs_work_item",
+            "external_refs_task",
+            "external_refs_stage",
+            "external_refs_attempt",
+            "external_refs_finding",
+            "worktree_bindings_work_item",
+        ] {
+            assert!(indexes.iter().any(|name| name == index), "missing {index}");
+        }
+        assert!(
+            V4_OBJECT_NAMES
+                .iter()
+                .all(|name| tables.iter().any(|table| table == name)
+                    || indexes.iter().any(|index| index == name)),
+            "every reserved v4 name must exist after the v4 DDL"
+        );
+    }
+
+    #[test]
+    fn the_v4_check_constraints_reject_contradictory_context_rows() {
+        let conn = in_memory();
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("pragma");
+        for (ddl, context) in [
+            (V1_DDL, "apply v1"),
+            (V2_DDL, "apply v2"),
+            (V3_DDL, "apply v3"),
+            (V4_DDL, "apply v4"),
+        ] {
+            apply_ddl(&conn, Path::new(":memory:"), ddl, context).expect(context);
+        }
+
+        let repository = vec![0xc1_u8; 16];
+        let work_item = vec![0xc2_u8; 16];
+        let other_work_item = vec![0xc4_u8; 16];
+        let worktree = vec![0xc3_u8; 16];
+        let task = vec![0xc5_u8; 16];
+        conn.execute(
+            "INSERT INTO repositories (id, canonical_git_common_dir, created_at_ms, \
+             registered_by_actor) VALUES (?1, '/src/repo', 1, 'agent-1')",
+            rusqlite::params![repository.clone()],
+        )
+        .expect("repository");
+        for (id, title) in [(&work_item, "work"), (&other_work_item, "other work")] {
+            conn.execute(
+                "INSERT INTO work_items (id, title, description, version, created_at_ms, \
+                 created_by_actor) VALUES (?1, ?2, NULL, 1, 1, 'agent-1')",
+                rusqlite::params![id.clone(), title],
+            )
+            .expect("work item");
+        }
+        conn.execute(
+            "INSERT INTO worktrees (id, repository_id, canonical_path, git_dir, linked, \
+             registered_at_ms) VALUES (?1, ?2, '/src/repo', '/src/repo/.git', 0, 1)",
+            rusqlite::params![worktree.clone(), repository.clone()],
+        )
+        .expect("worktree");
+        conn.execute(
+            "INSERT INTO tasks (id, work_item_id, title, description, owner_actor, \
+             version, created_at_ms, created_by_actor) \
+             VALUES (?1, ?2, 'task', NULL, 'agent-1', 1, 1, 'agent-1')",
+            rusqlite::params![task.clone(), work_item.clone()],
+        )
+        .expect("task");
+
+        let finding = |id: u8,
+                       disposition: &str,
+                       reason: Option<&str>,
+                       title: &str,
+                       description: Option<&str>| {
+            conn.execute(
+                "INSERT INTO findings (id, repository_id, title, description, disposition, \
+                 disposition_reason, version, created_at_ms, created_by_actor, updated_at_ms, \
+                 updated_by_actor) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 100, 'agent-1', 100, 'agent-1')",
+                rusqlite::params![
+                    vec![id; 16],
+                    repository.clone(),
+                    title,
+                    description,
+                    disposition,
+                    reason
+                ],
+            )
+        };
+        finding(0xd1, "open", None, "finding", None).expect("open finding");
+        finding(0xd2, "open", Some("why"), "finding", None)
+            .expect_err("an open finding cannot carry a reason");
+        finding(0xd3, "dismissed", None, "finding", None)
+            .expect_err("a dismissed finding owes a reason");
+        finding(0xd4, "deferred", None, "finding", None)
+            .expect_err("a deferred finding owes a reason");
+        finding(0xd5, "shelved", None, "finding", None)
+            .expect_err("an unknown disposition is refused");
+        finding(0xd6, "open", None, "", None).expect_err("an empty title is refused");
+        finding(0xd7, "open", None, "finding", Some(""))
+            .expect_err("an empty description is refused");
+        conn.execute(
+            "INSERT INTO findings (id, repository_id, title, disposition, version, \
+             created_at_ms, created_by_actor, updated_at_ms, updated_by_actor) \
+             VALUES (?1, ?2, 'finding', 'open', 1, 100, 'agent-1', 100, 'agent-1')",
+            rusqlite::params![vec![0xd8_u8; 16], vec![0xff_u8; 16]],
+        )
+        .expect_err("an unknown repository is refused");
+
+        let evidence = |id: u8,
+                        target: &str,
+                        attempt: Option<Vec<u8>>,
+                        finding: Option<Vec<u8>>,
+                        reference: Option<&str>,
+                        inline_text: Option<&str>| {
+            conn.execute(
+                "INSERT INTO evidence (id, target_entity, attempt_id, finding_id, kind, \
+                 reference, inline_text, created_at_ms, created_by_actor) \
+                 VALUES (?1, ?2, ?3, ?4, 'test', ?5, ?6, 100, 'agent-1')",
+                rusqlite::params![
+                    vec![id; 16],
+                    target,
+                    attempt,
+                    finding,
+                    reference,
+                    inline_text
+                ],
+            )
+        };
+        let known_finding = vec![0xd1_u8; 16];
+        evidence(
+            0xe1,
+            "finding",
+            None,
+            Some(known_finding.clone()),
+            Some("artifacts/log.txt"),
+            None,
+        )
+        .expect("finding evidence");
+        evidence(
+            0xe2,
+            "finding",
+            None,
+            Some(known_finding.clone()),
+            None,
+            None,
+        )
+        .expect_err("evidence owes a reference or inline text");
+        evidence(0xe3, "finding", None, None, Some("ref"), None)
+            .expect_err("a finding target owes a finding id");
+        evidence(
+            0xe4,
+            "attempt",
+            None,
+            Some(known_finding.clone()),
+            Some("ref"),
+            None,
+        )
+        .expect_err("an attempt target cannot carry a finding id");
+
+        let external = |id: u8,
+                        target: &str,
+                        work_item: Option<Vec<u8>>,
+                        task: Option<Vec<u8>>,
+                        external_id: Option<&str>,
+                        url: Option<&str>| {
+            conn.execute(
+                "INSERT INTO external_refs (id, target_entity, work_item_id, task_id, system, \
+                 external_id, url, created_at_ms, created_by_actor) \
+                 VALUES (?1, ?2, ?3, ?4, 'github', ?5, ?6, 100, 'agent-1')",
+                rusqlite::params![vec![id; 16], target, work_item, task, external_id, url],
+            )
+        };
+        external(
+            0xf1,
+            "work_item",
+            Some(work_item.clone()),
+            None,
+            None,
+            Some("https://example.com/1"),
+        )
+        .expect("work item ref");
+        external(0xf2, "work_item", Some(work_item.clone()), None, None, None)
+            .expect_err("a ref owes an external id or a url");
+        external(0xf3, "work_item", None, None, Some("1"), None)
+            .expect_err("a work item target owes a work item id");
+        external(
+            0xf4,
+            "work_item",
+            Some(work_item.clone()),
+            Some(task.clone()),
+            Some("1"),
+            None,
+        )
+        .expect_err("a work item target cannot carry a task id");
+        external(
+            0xf5,
+            "task",
+            Some(work_item.clone()),
+            Some(task.clone()),
+            Some("1"),
+            None,
+        )
+        .expect_err("a task target cannot carry a work item id");
+
+        let bind = |worktree: &[u8], work_item: &[u8]| {
+            conn.execute(
+                "INSERT INTO worktree_work_item_bindings (worktree_id, work_item_id, \
+                 bound_at_ms, bound_by_actor) VALUES (?1, ?2, 100, 'agent-1')",
+                rusqlite::params![worktree.to_vec(), work_item.to_vec()],
+            )
+        };
+        bind(&worktree, &work_item).expect("explicit binding");
+        bind(&worktree, &other_work_item).expect_err("one work item per worktree");
+        bind(&[0xfe_u8; 16], &work_item).expect_err("an unknown worktree is refused");
+        bind(&[0xfd_u8; 16], &[0xfc_u8; 16]).expect_err("an unknown work item is refused");
     }
 
     #[test]

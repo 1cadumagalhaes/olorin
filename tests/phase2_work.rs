@@ -407,6 +407,9 @@ fn a_v1_database_migrates_to_v2_and_still_replays_its_receipt_byte_for_byte() {
         vec![
             "attempts".to_owned(),
             "claims".to_owned(),
+            "evidence".to_owned(),
+            "external_refs".to_owned(),
+            "findings".to_owned(),
             "idempotency_keys".to_owned(),
             "repositories".to_owned(),
             "repository_remotes".to_owned(),
@@ -419,9 +422,10 @@ fn a_v1_database_migrates_to_v2_and_still_replays_its_receipt_byte_for_byte() {
             "tasks".to_owned(),
             "work_item_repositories".to_owned(),
             "work_items".to_owned(),
+            "worktree_work_item_bindings".to_owned(),
             "worktrees".to_owned(),
         ],
-        "the migration only adds the Phase 2 and Phase 3 tables"
+        "the migration only adds the Phase 2, Phase 3 and Phase 4 tables"
     );
     for table in [
         "work_items",

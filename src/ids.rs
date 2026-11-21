@@ -192,6 +192,27 @@ entity_id!(
     "claim"
 );
 
+entity_id!(
+    /// Identity of one repository-scoped durable finding.
+    FindingId,
+    "find_",
+    "finding"
+);
+
+entity_id!(
+    /// Identity of one lightweight evidence item attached to an attempt or finding.
+    EvidenceId,
+    "ev_",
+    "evidence"
+);
+
+entity_id!(
+    /// Identity of one external reference attached to an Olorin entity.
+    ExternalRefId,
+    "ref_",
+    "external ref"
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +335,31 @@ mod tests {
         assert!(ClaimId::parse(&attempt.to_string()).is_err());
         assert_eq!(AttemptId::from_blob(&attempt.to_blob()), Ok(attempt));
         assert_eq!(ClaimId::from_blob(&claim.to_blob()), Ok(claim));
+    }
+
+    #[test]
+    fn phase_four_ids_have_distinct_prefixes_and_never_cross_parse() {
+        let finding = FindingId::generate();
+        let evidence = EvidenceId::generate();
+        let external_ref = ExternalRefId::generate();
+
+        assert!(finding.to_string().starts_with("find_"));
+        assert!(evidence.to_string().starts_with("ev_"));
+        assert!(external_ref.to_string().starts_with("ref_"));
+        assert_eq!(FindingId::parse(&finding.to_string()), Ok(finding));
+        assert_eq!(EvidenceId::parse(&evidence.to_string()), Ok(evidence));
+        assert_eq!(
+            ExternalRefId::parse(&external_ref.to_string()),
+            Ok(external_ref)
+        );
+        assert!(FindingId::parse(&evidence.to_string()).is_err());
+        assert!(EvidenceId::parse(&external_ref.to_string()).is_err());
+        assert!(ExternalRefId::parse(&finding.to_string()).is_err());
+        assert_eq!(FindingId::from_blob(&finding.to_blob()), Ok(finding));
+        assert_eq!(EvidenceId::from_blob(&evidence.to_blob()), Ok(evidence));
+        assert_eq!(
+            ExternalRefId::from_blob(&external_ref.to_blob()),
+            Ok(external_ref)
+        );
     }
 }

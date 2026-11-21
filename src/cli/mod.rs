@@ -1295,6 +1295,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                     OlorError::usage(format!("invalid --idempotency-key: {error}"))
                 })?;
                 let actor = ActorMetadata::parse(actor, None, None)?;
+                for candidate in &add {
+                    validate_actor(candidate)?;
+                }
+                for candidate in &remove {
+                    validate_actor(candidate)?;
+                }
 
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let mut database = Database::open_read_write(&db_path)?;

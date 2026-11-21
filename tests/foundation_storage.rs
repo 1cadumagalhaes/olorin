@@ -175,6 +175,9 @@ fn migration_creates_schema_v2_atomically_and_idempotently() {
         vec![
             "attempts".to_owned(),
             "claims".to_owned(),
+            "evidence".to_owned(),
+            "external_refs".to_owned(),
+            "findings".to_owned(),
             "idempotency_keys".to_owned(),
             "repositories".to_owned(),
             "repository_remotes".to_owned(),
@@ -187,6 +190,7 @@ fn migration_creates_schema_v2_atomically_and_idempotently() {
             "tasks".to_owned(),
             "work_item_repositories".to_owned(),
             "work_items".to_owned(),
+            "worktree_work_item_bindings".to_owned(),
             "worktrees".to_owned()
         ]
     );
@@ -194,7 +198,7 @@ fn migration_creates_schema_v2_atomically_and_idempotently() {
     // A second open is a no-op: no duplicate DDL, same version.
     drop(Database::open_read_write(&db_path).expect("second open"));
     assert_eq!(user_version(&db_path), SCHEMA_VERSION);
-    assert_eq!(table_names(&db_path).len(), 15);
+    assert_eq!(table_names(&db_path).len(), 19);
 }
 
 #[test]
@@ -1513,6 +1517,9 @@ fn concurrent_fresh_opens_migrate_once_and_every_registration_succeeds() {
         vec![
             "attempts".to_owned(),
             "claims".to_owned(),
+            "evidence".to_owned(),
+            "external_refs".to_owned(),
+            "findings".to_owned(),
             "idempotency_keys".to_owned(),
             "repositories".to_owned(),
             "repository_remotes".to_owned(),
@@ -1525,6 +1532,7 @@ fn concurrent_fresh_opens_migrate_once_and_every_registration_succeeds() {
             "tasks".to_owned(),
             "work_item_repositories".to_owned(),
             "work_items".to_owned(),
+            "worktree_work_item_bindings".to_owned(),
             "worktrees".to_owned(),
         ],
         "concurrent initialisers must not leave a partial or duplicated schema"

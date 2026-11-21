@@ -36,8 +36,8 @@ use olorin::storage::{Database, SCHEMA_VERSION, SchemaState};
 use rusqlite::Connection;
 use serde_json::json;
 
-/// Every table this binary owns, in creation order (`docs/phase-3-contract.md` §3.2).
-const OWNED_TABLES: [&str; 15] = [
+/// Every table this binary owns, in creation order (`docs/phase-4-contract.md` §2.2).
+const OWNED_TABLES: [&str; 19] = [
     "repositories",
     "repository_remotes",
     "worktrees",
@@ -53,6 +53,10 @@ const OWNED_TABLES: [&str; 15] = [
     "stage_supersessions",
     "attempts",
     "claims",
+    "findings",
+    "evidence",
+    "external_refs",
+    "worktree_work_item_bindings",
 ];
 
 /// The five tables v3 adds.
@@ -639,7 +643,7 @@ fn reasons(error: &olorin::error::OlorError) -> &serde_json::Value {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_fresh_database_initialises_directly_to_v3_with_all_fifteen_tables() {
+fn a_fresh_database_initialises_directly_to_v4_with_all_nineteen_tables() {
     let scratch = Scratch::new("fresh");
     let db_path = scratch.db_path();
     assert_eq!(
@@ -653,7 +657,7 @@ fn a_fresh_database_initialises_directly_to_v3_with_all_fifteen_tables() {
     }
 
     assert_eq!(user_version(&db_path), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 3, "Phase 3 writes schema v3");
+    assert_eq!(SCHEMA_VERSION, 4, "Phase 4 writes schema v4");
     assert_eq!(journal_mode(&db_path).to_lowercase(), "wal");
 
     let mut expected: Vec<String> = OWNED_TABLES.iter().map(|name| (*name).to_owned()).collect();
@@ -661,7 +665,7 @@ fn a_fresh_database_initialises_directly_to_v3_with_all_fifteen_tables() {
     assert_eq!(
         table_names(&db_path),
         expected,
-        "exactly the fifteen owned tables"
+        "exactly the nineteen owned tables"
     );
 
     let indexes = index_names(&db_path);
@@ -865,7 +869,7 @@ fn read_only_open_on_an_older_schema_reports_migration_required_without_modifyin
 #[test]
 fn a_newer_schema_is_refused_as_schema_too_new_without_modifying_it() {
     let scratch = Scratch::new("newer");
-    for found in [4_i64, 99] {
+    for found in [5_i64, 99] {
         let db_path = scratch.path.join(format!("schema-{found}.sqlite3"));
         {
             let conn = raw(&db_path);

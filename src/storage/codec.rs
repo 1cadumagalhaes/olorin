@@ -12,12 +12,16 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::error::OlorError;
-use crate::ids::{AttemptId, ClaimId, RepositoryId, StageId, TaskId, WorkItemId, WorktreeId};
+use crate::ids::{
+    AttemptId, ClaimId, EvidenceId, ExternalRefId, FindingId, RepositoryId, StageId, TaskId,
+    WorkItemId, WorktreeId,
+};
 use crate::models::{
     ActorMetadata, AttemptInterruptionReason, AttemptLifecycle, AttemptRecord, AttemptSubmission,
-    ClaimEndReason, ClaimRecord, GitLocation, PhysicalGitContext, RepositoryRecord, ReviewState,
-    StageDefinitionSnapshot, StageDependency, StageRecord, TaskRecord, TaskStatus, WorkItemRecord,
-    WorktreeRecord,
+    ClaimEndReason, ClaimRecord, EvidenceRecord, EvidenceTarget, ExternalRefRecord,
+    ExternalRefTarget, FindingDisposition, FindingOrigin, FindingRecord, GitLocation,
+    PhysicalGitContext, RepositoryRecord, ReviewState, StageDefinitionSnapshot, StageDependency,
+    StageRecord, TaskRecord, TaskStatus, WorkItemRecord, WorktreeBindingRecord, WorktreeRecord,
 };
 use crate::time::{LeaseDuration, Timestamp};
 use crate::version::{Generation, Version};
@@ -1001,6 +1005,455 @@ fn claim_end_reason_value(value: &str, table: &str) -> Result<ClaimEndReason, Ol
     })
 }
 
+// ---------------------------------------------------------------------------
+// Phase 4 durable context rows (`docs/phase-4-contract.md` §2.1, §3)
+//
+// These decoders are consumed by the Phase 4 Wave 2 storage modules. Until
+// those callers land they have no lib-code caller, so each carries
+// `#[allow(dead_code)]` to keep `clippy -D warnings` clean.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn optional_blob(row: &Row<'_>, table: &str, column: &str) -> Result<Option<Vec<u8>>, OlorError> {
+    row.get::<_, Option<Vec<u8>>>(column)
+        .map_err(|error| type_mismatch(table, column, &error))
+}
+
+#[allow(dead_code)]
+fn optional_non_empty_text(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<Option<String>, OlorError> {
+    match optional_text(row, table, column)? {
+        Some(text) if text.is_empty() => Err(invalid(
+            table,
+            column,
+            "empty_text",
+            format!("stored {table}.{column} is empty"),
+        )),
+        other => Ok(other),
+    }
+}
+
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn finding_id(row: &Row<'_>, table: &str, column: &str) -> Result<FindingId, OlorError> {
+    let bytes = blob(row, table, column)?;
+    FindingId::from_blob(&bytes).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "id_blob_length",
+            format!("stored {table}.{column} is not a 16-byte finding id: {error}"),
+        )
+    })
+}
+
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn evidence_id(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<EvidenceId, OlorError> {
+    let bytes = blob(row, table, column)?;
+    EvidenceId::from_blob(&bytes).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "id_blob_length",
+            format!("stored {table}.{column} is not a 16-byte evidence id: {error}"),
+        )
+    })
+}
+
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn external_ref_id(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<ExternalRefId, OlorError> {
+    let bytes = blob(row, table, column)?;
+    ExternalRefId::from_blob(&bytes).map_err(|error| {
+        invalid(
+            table,
+            column,
+            "id_blob_length",
+            format!("stored {table}.{column} is not a 16-byte external ref id: {error}"),
+        )
+    })
+}
+
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn optional_work_item_id(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<Option<WorkItemId>, OlorError> {
+    optional_blob(row, table, column)?
+        .map(|bytes| {
+            WorkItemId::from_blob(&bytes).map_err(|error| {
+                invalid(
+                    table,
+                    column,
+                    "id_blob_length",
+                    format!("stored {table}.{column} is not a 16-byte work item id: {error}"),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn optional_task_id(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<Option<TaskId>, OlorError> {
+    optional_blob(row, table, column)?
+        .map(|bytes| {
+            TaskId::from_blob(&bytes).map_err(|error| {
+                invalid(
+                    table,
+                    column,
+                    "id_blob_length",
+                    format!("stored {table}.{column} is not a 16-byte task id: {error}"),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn optional_stage_id(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<Option<StageId>, OlorError> {
+    optional_blob(row, table, column)?
+        .map(|bytes| {
+            StageId::from_blob(&bytes).map_err(|error| {
+                invalid(
+                    table,
+                    column,
+                    "id_blob_length",
+                    format!("stored {table}.{column} is not a 16-byte stage id: {error}"),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn optional_attempt_id(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<Option<AttemptId>, OlorError> {
+    optional_blob(row, table, column)?
+        .map(|bytes| {
+            AttemptId::from_blob(&bytes).map_err(|error| {
+                invalid(
+                    table,
+                    column,
+                    "id_blob_length",
+                    format!("stored {table}.{column} is not a 16-byte attempt id: {error}"),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn optional_finding_id(
+    row: &Row<'_>,
+    table: &str,
+    column: &str,
+) -> Result<Option<FindingId>, OlorError> {
+    optional_blob(row, table, column)?
+        .map(|bytes| {
+            FindingId::from_blob(&bytes).map_err(|error| {
+                invalid(
+                    table,
+                    column,
+                    "id_blob_length",
+                    format!("stored {table}.{column} is not a 16-byte finding id: {error}"),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn finding_disposition(value: &str) -> Option<FindingDisposition> {
+    match value {
+        "open" => Some(FindingDisposition::Open),
+        "resolved" => Some(FindingDisposition::Resolved),
+        "dismissed" => Some(FindingDisposition::Dismissed),
+        "deferred" => Some(FindingDisposition::Deferred),
+        _ => None,
+    }
+}
+
+/// Decode one `findings` row, enforcing the disposition/reason pairing the DDL
+/// also refuses.
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn finding_record(row: &Row<'_>) -> Result<FindingRecord, OlorError> {
+    const TABLE: &str = "findings";
+
+    let disposition_text = required_text(row, TABLE, "disposition")?;
+    let disposition = finding_disposition(&disposition_text).ok_or_else(|| {
+        invalid(
+            TABLE,
+            "disposition",
+            "unknown_disposition",
+            format!("stored {TABLE}.disposition is not a known disposition: `{disposition_text}`"),
+        )
+    })?;
+    let disposition_reason = optional_non_empty_text(row, TABLE, "disposition_reason")?;
+    match (disposition, disposition_reason.as_deref()) {
+        (FindingDisposition::Open, Some(_)) => {
+            return Err(invalid(
+                TABLE,
+                "disposition_reason",
+                "unexpected_disposition_reason",
+                "stored findings.disposition_reason must be NULL while the finding is open"
+                    .to_owned(),
+            ));
+        }
+        (FindingDisposition::Dismissed | FindingDisposition::Deferred, None) => {
+            return Err(invalid(
+                TABLE,
+                "disposition_reason",
+                "missing_disposition_reason",
+                format!(
+                    "stored {TABLE}.disposition_reason is required for a {disposition_text} finding"
+                ),
+            ));
+        }
+        _ => {}
+    }
+
+    let description = optional_non_empty_text(row, TABLE, "description")?;
+    let created_at_ms = timestamp(row, TABLE, "created_at_ms")?;
+    let updated_at_ms = timestamp(row, TABLE, "updated_at_ms")?;
+    if updated_at_ms < created_at_ms {
+        return Err(invalid(
+            TABLE,
+            "updated_at_ms",
+            "updated_before_created",
+            "stored findings.updated_at_ms precedes findings.created_at_ms".to_owned(),
+        ));
+    }
+
+    Ok(FindingRecord {
+        id: finding_id(row, TABLE, "id")?,
+        repository_id: repository_id(row, TABLE, "repository_id")?,
+        title: required_text(row, TABLE, "title")?,
+        description,
+        disposition,
+        disposition_reason,
+        origin: FindingOrigin {
+            work_item_id: optional_work_item_id(row, TABLE, "work_item_id")?,
+            task_id: optional_task_id(row, TABLE, "task_id")?,
+            stage_id: optional_stage_id(row, TABLE, "stage_id")?,
+            attempt_id: optional_attempt_id(row, TABLE, "attempt_id")?,
+        },
+        version: version(row, TABLE, "version")?,
+        created_at_ms,
+        created_by: actor(
+            row,
+            TABLE,
+            "created_by_actor",
+            "created_by_session",
+            "created_by_harness",
+        )?,
+        updated_at_ms,
+        updated_by: actor(
+            row,
+            TABLE,
+            "updated_by_actor",
+            "updated_by_session",
+            "updated_by_harness",
+        )?,
+    })
+}
+
+/// Decode one `evidence` row, enforcing the single-target rule and the
+/// at-least-one-payload rule the DDL also refuses.
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn evidence_record(row: &Row<'_>) -> Result<EvidenceRecord, OlorError> {
+    const TABLE: &str = "evidence";
+
+    let target_entity = required_text(row, TABLE, "target_entity")?;
+    let attempt = optional_attempt_id(row, TABLE, "attempt_id")?;
+    let finding = optional_finding_id(row, TABLE, "finding_id")?;
+    let target = match (target_entity.as_str(), attempt, finding) {
+        ("attempt", Some(attempt_id), None) => EvidenceTarget::Attempt { attempt_id },
+        ("finding", None, Some(finding_id)) => EvidenceTarget::Finding { finding_id },
+        ("attempt" | "finding", _, _) => {
+            return Err(invalid(
+                TABLE,
+                "target_entity",
+                "target_id_mismatch",
+                format!(
+                    "stored {TABLE}.target_entity = `{target_entity}` does not match exactly one \
+                     non-NULL target id"
+                ),
+            ));
+        }
+        (other, _, _) => {
+            return Err(invalid(
+                TABLE,
+                "target_entity",
+                "unknown_target_entity",
+                format!("stored {TABLE}.target_entity is not a known target: `{other}`"),
+            ));
+        }
+    };
+
+    let reference = optional_non_empty_text(row, TABLE, "reference")?;
+    let inline_text = optional_non_empty_text(row, TABLE, "inline_text")?;
+    if reference.is_none() && inline_text.is_none() {
+        return Err(invalid(
+            TABLE,
+            "reference",
+            "missing_payload",
+            "stored evidence row has neither a reference nor inline text".to_owned(),
+        ));
+    }
+
+    Ok(EvidenceRecord {
+        id: evidence_id(row, TABLE, "id")?,
+        target,
+        kind: required_text(row, TABLE, "kind")?,
+        reference,
+        inline_text,
+        description: optional_non_empty_text(row, TABLE, "description")?,
+        source: optional_non_empty_text(row, TABLE, "source")?,
+        created_at_ms: timestamp(row, TABLE, "created_at_ms")?,
+        created_by: actor(
+            row,
+            TABLE,
+            "created_by_actor",
+            "created_by_session",
+            "created_by_harness",
+        )?,
+    })
+}
+
+/// Decode one `external_refs` row, enforcing the single-target rule and the
+/// at-least-one-payload rule the DDL also refuses.
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn external_ref_record(row: &Row<'_>) -> Result<ExternalRefRecord, OlorError> {
+    const TABLE: &str = "external_refs";
+
+    let target_entity = required_text(row, TABLE, "target_entity")?;
+    let work_item = optional_work_item_id(row, TABLE, "work_item_id")?;
+    let task = optional_task_id(row, TABLE, "task_id")?;
+    let stage = optional_stage_id(row, TABLE, "stage_id")?;
+    let attempt = optional_attempt_id(row, TABLE, "attempt_id")?;
+    let finding = optional_finding_id(row, TABLE, "finding_id")?;
+    let target = match (
+        target_entity.as_str(),
+        work_item,
+        task,
+        stage,
+        attempt,
+        finding,
+    ) {
+        ("work_item", Some(work_item_id), None, None, None, None) => {
+            ExternalRefTarget::WorkItem { work_item_id }
+        }
+        ("task", None, Some(task_id), None, None, None) => ExternalRefTarget::Task { task_id },
+        ("stage", None, None, Some(stage_id), None, None) => ExternalRefTarget::Stage { stage_id },
+        ("attempt", None, None, None, Some(attempt_id), None) => {
+            ExternalRefTarget::Attempt { attempt_id }
+        }
+        ("finding", None, None, None, None, Some(finding_id)) => {
+            ExternalRefTarget::Finding { finding_id }
+        }
+        ("work_item" | "task" | "stage" | "attempt" | "finding", _, _, _, _, _) => {
+            return Err(invalid(
+                TABLE,
+                "target_entity",
+                "target_id_mismatch",
+                format!(
+                    "stored {TABLE}.target_entity = `{target_entity}` does not match exactly one \
+                     non-NULL target id"
+                ),
+            ));
+        }
+        (other, _, _, _, _, _) => {
+            return Err(invalid(
+                TABLE,
+                "target_entity",
+                "unknown_target_entity",
+                format!("stored {TABLE}.target_entity is not a known target: `{other}`"),
+            ));
+        }
+    };
+
+    let external_id = optional_non_empty_text(row, TABLE, "external_id")?;
+    let url = optional_non_empty_text(row, TABLE, "url")?;
+    if external_id.is_none() && url.is_none() {
+        return Err(invalid(
+            TABLE,
+            "external_id",
+            "missing_payload",
+            "stored external ref has neither an external id nor a url".to_owned(),
+        ));
+    }
+
+    Ok(ExternalRefRecord {
+        id: external_ref_id(row, TABLE, "id")?,
+        target,
+        system: required_text(row, TABLE, "system")?,
+        external_id,
+        url,
+        title: optional_non_empty_text(row, TABLE, "title")?,
+        created_at_ms: timestamp(row, TABLE, "created_at_ms")?,
+        created_by: actor(
+            row,
+            TABLE,
+            "created_by_actor",
+            "created_by_session",
+            "created_by_harness",
+        )?,
+    })
+}
+
+/// Decode one `worktree_work_item_bindings` row.
+/// Consumed by Phase 4 Wave 2 storage modules
+#[allow(dead_code)]
+pub(crate) fn worktree_binding_record(row: &Row<'_>) -> Result<WorktreeBindingRecord, OlorError> {
+    const TABLE: &str = "worktree_work_item_bindings";
+
+    Ok(WorktreeBindingRecord {
+        worktree_id: worktree_id(row, TABLE, "worktree_id")?,
+        work_item_id: work_item_id(row, TABLE, "work_item_id")?,
+        bound_at_ms: timestamp(row, TABLE, "bound_at_ms")?,
+        bound_by: actor(
+            row,
+            TABLE,
+            "bound_by_actor",
+            "bound_by_session",
+            "bound_by_harness",
+        )?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1207,6 +1660,371 @@ mod tests {
                 .expect_err("the row must be rejected");
             assert_eq!(error.code(), ErrorCode::InvalidPersistedData, "{patch}");
             assert_eq!(error.details()["table"], json!("attempts"), "{patch}");
+            assert_eq!(error.details()["reason"], json!(expected), "{patch}");
+        }
+    }
+
+    /// A deliberately unconstrained copy of the v4 column names, so a value the
+    /// `STRICT`/`CHECK` schema would refuse can still reach the decoder.
+    fn unconstrained_v4(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE findings (
+                id BLOB, repository_id BLOB, title TEXT, description TEXT, disposition TEXT,
+                disposition_reason TEXT, work_item_id BLOB, task_id BLOB, stage_id BLOB,
+                attempt_id BLOB, version INTEGER, created_at_ms INTEGER, created_by_actor TEXT,
+                created_by_session TEXT, created_by_harness TEXT, updated_at_ms INTEGER,
+                updated_by_actor TEXT, updated_by_session TEXT, updated_by_harness TEXT
+            );
+            CREATE TABLE evidence (
+                id BLOB, target_entity TEXT, attempt_id BLOB, finding_id BLOB, kind TEXT,
+                reference TEXT, inline_text TEXT, description TEXT, source TEXT,
+                created_at_ms INTEGER, created_by_actor TEXT, created_by_session TEXT,
+                created_by_harness TEXT
+            );
+            CREATE TABLE external_refs (
+                id BLOB, target_entity TEXT, work_item_id BLOB, task_id BLOB, stage_id BLOB,
+                attempt_id BLOB, finding_id BLOB, system TEXT, external_id TEXT, url TEXT,
+                title TEXT, created_at_ms INTEGER, created_by_actor TEXT,
+                created_by_session TEXT, created_by_harness TEXT
+            );
+            CREATE TABLE worktree_work_item_bindings (
+                worktree_id BLOB, work_item_id BLOB, bound_at_ms INTEGER,
+                bound_by_actor TEXT, bound_by_session TEXT, bound_by_harness TEXT
+            );",
+        )
+        .expect("unconstrained v4 fixture schema");
+    }
+
+    fn seed_finding(conn: &Connection, patch: &str) {
+        conn.execute_batch(&format!(
+            "INSERT INTO findings (id, repository_id, title, description, disposition, \
+             disposition_reason, version, created_at_ms, created_by_actor, created_by_session, \
+             created_by_harness, updated_at_ms, updated_by_actor, updated_by_session, \
+             updated_by_harness) VALUES (x'01010101010101010101010101010101', \
+             x'02020202020202020202020202020202', 'finding', NULL, 'open', NULL, 1, 100, \
+             'agent-1', 'session-1', NULL, 100, 'agent-1', 'session-1', NULL);\
+             {patch}"
+        ))
+        .expect("seed finding");
+    }
+
+    fn seed_evidence(conn: &Connection, patch: &str) {
+        conn.execute_batch(&format!(
+            "INSERT INTO evidence (id, target_entity, attempt_id, finding_id, kind, reference, \
+             inline_text, description, source, created_at_ms, created_by_actor, \
+             created_by_session, created_by_harness) VALUES \
+             (x'03030303030303030303030303030303', 'finding', NULL, \
+             x'01010101010101010101010101010101', 'log', 'artifacts/log.txt', NULL, NULL, \
+             NULL, 100, 'agent-1', NULL, NULL);\
+             {patch}"
+        ))
+        .expect("seed evidence");
+    }
+
+    fn seed_external_ref(conn: &Connection, patch: &str) {
+        conn.execute_batch(&format!(
+            "INSERT INTO external_refs (id, target_entity, work_item_id, task_id, stage_id, \
+             attempt_id, finding_id, system, external_id, url, title, created_at_ms, \
+             created_by_actor, created_by_session, created_by_harness) VALUES \
+             (x'04040404040404040404040404040404', 'work_item', \
+             x'05050505050505050505050505050505', NULL, NULL, NULL, NULL, 'github', \
+             'acme/olorin#7', NULL, NULL, 100, 'agent-1', NULL, NULL);\
+             {patch}"
+        ))
+        .expect("seed external ref");
+    }
+
+    #[test]
+    fn a_consistent_v4_context_rows_decode() {
+        let conn = Connection::open_in_memory().expect("database");
+        unconstrained_v4(&conn);
+        seed_finding(&conn, "");
+        seed_evidence(&conn, "");
+        seed_external_ref(&conn, "");
+        conn.execute_batch(
+            "INSERT INTO worktree_work_item_bindings (worktree_id, work_item_id, bound_at_ms, \
+             bound_by_actor, bound_by_session) VALUES \
+             (x'06060606060606060606060606060606', x'05050505050505050505050505050505', \
+             100, 'agent-1', NULL);",
+        )
+        .expect("seed binding");
+
+        let finding =
+            decoded(&conn, "SELECT * FROM findings", finding_record).expect("open finding");
+        assert_eq!(finding.disposition, FindingDisposition::Open);
+        assert_eq!(finding.disposition_reason, None);
+        assert_eq!(finding.origin, FindingOrigin::default());
+        assert_eq!(finding.version, Version::INITIAL);
+        assert_eq!(finding.created_at_ms.unix_millis(), 100);
+        assert_eq!(finding.created_by.session.as_deref(), Some("session-1"));
+
+        let evidence =
+            decoded(&conn, "SELECT * FROM evidence", evidence_record).expect("finding evidence");
+        assert_eq!(
+            evidence.target,
+            EvidenceTarget::Finding {
+                finding_id: FindingId::from_blob(&[0x01; 16]).expect("finding id")
+            }
+        );
+        assert_eq!(evidence.reference.as_deref(), Some("artifacts/log.txt"));
+        assert_eq!(evidence.inline_text, None);
+
+        let external = decoded(&conn, "SELECT * FROM external_refs", external_ref_record)
+            .expect("work item ref");
+        assert_eq!(
+            external.target,
+            ExternalRefTarget::WorkItem {
+                work_item_id: WorkItemId::from_blob(&[0x05; 16]).expect("work item id")
+            }
+        );
+        assert_eq!(external.external_id.as_deref(), Some("acme/olorin#7"));
+
+        let binding = decoded(
+            &conn,
+            "SELECT * FROM worktree_work_item_bindings",
+            worktree_binding_record,
+        )
+        .expect("binding");
+        assert_eq!(binding.bound_at_ms.unix_millis(), 100);
+        assert_eq!(binding.bound_by.actor, "agent-1");
+    }
+
+    #[test]
+    fn contradictory_finding_rows_are_invalid_persisted_data() {
+        let cases = [
+            (
+                "UPDATE findings SET disposition = 'dismissed'",
+                "disposition_reason",
+                "missing_disposition_reason",
+            ),
+            (
+                "UPDATE findings SET disposition = 'deferred'",
+                "disposition_reason",
+                "missing_disposition_reason",
+            ),
+            (
+                "UPDATE findings SET disposition_reason = 'because'",
+                "disposition_reason",
+                "unexpected_disposition_reason",
+            ),
+            (
+                "UPDATE findings SET disposition = 'resolved', disposition_reason = ''",
+                "disposition_reason",
+                "empty_text",
+            ),
+            (
+                "UPDATE findings SET disposition = 'shelved'",
+                "disposition",
+                "unknown_disposition",
+            ),
+            (
+                "UPDATE findings SET description = ''",
+                "description",
+                "empty_text",
+            ),
+            ("UPDATE findings SET title = ''", "title", "empty_text"),
+            (
+                "UPDATE findings SET created_by_actor = ''",
+                "created_by_actor",
+                "empty_text",
+            ),
+            (
+                "UPDATE findings SET updated_by_actor = ''",
+                "updated_by_actor",
+                "empty_text",
+            ),
+            (
+                "UPDATE findings SET version = 0",
+                "version",
+                "invalid_version",
+            ),
+            (
+                "UPDATE findings SET updated_at_ms = 99",
+                "updated_at_ms",
+                "updated_before_created",
+            ),
+            ("UPDATE findings SET id = x'0101'", "id", "id_blob_length"),
+            (
+                "UPDATE findings SET work_item_id = x'0102'",
+                "work_item_id",
+                "id_blob_length",
+            ),
+        ];
+
+        for (patch, column, expected) in cases {
+            let conn = Connection::open_in_memory().expect("database");
+            unconstrained_v4(&conn);
+            seed_finding(&conn, patch);
+            let error = decoded(&conn, "SELECT * FROM findings", finding_record)
+                .expect_err("the row must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidPersistedData, "{patch}");
+            assert_eq!(error.details()["table"], json!("findings"), "{patch}");
+            assert_eq!(error.details()["column"], json!(column), "{patch}");
+            assert_eq!(error.details()["reason"], json!(expected), "{patch}");
+        }
+    }
+
+    #[test]
+    fn evidence_rows_with_missing_or_mismatched_payloads_are_rejected() {
+        let cases = [
+            (
+                "UPDATE evidence SET reference = NULL",
+                "reference",
+                "missing_payload",
+            ),
+            (
+                "UPDATE evidence SET reference = ''",
+                "reference",
+                "empty_text",
+            ),
+            (
+                "UPDATE evidence SET inline_text = ''",
+                "inline_text",
+                "empty_text",
+            ),
+            (
+                "UPDATE evidence SET target_entity = 'attempt'",
+                "target_entity",
+                "target_id_mismatch",
+            ),
+            (
+                "UPDATE evidence SET attempt_id = x'07070707070707070707070707070707'",
+                "target_entity",
+                "target_id_mismatch",
+            ),
+            (
+                "UPDATE evidence SET finding_id = NULL",
+                "target_entity",
+                "target_id_mismatch",
+            ),
+            (
+                "UPDATE evidence SET target_entity = 'bogus'",
+                "target_entity",
+                "unknown_target_entity",
+            ),
+            ("UPDATE evidence SET kind = ''", "kind", "empty_text"),
+            (
+                "UPDATE evidence SET description = ''",
+                "description",
+                "empty_text",
+            ),
+            ("UPDATE evidence SET source = ''", "source", "empty_text"),
+            (
+                "UPDATE evidence SET created_by_actor = ''",
+                "created_by_actor",
+                "empty_text",
+            ),
+        ];
+
+        for (patch, column, expected) in cases {
+            let conn = Connection::open_in_memory().expect("database");
+            unconstrained_v4(&conn);
+            seed_evidence(&conn, patch);
+            let error = decoded(&conn, "SELECT * FROM evidence", evidence_record)
+                .expect_err("the row must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidPersistedData, "{patch}");
+            assert_eq!(error.details()["table"], json!("evidence"), "{patch}");
+            assert_eq!(error.details()["column"], json!(column), "{patch}");
+            assert_eq!(error.details()["reason"], json!(expected), "{patch}");
+        }
+    }
+
+    #[test]
+    fn external_ref_rows_with_missing_or_mismatched_payloads_are_rejected() {
+        let cases = [
+            (
+                "UPDATE external_refs SET external_id = NULL",
+                "external_id",
+                "missing_payload",
+            ),
+            ("UPDATE external_refs SET url = ''", "url", "empty_text"),
+            ("UPDATE external_refs SET title = ''", "title", "empty_text"),
+            (
+                "UPDATE external_refs SET work_item_id = NULL",
+                "target_entity",
+                "target_id_mismatch",
+            ),
+            (
+                "UPDATE external_refs SET task_id = x'08080808080808080808080808080808'",
+                "target_entity",
+                "target_id_mismatch",
+            ),
+            (
+                "UPDATE external_refs SET target_entity = 'finding'",
+                "target_entity",
+                "target_id_mismatch",
+            ),
+            (
+                "UPDATE external_refs SET target_entity = 'bogus'",
+                "target_entity",
+                "unknown_target_entity",
+            ),
+            (
+                "UPDATE external_refs SET system = ''",
+                "system",
+                "empty_text",
+            ),
+            (
+                "UPDATE external_refs SET created_by_actor = ''",
+                "created_by_actor",
+                "empty_text",
+            ),
+        ];
+
+        for (patch, column, expected) in cases {
+            let conn = Connection::open_in_memory().expect("database");
+            unconstrained_v4(&conn);
+            seed_external_ref(&conn, patch);
+            let error = decoded(&conn, "SELECT * FROM external_refs", external_ref_record)
+                .expect_err("the row must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidPersistedData, "{patch}");
+            assert_eq!(error.details()["table"], json!("external_refs"), "{patch}");
+            assert_eq!(error.details()["column"], json!(column), "{patch}");
+            assert_eq!(error.details()["reason"], json!(expected), "{patch}");
+        }
+    }
+
+    #[test]
+    fn a_broken_binding_row_is_invalid_persisted_data() {
+        for (patch, column, expected) in [
+            (
+                "UPDATE worktree_work_item_bindings SET bound_by_actor = ''",
+                "bound_by_actor",
+                "empty_text",
+            ),
+            (
+                "UPDATE worktree_work_item_bindings SET worktree_id = x'0101'",
+                "worktree_id",
+                "id_blob_length",
+            ),
+            (
+                "UPDATE worktree_work_item_bindings SET work_item_id = 1",
+                "work_item_id",
+                "unexpected_sqlite_type",
+            ),
+        ] {
+            let conn = Connection::open_in_memory().expect("database");
+            unconstrained_v4(&conn);
+            conn.execute_batch(&format!(
+                "INSERT INTO worktree_work_item_bindings (worktree_id, work_item_id, bound_at_ms, \
+                 bound_by_actor) VALUES (x'06060606060606060606060606060606', \
+                 x'05050505050505050505050505050505', 100, 'agent-1');\
+                 {patch}"
+            ))
+            .expect("seed binding");
+            let error = decoded(
+                &conn,
+                "SELECT * FROM worktree_work_item_bindings",
+                worktree_binding_record,
+            )
+            .expect_err("the row must be rejected");
+            assert_eq!(error.code(), ErrorCode::InvalidPersistedData, "{patch}");
+            assert_eq!(
+                error.details()["table"],
+                json!("worktree_work_item_bindings"),
+                "{patch}"
+            );
+            assert_eq!(error.details()["column"], json!(column), "{patch}");
             assert_eq!(error.details()["reason"], json!(expected), "{patch}");
         }
     }

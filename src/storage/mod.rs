@@ -79,7 +79,7 @@ use crate::models::{
 use crate::time::Timestamp;
 
 /// Schema version this binary writes and requires.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Frozen command id stored with every registration receipt. It is the
 /// standalone operation discriminator compared on replay.

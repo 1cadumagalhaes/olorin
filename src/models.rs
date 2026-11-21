@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
-use crate::ids::{AttemptId, ClaimId, RepositoryId, StageId, TaskId, WorkItemId, WorktreeId};
+use crate::ids::{
+    AttemptId, ClaimId, EvidenceId, ExternalRefId, FindingId, RepositoryId, StageId, TaskId,
+    WorkItemId, WorktreeId,
+};
 use crate::time::{LeaseDuration, Timestamp};
 use crate::version::{Generation, Version};
 
@@ -28,6 +31,24 @@ pub const MAX_DESCRIPTION_BYTES: usize = 8192;
 
 /// Maximum accepted length of an operational reason (failure, block, rejection, closure, release).
 pub const MAX_REASON_BYTES: usize = 4096;
+
+/// Maximum accepted length of an evidence kind token, in bytes.
+pub const MAX_EVIDENCE_KIND_BYTES: usize = 64;
+
+/// Maximum accepted length of an evidence reference or external URL, in bytes.
+pub const MAX_REFERENCE_BYTES: usize = 2048;
+
+/// Maximum accepted length of short inline evidence text, in bytes.
+pub const MAX_INLINE_EVIDENCE_BYTES: usize = 4096;
+
+/// Maximum accepted length of an evidence provenance source label, in bytes.
+pub const MAX_SOURCE_BYTES: usize = 200;
+
+/// Maximum accepted length of an external reference system token, in bytes.
+pub const MAX_EXTERNAL_SYSTEM_BYTES: usize = 64;
+
+/// Maximum accepted length of an external reference identifier, in bytes.
+pub const MAX_EXTERNAL_ID_BYTES: usize = 200;
 
 /// Advisory caller identity. Olorin records it; it never authenticates anyone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +319,79 @@ pub fn validate_optional_reason(reason: Option<&str>) -> Result<Option<String>, 
         None => Ok(None),
         Some(text) => Ok(Some(validate_reason(text)?)),
     }
+}
+
+/// Validate an evidence kind token (1–64 bytes, ASCII alphanumeric + `-`, `_`, `.`, `:`).
+pub fn validate_evidence_kind(kind: &str) -> Result<String, OlorError> {
+    validate_token("kind", kind, MAX_EVIDENCE_KIND_BYTES, true)?;
+    Ok(kind.to_owned())
+}
+
+/// Validate an external reference system token (1–64 bytes, ASCII alphanumeric + `-`, `_`, `.`).
+pub fn validate_external_system(system: &str) -> Result<String, OlorError> {
+    validate_token("system", system, MAX_EXTERNAL_SYSTEM_BYTES, false)?;
+    Ok(system.to_owned())
+}
+
+/// Validate a single-line external reference or URL (1–2048 bytes, no control chars or edge whitespace).
+pub fn validate_reference(field: &str, value: &str) -> Result<String, OlorError> {
+    validate_text(field, value, MAX_REFERENCE_BYTES, false)?;
+    Ok(value.to_owned())
+}
+
+/// Validate short inline evidence text (1–4096 bytes, newlines and tabs allowed).
+pub fn validate_inline_evidence(value: &str) -> Result<String, OlorError> {
+    validate_text("inline_text", value, MAX_INLINE_EVIDENCE_BYTES, true)?;
+    Ok(value.to_owned())
+}
+
+/// Validate an evidence provenance source string (1–200 bytes, single-line).
+pub fn validate_source(value: &str) -> Result<String, OlorError> {
+    validate_text("source", value, MAX_SOURCE_BYTES, false)?;
+    Ok(value.to_owned())
+}
+
+/// Validate an external reference identifier (1–200 bytes, single-line).
+pub fn validate_external_id(value: &str) -> Result<String, OlorError> {
+    validate_text("external_id", value, MAX_EXTERNAL_ID_BYTES, false)?;
+    Ok(value.to_owned())
+}
+
+fn validate_token(
+    field: &str,
+    value: &str,
+    max_bytes: usize,
+    allow_colon: bool,
+) -> Result<(), OlorError> {
+    if value.is_empty() {
+        return Err(usage_field(field, format!("{field} must not be empty")));
+    }
+    if value.len() > max_bytes {
+        return Err(usage_field(
+            field,
+            format!(
+                "{field} must be at most {max_bytes} bytes, found {}",
+                value.len()
+            ),
+        ));
+    }
+    let valid = value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.')
+            || (allow_colon && byte == b':')
+    });
+    if !valid {
+        let allowed = if allow_colon {
+            "ASCII letters, digits, `-`, `_`, `.`, or `:`"
+        } else {
+            "ASCII letters, digits, `-`, `_`, or `.`"
+        };
+        return Err(usage_field(
+            field,
+            format!("{field} must contain only {allowed}"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_text(
@@ -1259,6 +1353,299 @@ pub struct CloseTaskOutcome {
     pub invalidated_claim_ids: Vec<ClaimId>,
     #[serde(skip)]
     pub replayed: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 — Durable context DTOs (`docs/phase-4-contract.md`)
+// ---------------------------------------------------------------------------
+
+/// Explicit disposition of a repository-scoped finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingDisposition {
+    Open,
+    Resolved,
+    Dismissed,
+    Deferred,
+}
+
+impl FindingDisposition {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Resolved => "resolved",
+            Self::Dismissed => "dismissed",
+            Self::Deferred => "deferred",
+        }
+    }
+}
+
+/// Optional provenance links recording where a finding was discovered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingOrigin {
+    pub work_item_id: Option<WorkItemId>,
+    pub task_id: Option<TaskId>,
+    pub stage_id: Option<StageId>,
+    pub attempt_id: Option<AttemptId>,
+}
+
+/// One durable repository-scoped finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingRecord {
+    pub id: FindingId,
+    pub repository_id: RepositoryId,
+    pub title: String,
+    pub description: Option<String>,
+    pub disposition: FindingDisposition,
+    pub disposition_reason: Option<String>,
+    pub origin: FindingOrigin,
+    pub version: Version,
+    pub created_at_ms: Timestamp,
+    pub created_by: ActorMetadata,
+    pub updated_at_ms: Timestamp,
+    pub updated_by: ActorMetadata,
+}
+
+/// Request for `olor finding add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddFindingRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub repository_id: RepositoryId,
+    pub title: String,
+    pub description: Option<String>,
+    pub origin: FindingOrigin,
+}
+
+/// Outcome of `olor finding add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddFindingOutcome {
+    pub finding: FindingRecord,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Request for `olor finding update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateFindingRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub finding_id: FindingId,
+    pub expected_version: Version,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub clear_description: bool,
+    pub disposition: Option<FindingDisposition>,
+    pub disposition_reason: Option<String>,
+    pub clear_disposition_reason: bool,
+}
+
+/// Outcome of `olor finding update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateFindingOutcome {
+    pub finding: FindingRecord,
+    pub applied: bool,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Read-only filter for `olor finding list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFindingsFilter {
+    pub repository_id: Option<RepositoryId>,
+    pub disposition: Option<FindingDisposition>,
+    pub unresolved_only: bool,
+}
+
+/// Payload of `olor finding list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingList {
+    pub findings: Vec<FindingRecord>,
+}
+
+/// Payload of `olor finding show`, read in one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingDetail {
+    pub finding: FindingRecord,
+    pub evidence: Vec<EvidenceRecord>,
+    pub external_refs: Vec<ExternalRefRecord>,
+}
+
+/// Entity an evidence record is attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "entity", rename_all = "snake_case")]
+pub enum EvidenceTarget {
+    Attempt { attempt_id: AttemptId },
+    Finding { finding_id: FindingId },
+}
+
+/// One lightweight evidence record attached to an attempt or finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceRecord {
+    pub id: EvidenceId,
+    pub target: EvidenceTarget,
+    pub kind: String,
+    pub reference: Option<String>,
+    pub inline_text: Option<String>,
+    pub description: Option<String>,
+    pub source: Option<String>,
+    pub created_at_ms: Timestamp,
+    pub created_by: ActorMetadata,
+}
+
+/// Request for `olor evidence add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddEvidenceRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub target: EvidenceTarget,
+    pub kind: String,
+    pub reference: Option<String>,
+    pub inline_text: Option<String>,
+    pub description: Option<String>,
+    pub source: Option<String>,
+}
+
+/// Outcome of `olor evidence add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddEvidenceOutcome {
+    pub evidence: EvidenceRecord,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Payload of `olor evidence list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceList {
+    pub target: EvidenceTarget,
+    pub evidence: Vec<EvidenceRecord>,
+}
+
+/// Entity an external reference is attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "entity", rename_all = "snake_case")]
+pub enum ExternalRefTarget {
+    WorkItem { work_item_id: WorkItemId },
+    Task { task_id: TaskId },
+    Stage { stage_id: StageId },
+    Attempt { attempt_id: AttemptId },
+    Finding { finding_id: FindingId },
+}
+
+/// One external reference link (no remote sync or content verification).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalRefRecord {
+    pub id: ExternalRefId,
+    pub target: ExternalRefTarget,
+    pub system: String,
+    pub external_id: Option<String>,
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub created_at_ms: Timestamp,
+    pub created_by: ActorMetadata,
+}
+
+/// Request for `olor ref add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddExternalRefRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub target: ExternalRefTarget,
+    pub system: String,
+    pub external_id: Option<String>,
+    pub url: Option<String>,
+    pub title: Option<String>,
+}
+
+/// Outcome of `olor ref add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddExternalRefOutcome {
+    pub external_ref: ExternalRefRecord,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Payload of `olor ref list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalRefList {
+    pub target: ExternalRefTarget,
+    pub external_refs: Vec<ExternalRefRecord>,
+}
+
+/// One explicit worktree-to-work-item binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeBindingRecord {
+    pub worktree_id: WorktreeId,
+    pub work_item_id: WorkItemId,
+    pub bound_at_ms: Timestamp,
+    pub bound_by: ActorMetadata,
+}
+
+/// Request for `olor worktree bind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindWorktreeRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub worktree_id: WorktreeId,
+    pub work_item_id: WorkItemId,
+}
+
+/// Outcome of `olor worktree bind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindWorktreeOutcome {
+    pub binding: WorktreeBindingRecord,
+    pub applied: bool,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Request for `olor worktree unbind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnbindWorktreeRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub worktree_id: WorktreeId,
+}
+
+/// Outcome of `olor worktree unbind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnbindWorktreeOutcome {
+    pub worktree_id: WorktreeId,
+    pub previous_work_item_id: WorkItemId,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Stage execution counts across open tasks of a registered repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStageCounts {
+    pub eligible: i64,
+    pub claimed: i64,
+    pub stale: i64,
+    pub submitted: i64,
+    pub blocked_by_dependencies: i64,
+}
+
+/// Concise summary of one active (open) task for repo-aware `olor status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTaskSummary {
+    pub task_id: TaskId,
+    pub work_item_id: WorkItemId,
+    pub title: String,
+    pub eligible_stage_ids: Vec<StageId>,
+    pub claimed_stage_ids: Vec<StageId>,
+    pub stale_stage_ids: Vec<StageId>,
+    pub submitted_stage_ids: Vec<StageId>,
+}
+
+/// Concise repo-aware workflow summary embedded in `olor status` when registered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryWorkflowSummary {
+    pub repository_id: RepositoryId,
+    pub bound_work_item_id: Option<WorkItemId>,
+    pub active_tasks: Vec<ActiveTaskSummary>,
+    pub stage_counts: WorkflowStageCounts,
+    pub unresolved_findings: i64,
 }
 
 #[cfg(test)]
