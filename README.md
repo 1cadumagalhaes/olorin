@@ -4,7 +4,7 @@ Durable, repository-aware execution state for coding agents. Olorin stores facts
 validates operations and reports state; it never runs agents, never chooses the
 next step, and never mutates state from a read.
 
-## Status: Foundation, Phase 2 work model, and Phase 3 execution correctness implemented
+## Status: Phases 1–4 implemented (Foundation, Work Model, Execution Correctness, Durable Context)
 
 The Foundation milestone is implemented on top of the frozen contract in
 [`docs/implementation-contract.md`](docs/implementation-contract.md): shared
@@ -32,15 +32,26 @@ simple-task creation-and-claim (`task create --simple --claim`), and
 irreversible terminal task closure (`task complete/fail/cancel`) with atomic
 invalidation of open claims.
 
-Not implemented yet (deferred to Phase 4 / Phase 5): repository findings,
-evidence, external references, explicit worktree-to-work-item binding,
-repo-aware workflow board in `status` (`status` keeps
-`workflow.implemented = false` and fabricates no counts), human-readable
-output, packaging and license selection.
+Phase 4 adds durable repository context on top of the frozen contract in
+[`docs/phase-4-contract.md`](docs/phase-4-contract.md): schema v4 (100%
+additive on v1/v2/v3, preserving every prior row and receipt), repository-scoped
+findings (`finding add/update/list/show`) that persist and remain editable
+after originating tasks close, lightweight evidence (`evidence add/list`) on
+attempts and findings, external references (`ref add/list`) across work items,
+tasks, stages, attempts and findings, explicit worktree-to-work-item binding
+(`worktree bind/unbind`), and concise read-only repo-aware workflow reporting
+in `olor status` (`workflow.implemented = true`, real `summary` when registered
+and `summary = null` when storage is uninitialized or the repository is
+unregistered/ambiguous).
+
+Not implemented yet (deferred to Phase 5): dedicated property-based and
+fault-injection hardening suite, cross-platform state-directory support and
+packaging, state-machine reference guide, human-readable output, and license
+selection.
 
 All gates (`fmt`, `clippy` with warnings as errors, the full suite including
-multi-process claim/transfer races and real-binary CLI smoke tests) pass with
-**394 tests, 0 failed, 0 ignored**.
+multi-process claim/transfer races and real-binary CLI smoke tests across all
+15/15 MVP spec invariants) pass with **431 tests, 0 failed, 0 ignored**.
 
 ## Requirements
 
@@ -70,6 +81,12 @@ olor repo list         [--db-path PATH]
 olor repo show         <REPOSITORY_ID> [--db-path PATH]
 olor repo inspect      [--path PATH] [--db-path PATH]
 olor worktree inspect  [--path PATH]
+olor worktree bind     <WORKTREE_ID> --work WORK_ITEM_ID
+                       --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                       [--db-path PATH]
+olor worktree unbind   <WORKTREE_ID>
+                       --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                       [--db-path PATH]
 olor work create       --idempotency-key KEY --actor NAME --title TITLE
                        [--description TEXT] [--repository REPOSITORY_ID]...
                        [--session ID] [--harness ID] [--db-path PATH]
@@ -151,6 +168,33 @@ olor stage accept   <STAGE_ID> --attempt ATTEMPT_ID [--reason TEXT]
 olor stage reject   <STAGE_ID> --attempt ATTEMPT_ID --reason TEXT
                  --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
                  [--db-path PATH]
+olor finding add    --repository REPOSITORY_ID --title TITLE [--description TEXT]
+                    [--work WORK_ITEM_ID] [--task TASK_ID] [--stage STAGE_ID]
+                    [--attempt ATTEMPT_ID]
+                    --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                    [--db-path PATH]
+olor finding update <FINDING_ID> --expected-version N
+                    [--title TITLE] [--description TEXT | --clear-description]
+                    [--disposition <open|resolved|dismissed|deferred>]
+                    [--reason TEXT | --clear-reason]
+                    --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                    [--db-path PATH]
+olor finding list   [--repository REPOSITORY_ID]
+                    [--disposition <open|resolved|dismissed|deferred> | --unresolved-only]
+                    [--db-path PATH]
+olor finding show   <FINDING_ID> [--db-path PATH]
+olor evidence add   (--attempt ATTEMPT_ID | --finding FINDING_ID) --kind KIND
+                    [--ref TEXT] [--inline TEXT] [--description TEXT] [--source TEXT]
+                    --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                    [--db-path PATH]
+olor evidence list  (--attempt ATTEMPT_ID | --finding FINDING_ID) [--db-path PATH]
+olor ref add        (--work WORK_ITEM_ID | --task TASK_ID | --stage STAGE_ID
+                    | --attempt ATTEMPT_ID | --finding FINDING_ID)
+                    --system SYSTEM [--external-id ID] [--url URL] [--title TITLE]
+                    --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                    [--db-path PATH]
+olor ref list       (--work WORK_ITEM_ID | --task TASK_ID | --stage STAGE_ID
+                    | --attempt ATTEMPT_ID | --finding FINDING_ID) [--db-path PATH]
 ```
 
 Output is exactly one JSON document on stdout, with nothing else on stdout and
@@ -363,6 +407,7 @@ pretending the database is absent or empty.
 | [`docs/implementation-contract.md`](docs/implementation-contract.md) | frozen Foundation contract: types, schema v1, signatures, errors, CLI |
 | [`docs/phase-2-contract.md`](docs/phase-2-contract.md) | frozen Phase 2 contract: schema v2, work/task/stage/DAG names, versions, reasons |
 | [`docs/phase-3-contract.md`](docs/phase-3-contract.md) | frozen Phase 3 contract: schema v3, claims/leases/fencing, attempts, review, closure |
+| [`docs/phase-4-contract.md`](docs/phase-4-contract.md) | frozen Phase 4 contract: schema v4, findings, evidence, external refs, worktree bindings, repo-aware status |
 | `docs/research/` | reference review and architecture discussion behind the design |
 | `.agents/plans/` | approved plans and execution notes |
 
@@ -384,12 +429,14 @@ pretending the database is absent or empty.
 * **Remote URLs can contain sensitive path components.** Userinfo and URL
   query/fragment are stripped, but a URL such as `file:///srv/secret-project`
   keeps its path, so treat registry output as potentially sensitive.
-* **Single local store, Phase 4 context not yet implemented.** SQLite `BEGIN IMMEDIATE`
-  transactions and partial unique indexes enforce multi-process exclusive claim,
-  fencing, review, and terminal closure semantics on a single local database file.
-  Repository findings, evidence, external references, explicit worktree-to-work-item
-  binding, and the repo-aware workflow board in `status` arrive in Phase 4. Registry
-  records remain insert-only, and work items remain create-only.
+* **Single local store, Phase 5 hardening not yet complete.** SQLite
+  `BEGIN IMMEDIATE` transactions and partial unique indexes enforce
+  multi-process exclusive claim, fencing, review, closure, findings, evidence,
+  external references, explicit worktree binding, and read-only repo-aware
+  status on a single local database file. Dedicated property-based /
+  fault-injection hardening, cross-platform packaging, and final release docs
+  arrive in Phase 5. Registry records remain insert-only, and work items remain
+  create-only.
 * **Role metadata is advisory, not access control.** The owner, editor and
   approver names are recorded responsibilities supplied by the caller. There is
   no authentication, no account management, no ownership transfer and no
