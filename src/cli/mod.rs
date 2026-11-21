@@ -84,6 +84,47 @@
 //! olor stage reject   <STAGE_ID> --attempt ATTEMPT_ID --reason TEXT ...
 //! ```
 //!
+//! Phase 4 adds durable context (`docs/phase-4-contract.md` §6):
+//!
+//! ```text
+//! olor finding add    --repository REPO_ID --title TITLE [--description TEXT]
+//!                     [--work WORK_ID] [--task TASK_ID] [--stage STAGE_ID]
+//!                     [--attempt ATTEMPT_ID] --idempotency-key KEY --actor NAME
+//!                     [--session ID] [--harness ID]
+//! olor finding update <FINDING_ID> --expected-version N [--title TITLE]
+//!                     [--description TEXT | --clear-description]
+//!                     [--disposition <open|resolved|dismissed|deferred>]
+//!                     [--reason TEXT | --clear-reason]
+//!                     --idempotency-key KEY --actor NAME [--session ID]
+//!                     [--harness ID]
+//! olor finding list   [--repository REPO_ID]
+//!                     [--disposition <open|resolved|dismissed|deferred>]
+//!                     [--unresolved-only]
+//! olor finding show   <FINDING_ID>
+//! olor evidence add   (--attempt ATTEMPT_ID | --finding FINDING_ID) --kind KIND
+//!                     [--ref TEXT] [--inline TEXT] [--description TEXT]
+//!                     [--source TEXT] --idempotency-key KEY --actor NAME
+//!                     [--session ID] [--harness ID]
+//! olor evidence list  (--attempt ATTEMPT_ID | --finding FINDING_ID)
+//! olor ref add        (--work WORK_ID | --task TASK_ID | --stage STAGE_ID
+//!                     | --attempt ATTEMPT_ID | --finding FINDING_ID)
+//!                     --system SYSTEM [--external-id ID] [--url URL]
+//!                     [--title TITLE] --idempotency-key KEY --actor NAME
+//!                     [--session ID] [--harness ID]
+//! olor ref list       (--work WORK_ID | --task TASK_ID | --stage STAGE_ID
+//!                     | --attempt ATTEMPT_ID | --finding FINDING_ID)
+//! olor worktree bind  <WORKTREE_ID> --work WORK_ITEM_ID --idempotency-key KEY
+//!                     --actor NAME [--session ID] [--harness ID]
+//! olor worktree unbind <WORKTREE_ID> --idempotency-key KEY --actor NAME
+//!                     [--session ID] [--harness ID]
+//! ```
+//!
+//! Findings, evidence, external references and worktree bindings are never
+//! inferred: only the write verbs above create them, and every read verb opens
+//! storage read-only. Each Phase 4 write verb validates its ids, versions and
+//! flag combinations *before* any database is opened, so a bad invocation is a
+//! `usage` failure that never creates or migrates storage.
+//!
 //! The `...` tail of every Phase 3 verb is
 //! `--idempotency-key KEY --actor NAME [--session ID] [--harness ID]`.
 //! Every Phase 3 write verb validates its typed ids, positive counters, lease
@@ -119,17 +160,23 @@ use serde_json::json;
 use crate::discovery;
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
-use crate::ids::{AttemptId, ClaimId, RepositoryId, StageId, TaskId, WorkItemId};
+use crate::ids::{
+    AttemptId, ClaimId, FindingId, RepositoryId, StageId, TaskId, WorkItemId, WorktreeId,
+};
 use crate::models::{
-    AcceptAttemptRequest, ActorMetadata, AddStageDependencyRequest, AddStageRequest,
-    AssignStageRequest, ClaimStageRequest, CloseTaskRequest, CreateSimpleClaimedTaskRequest,
-    CreateTaskRequest, CreateWorkItemRequest, EditStageRequest, RecoverClaimRequest,
-    RegisterRepositoryRequest, RejectAttemptRequest, ReleaseClaimRequest,
-    RemoveStageDependencyRequest, RemoveStageRequest, RenewClaimRequest, RepositoryList,
-    SetTaskApproverRequest, SetTaskEditorsRequest, StageApproverRequest, SubmitAttemptRequest,
-    SubmitOutcomeKind, SupersedeStageRequest, TaskClosureOutcomeKind, TransferClaimRequest,
-    WorkItemList, validate_actor, validate_description, validate_optional_reason, validate_reason,
-    validate_title,
+    AcceptAttemptRequest, ActorMetadata, AddEvidenceRequest, AddExternalRefRequest,
+    AddFindingRequest, AddStageDependencyRequest, AddStageRequest, AssignStageRequest,
+    BindWorktreeRequest, ClaimStageRequest, CloseTaskRequest, CreateSimpleClaimedTaskRequest,
+    CreateTaskRequest, CreateWorkItemRequest, EditStageRequest, EvidenceList, EvidenceTarget,
+    ExternalRefList, ExternalRefTarget, FindingDisposition, FindingList, FindingOrigin,
+    ListFindingsFilter, RecoverClaimRequest, RegisterRepositoryRequest, RejectAttemptRequest,
+    ReleaseClaimRequest, RemoveStageDependencyRequest, RemoveStageRequest, RenewClaimRequest,
+    RepositoryList, SetTaskApproverRequest, SetTaskEditorsRequest, StageApproverRequest,
+    SubmitAttemptRequest, SubmitOutcomeKind, SupersedeStageRequest, TaskClosureOutcomeKind,
+    TransferClaimRequest, UnbindWorktreeRequest, UpdateFindingRequest, WorkItemList,
+    validate_actor, validate_description, validate_evidence_kind, validate_external_id,
+    validate_external_system, validate_inline_evidence, validate_optional_reason, validate_reason,
+    validate_reference, validate_source, validate_title,
 };
 use crate::output::{ErrorDocument, SuccessDocument, render};
 use crate::status;
@@ -171,6 +218,16 @@ pub const COMMAND_STAGE_TRANSFER: &str = "stage.transfer";
 pub const COMMAND_STAGE_SUBMIT: &str = "stage.submit";
 pub const COMMAND_STAGE_ACCEPT: &str = "stage.accept";
 pub const COMMAND_STAGE_REJECT: &str = "stage.reject";
+pub const COMMAND_FINDING_ADD: &str = "finding.add";
+pub const COMMAND_FINDING_UPDATE: &str = "finding.update";
+pub const COMMAND_FINDING_LIST: &str = "finding.list";
+pub const COMMAND_FINDING_SHOW: &str = "finding.show";
+pub const COMMAND_EVIDENCE_ADD: &str = "evidence.add";
+pub const COMMAND_EVIDENCE_LIST: &str = "evidence.list";
+pub const COMMAND_REF_ADD: &str = "ref.add";
+pub const COMMAND_REF_LIST: &str = "ref.list";
+pub const COMMAND_WORKTREE_BIND: &str = "worktree.bind";
+pub const COMMAND_WORKTREE_UNBIND: &str = "worktree.unbind";
 
 /// Directory created under the state root for Olorin's own storage.
 const STATE_DIR_NAME: &str = "olorin";
@@ -229,6 +286,258 @@ pub enum Command {
     Stage {
         #[command(subcommand)]
         command: StageCommand,
+    },
+    /// Repository-scoped durable findings (Phase 4).
+    Finding {
+        #[command(subcommand)]
+        command: FindingCommand,
+    },
+    /// Lightweight evidence attached to an attempt or a finding (Phase 4).
+    Evidence {
+        #[command(subcommand)]
+        command: EvidenceCommand,
+    },
+    /// External reference links attached to any entity (Phase 4).
+    Ref {
+        #[command(subcommand)]
+        command: RefCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FindingCommand {
+    /// Record one durable finding; never inferred, never blocks work.
+    Add {
+        /// Registered repository the finding belongs to.
+        #[arg(long = "repository", value_name = "REPO_ID")]
+        repository: String,
+        /// Finding title.
+        #[arg(long, value_name = "TITLE")]
+        title: String,
+        /// Optional finding description.
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        /// Optional origin work item.
+        #[arg(long, value_name = "WORK_ID")]
+        work: Option<String>,
+        /// Optional origin task.
+        #[arg(long, value_name = "TASK_ID")]
+        task: Option<String>,
+        /// Optional origin stage.
+        #[arg(long, value_name = "STAGE_ID")]
+        stage: Option<String>,
+        /// Optional origin attempt.
+        #[arg(long, value_name = "ATTEMPT_ID")]
+        attempt: Option<String>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor recorded with the finding.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the finding.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the finding.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Edit one finding independently of its originating task (write verb).
+    ///
+    /// Optimistic concurrency on `--expected-version`: a stale version is a
+    /// `conflict` and never a silent overwrite. Dispositions `dismissed` and
+    /// `deferred` require a reason.
+    Update {
+        /// Finding id in canonical text form.
+        finding: String,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_version: i64,
+        /// New title; omitted leaves the stored title unchanged.
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// New description.
+        #[arg(long, value_name = "TEXT", conflicts_with = "clear_description")]
+        description: Option<String>,
+        /// Remove the stored description.
+        #[arg(long = "clear-description")]
+        clear_description: bool,
+        /// New disposition; omitted leaves the stored one unchanged.
+        #[arg(long, value_name = "DISPOSITION")]
+        disposition: Option<FindingDispositionArg>,
+        /// Disposition note.
+        #[arg(long, value_name = "TEXT", conflicts_with = "clear_reason")]
+        reason: Option<String>,
+        /// Remove the stored disposition note.
+        #[arg(long = "clear-reason")]
+        clear_reason: bool,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor recorded with the edit.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the edit.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the edit.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// List findings, optionally filtered (read-only).
+    List {
+        /// Restrict to findings of this registered repository.
+        #[arg(long = "repository", value_name = "REPO_ID")]
+        repository: Option<String>,
+        /// Restrict to one disposition.
+        #[arg(long, value_name = "DISPOSITION", conflicts_with = "unresolved_only")]
+        disposition: Option<FindingDispositionArg>,
+        /// Only findings still `open`.
+        #[arg(long = "unresolved-only")]
+        unresolved_only: bool,
+    },
+    /// Show one finding with its evidence and external references (read-only).
+    Show {
+        /// Finding id in canonical text form.
+        finding: String,
+    },
+}
+
+/// `--disposition` of the finding verbs, spelled exactly as it is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum FindingDispositionArg {
+    Open,
+    Resolved,
+    Dismissed,
+    Deferred,
+}
+
+impl FindingDispositionArg {
+    const fn disposition(self) -> FindingDisposition {
+        match self {
+            Self::Open => FindingDisposition::Open,
+            Self::Resolved => FindingDisposition::Resolved,
+            Self::Dismissed => FindingDisposition::Dismissed,
+            Self::Deferred => FindingDisposition::Deferred,
+        }
+    }
+}
+
+/// The two evidence verbs: `add` carries every evidence field, `list` only the
+/// target. The size gap is inherent to a CLI argument enum (parsed once per
+/// process, never stored), so the lint is allowed rather than papered over with
+/// boxed arguments.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Subcommand)]
+pub enum EvidenceCommand {
+    /// Attach one evidence record to an attempt or a finding (write verb).
+    Add {
+        /// Execution attempt the evidence describes; excludes `--finding`.
+        #[arg(long, value_name = "ATTEMPT_ID", conflicts_with = "finding")]
+        attempt: Option<String>,
+        /// Finding the evidence supports; excludes `--attempt`.
+        #[arg(long, value_name = "FINDING_ID")]
+        finding: Option<String>,
+        /// Evidence kind token, e.g. `log`, `snippet`, `screenshot`.
+        #[arg(long, value_name = "KIND")]
+        kind: String,
+        /// Outside reference (path, URL, id); at least one of `--ref`/`--inline`.
+        #[arg(long = "ref", value_name = "TEXT")]
+        reference: Option<String>,
+        /// Short inline evidence text; at least one of `--ref`/`--inline`.
+        #[arg(long = "inline", value_name = "TEXT")]
+        inline: Option<String>,
+        /// Optional description.
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+        /// Optional provenance of the evidence.
+        #[arg(long, value_name = "TEXT")]
+        source: Option<String>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor recorded with the evidence.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the evidence.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the evidence.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// List the evidence of one attempt or finding (read-only).
+    List {
+        /// Execution attempt whose evidence is listed.
+        #[arg(long, value_name = "ATTEMPT_ID", conflicts_with = "finding")]
+        attempt: Option<String>,
+        /// Finding whose evidence is listed.
+        #[arg(long, value_name = "FINDING_ID")]
+        finding: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RefCommand {
+    /// Attach one external reference to any entity (write verb).
+    Add {
+        /// Target work item.
+        #[arg(long, value_name = "WORK_ID")]
+        work: Option<String>,
+        /// Target task.
+        #[arg(long, value_name = "TASK_ID")]
+        task: Option<String>,
+        /// Target stage.
+        #[arg(long, value_name = "STAGE_ID")]
+        stage: Option<String>,
+        /// Target attempt.
+        #[arg(long, value_name = "ATTEMPT_ID")]
+        attempt: Option<String>,
+        /// Target finding.
+        #[arg(long, value_name = "FINDING_ID")]
+        finding: Option<String>,
+        /// External system token, e.g. `github`, `jira`.
+        #[arg(long, value_name = "SYSTEM")]
+        system: String,
+        /// Identifier inside that system; at least one of `--external-id`/`--url`.
+        #[arg(long = "external-id", value_name = "ID")]
+        external_id: Option<String>,
+        /// URL of the reference; at least one of `--external-id`/`--url`.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Optional title.
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor recorded with the reference.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the reference.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the reference.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// List the external references of one entity (read-only).
+    List {
+        /// Target work item.
+        #[arg(long, value_name = "WORK_ID")]
+        work: Option<String>,
+        /// Target task.
+        #[arg(long, value_name = "TASK_ID")]
+        task: Option<String>,
+        /// Target stage.
+        #[arg(long, value_name = "STAGE_ID")]
+        stage: Option<String>,
+        /// Target attempt.
+        #[arg(long, value_name = "ATTEMPT_ID")]
+        attempt: Option<String>,
+        /// Target finding.
+        #[arg(long, value_name = "FINDING_ID")]
+        finding: Option<String>,
     },
 }
 
@@ -994,6 +1303,46 @@ pub enum WorktreeCommand {
         #[arg(long, value_name = "PATH")]
         path: Option<PathBuf>,
     },
+    /// Explicitly bind a registered worktree to a work item (write verb).
+    ///
+    /// The only way a binding is ever created: no read verb and no other write
+    /// verb infers one. Re-binding to the same work item is a no-op.
+    Bind {
+        /// Registered worktree id in canonical text form.
+        worktree: String,
+        /// Work item this worktree now serves.
+        #[arg(long, value_name = "WORK_ITEM_ID")]
+        work: String,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor recorded with the binding.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the binding.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the binding.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Remove a worktree's explicit binding (write verb).
+    Unbind {
+        /// Registered worktree id in canonical text form.
+        worktree: String,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor recorded with the unbinding.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the unbinding.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Advisory harness recorded with the unbinding.
+        #[arg(long, value_name = "ID")]
+        harness: Option<String>,
+    },
 }
 
 /// Parse arguments, dispatch, emit exactly one JSON document, return the exit code.
@@ -1062,6 +1411,22 @@ fn command_id(command: &Command) -> &'static str {
         },
         Command::Worktree { command } => match command {
             WorktreeCommand::Inspect { .. } => COMMAND_WORKTREE_INSPECT,
+            WorktreeCommand::Bind { .. } => COMMAND_WORKTREE_BIND,
+            WorktreeCommand::Unbind { .. } => COMMAND_WORKTREE_UNBIND,
+        },
+        Command::Finding { command } => match command {
+            FindingCommand::Add { .. } => COMMAND_FINDING_ADD,
+            FindingCommand::Update { .. } => COMMAND_FINDING_UPDATE,
+            FindingCommand::List { .. } => COMMAND_FINDING_LIST,
+            FindingCommand::Show { .. } => COMMAND_FINDING_SHOW,
+        },
+        Command::Evidence { command } => match command {
+            EvidenceCommand::Add { .. } => COMMAND_EVIDENCE_ADD,
+            EvidenceCommand::List { .. } => COMMAND_EVIDENCE_LIST,
+        },
+        Command::Ref { command } => match command {
+            RefCommand::Add { .. } => COMMAND_REF_ADD,
+            RefCommand::List { .. } => COMMAND_REF_LIST,
         },
     }
 }
@@ -2019,6 +2384,303 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let context = discovery::inspect(&target)?;
                 Ok(emit_success(COMMAND_WORKTREE_INSPECT, &context))
             }
+            WorktreeCommand::Bind {
+                worktree,
+                work,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let worktree_id = parse_worktree_id(&worktree)?;
+                let work_item_id = parse_work_item_id(&work)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = BindWorktreeRequest {
+                    idempotency_key,
+                    actor,
+                    worktree_id,
+                    work_item_id,
+                };
+                let outcome = database.bind_worktree(&request)?;
+                Ok(emit_success(COMMAND_WORKTREE_BIND, &outcome))
+            }
+            WorktreeCommand::Unbind {
+                worktree,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let worktree_id = parse_worktree_id(&worktree)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = UnbindWorktreeRequest {
+                    idempotency_key,
+                    actor,
+                    worktree_id,
+                };
+                let outcome = database.unbind_worktree(&request)?;
+                Ok(emit_success(COMMAND_WORKTREE_UNBIND, &outcome))
+            }
+        },
+        Command::Finding { command } => match command {
+            FindingCommand::Add {
+                repository,
+                title,
+                description,
+                work,
+                task,
+                stage,
+                attempt,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let repository_id = parse_repository_id(&repository)?;
+                let title = validate_title(&title)?;
+                let description = validate_description(description.as_deref())?;
+                let origin = FindingOrigin {
+                    work_item_id: work.as_deref().map(parse_work_item_id).transpose()?,
+                    task_id: task.as_deref().map(parse_task_id).transpose()?,
+                    stage_id: stage.as_deref().map(parse_stage_id).transpose()?,
+                    attempt_id: attempt.as_deref().map(parse_attempt_id).transpose()?,
+                };
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = AddFindingRequest {
+                    idempotency_key,
+                    actor,
+                    repository_id,
+                    title,
+                    description,
+                    origin,
+                };
+                let outcome = database.add_finding(&request)?;
+                Ok(emit_success(COMMAND_FINDING_ADD, &outcome))
+            }
+            FindingCommand::Update {
+                finding,
+                expected_version,
+                title,
+                description,
+                clear_description,
+                disposition,
+                reason,
+                clear_reason,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let finding_id = parse_finding_id(&finding)?;
+                let expected_version = parse_expected_version(expected_version)?;
+                let title = title.as_deref().map(validate_title).transpose()?;
+                let description = validate_description(description.as_deref())?;
+                let disposition = disposition.map(FindingDispositionArg::disposition);
+                let disposition_reason = validate_optional_reason(reason.as_deref())?;
+
+                // `dismissed` and `deferred` never stand without a reason, so
+                // asking for one without supplying any is bad usage before
+                // storage is ever touched.
+                if matches!(
+                    disposition,
+                    Some(FindingDisposition::Dismissed | FindingDisposition::Deferred)
+                ) && disposition_reason.is_none()
+                    && !clear_reason
+                {
+                    return Err(OlorError::usage(
+                        "the dismissed and deferred dispositions require --reason TEXT",
+                    )
+                    .with_detail("field", json!("reason")));
+                }
+
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = UpdateFindingRequest {
+                    idempotency_key,
+                    actor,
+                    finding_id,
+                    expected_version,
+                    title,
+                    description,
+                    clear_description,
+                    disposition,
+                    disposition_reason,
+                    clear_disposition_reason: clear_reason,
+                };
+                let outcome = database.update_finding(&request)?;
+                Ok(emit_success(COMMAND_FINDING_UPDATE, &outcome))
+            }
+            FindingCommand::List {
+                repository,
+                disposition,
+                unresolved_only,
+            } => {
+                let filter = ListFindingsFilter {
+                    repository_id: repository.as_deref().map(parse_repository_id).transpose()?,
+                    disposition: disposition.map(FindingDispositionArg::disposition),
+                    unresolved_only,
+                };
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let database = status::open_read_only_current(&db_path)?;
+                let findings = database.list_findings(&filter)?;
+                Ok(emit_success(
+                    COMMAND_FINDING_LIST,
+                    &FindingList { findings },
+                ))
+            }
+            FindingCommand::Show { finding } => {
+                let finding_id = parse_finding_id(&finding)?;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let database = status::open_read_only_current(&db_path)?;
+                let detail = database.describe_finding(finding_id)?;
+                Ok(emit_success(COMMAND_FINDING_SHOW, &detail))
+            }
+        },
+        Command::Evidence { command } => match command {
+            EvidenceCommand::Add {
+                attempt,
+                finding,
+                kind,
+                reference,
+                inline,
+                description,
+                source,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let target = resolve_evidence_target(attempt, finding)?;
+                let kind = validate_evidence_kind(&kind)?;
+                let reference = reference
+                    .as_deref()
+                    .map(|text| validate_reference("reference", text))
+                    .transpose()?;
+                let inline_text = inline
+                    .as_deref()
+                    .map(validate_inline_evidence)
+                    .transpose()?;
+                if reference.is_none() && inline_text.is_none() {
+                    return Err(OlorError::usage(
+                        "at least one of --ref TEXT or --inline TEXT is required",
+                    )
+                    .with_detail("field", json!("evidence")));
+                }
+                let description = validate_description(description.as_deref())?;
+                let source = source.as_deref().map(validate_source).transpose()?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = AddEvidenceRequest {
+                    idempotency_key,
+                    actor,
+                    target,
+                    kind,
+                    reference,
+                    inline_text,
+                    description,
+                    source,
+                };
+                let outcome = database.add_evidence(&request)?;
+                Ok(emit_success(COMMAND_EVIDENCE_ADD, &outcome))
+            }
+            EvidenceCommand::List { attempt, finding } => {
+                let target = resolve_evidence_target(attempt, finding)?;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let database = status::open_read_only_current(&db_path)?;
+                let evidence = database.list_evidence(target)?;
+                Ok(emit_success(
+                    COMMAND_EVIDENCE_LIST,
+                    &EvidenceList { target, evidence },
+                ))
+            }
+        },
+        Command::Ref { command } => match command {
+            RefCommand::Add {
+                work,
+                task,
+                stage,
+                attempt,
+                finding,
+                system,
+                external_id,
+                url,
+                title,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let target = resolve_external_ref_target(work, task, stage, attempt, finding)?;
+                let system = validate_external_system(&system)?;
+                let external_id = external_id
+                    .as_deref()
+                    .map(validate_external_id)
+                    .transpose()?;
+                let url = url
+                    .as_deref()
+                    .map(|text| validate_reference("url", text))
+                    .transpose()?;
+                if external_id.is_none() && url.is_none() {
+                    return Err(OlorError::usage(
+                        "at least one of --external-id ID or --url URL is required",
+                    )
+                    .with_detail("field", json!("reference")));
+                }
+                let title = title.as_deref().map(validate_title).transpose()?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let request = AddExternalRefRequest {
+                    idempotency_key,
+                    actor,
+                    target,
+                    system,
+                    external_id,
+                    url,
+                    title,
+                };
+                let outcome = database.add_external_ref(&request)?;
+                Ok(emit_success(COMMAND_REF_ADD, &outcome))
+            }
+            RefCommand::List {
+                work,
+                task,
+                stage,
+                attempt,
+                finding,
+            } => {
+                let target = resolve_external_ref_target(work, task, stage, attempt, finding)?;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let database = status::open_read_only_current(&db_path)?;
+                let external_refs = database.list_external_refs(target)?;
+                Ok(emit_success(
+                    COMMAND_REF_LIST,
+                    &ExternalRefList {
+                        target,
+                        external_refs,
+                    },
+                ))
+            }
         },
     }
 }
@@ -2039,6 +2701,115 @@ fn parse_attempt_id(text: &str) -> Result<AttemptId, OlorError> {
     AttemptId::parse(text).map_err(|error| {
         OlorError::usage(format!("invalid --attempt id: {error}")).with_detail("id", json!(text))
     })
+}
+
+fn parse_repository_id(text: &str) -> Result<RepositoryId, OlorError> {
+    RepositoryId::parse(text).map_err(|error| {
+        OlorError::usage(format!("invalid --repository id: {error}")).with_detail("id", json!(text))
+    })
+}
+
+fn parse_work_item_id(text: &str) -> Result<WorkItemId, OlorError> {
+    WorkItemId::parse(text).map_err(|error| {
+        OlorError::usage(format!("invalid work item id: {error}")).with_detail("id", json!(text))
+    })
+}
+
+fn parse_worktree_id(text: &str) -> Result<WorktreeId, OlorError> {
+    WorktreeId::parse(text).map_err(|error| {
+        OlorError::usage(format!("invalid worktree id: {error}")).with_detail("id", json!(text))
+    })
+}
+
+fn parse_finding_id(text: &str) -> Result<FindingId, OlorError> {
+    FindingId::parse(text).map_err(|error| {
+        OlorError::usage(format!("invalid finding id: {error}")).with_detail("id", json!(text))
+    })
+}
+
+/// The `--attempt` / `--finding` target of the evidence verbs.
+///
+/// clap already rejects the pair together; a silent invocation is refused here
+/// so `evidence` never guesses a target.
+fn resolve_evidence_target(
+    attempt: Option<String>,
+    finding: Option<String>,
+) -> Result<EvidenceTarget, OlorError> {
+    match (attempt, finding) {
+        (Some(attempt), None) => Ok(EvidenceTarget::Attempt {
+            attempt_id: parse_attempt_id(&attempt)?,
+        }),
+        (None, Some(finding)) => Ok(EvidenceTarget::Finding {
+            finding_id: parse_finding_id(&finding)?,
+        }),
+        (Some(_), Some(_)) => Err(OlorError::usage(
+            "--attempt and --finding are mutually exclusive",
+        )
+        .with_detail("field", json!("target"))),
+        (None, None) => Err(OlorError::usage(
+            "one of --attempt ATTEMPT_ID or --finding FINDING_ID is required",
+        )
+        .with_detail("field", json!("target"))),
+    }
+}
+
+/// The single target flag of the reference verbs.
+///
+/// Exactly one of `--work`, `--task`, `--stage`, `--attempt`, `--finding` must be
+/// supplied: a reference attached to "something" is never a request.
+fn resolve_external_ref_target(
+    work: Option<String>,
+    task: Option<String>,
+    stage: Option<String>,
+    attempt: Option<String>,
+    finding: Option<String>,
+) -> Result<ExternalRefTarget, OlorError> {
+    let supplied = [
+        work.is_some(),
+        task.is_some(),
+        stage.is_some(),
+        attempt.is_some(),
+        finding.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    if supplied != 1 {
+        return Err(OlorError::usage(
+            "exactly one of --work, --task, --stage, --attempt or --finding is required",
+        )
+        .with_detail("field", json!("target")));
+    }
+
+    if let Some(work) = work {
+        return Ok(ExternalRefTarget::WorkItem {
+            work_item_id: parse_work_item_id(&work)?,
+        });
+    }
+    if let Some(task) = task {
+        return Ok(ExternalRefTarget::Task {
+            task_id: parse_task_id(&task)?,
+        });
+    }
+    if let Some(stage) = stage {
+        return Ok(ExternalRefTarget::Stage {
+            stage_id: parse_stage_id(&stage)?,
+        });
+    }
+    if let Some(attempt) = attempt {
+        return Ok(ExternalRefTarget::Attempt {
+            attempt_id: parse_attempt_id(&attempt)?,
+        });
+    }
+    match finding {
+        Some(finding) => Ok(ExternalRefTarget::Finding {
+            finding_id: parse_finding_id(&finding)?,
+        }),
+        None => Err(OlorError::usage(
+            "exactly one of --work, --task, --stage, --attempt or --finding is required",
+        )
+        .with_detail("field", json!("target"))),
+    }
 }
 
 /// A caller-supplied receipt key; the same text used by every write verb.
