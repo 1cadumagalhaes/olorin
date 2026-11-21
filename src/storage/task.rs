@@ -29,6 +29,12 @@
 //!   It never fabricates an empty graph for rows that were never created: a task
 //!   with no stages prints empty lists because its rows are absent, which the
 //!   same snapshot proves;
+//! * `task show` also reports the derived execution summary of the same snapshot
+//!   — terminal status, eligible stage ids and one state per stage — computed by
+//!   [`crate::execution::evaluate_task_eligibility`] from the rows just read;
+//! * a closed task (`completed`/`failed`/`cancelled`) is immutable: `task editors
+//!   set` and `task approver set` refuse with `task_closed` after the
+//!   authorization check and before the version comparison;
 //! * ids are 16-byte BLOBs, so `ORDER BY stage_id, depends_on_stage_id` is
 //!   exactly canonical stage-id text order (UUID bytes are big-endian hex).
 
@@ -39,8 +45,10 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::json;
 
+use super::execution as helpers;
 use super::{Database, Mutation, codec};
 use crate::error::OlorError;
+use crate::execution;
 use crate::idempotency::IdempotencyKey;
 use crate::ids::{TaskId, WorkItemId};
 use crate::models::{
@@ -49,6 +57,7 @@ use crate::models::{
     validate_actor, validate_description, validate_title,
 };
 use crate::roles;
+use crate::time::Timestamp;
 use crate::version::Version;
 
 /// Frozen operation ids stored with each receipt.
@@ -202,21 +211,42 @@ impl Database {
         Ok(value)
     }
 
-    /// One task with its editor list, stages and dependency edges.
+    /// One task with its editor list, stages, dependency edges and execution
+    /// summary.
     ///
-    /// Four statements in one read snapshot, never one per stage: a concurrent
-    /// mutation cannot make the task describe two different instants.
+    /// Every statement runs in the same read snapshot and every derived state is
+    /// computed from rows that snapshot returned, against the snapshot's one
+    /// `now`, so a concurrent claim or acceptance cannot make `task show`
+    /// describe an instant that never existed.
     pub fn describe_task(&self, task: TaskId) -> Result<TaskDetail, OlorError> {
         self.read_snapshot(|db| {
+            let now = Timestamp::now()?;
             let Some(record) = load_task(&db.conn, &db.db_path, task)? else {
                 return Err(task_not_found(task));
             };
             let stages = stages_of(&db.conn, &db.db_path, task)?;
             let dependencies = dependencies_of(&db.conn, &db.db_path, task)?;
+            let status = helpers::load_task_closure(&db.conn, &db.db_path, task)?;
+            let assignments = helpers::load_task_assignments(&db.conn, &db.db_path, task)?;
+            let supersessions = helpers::load_task_supersessions(&db.conn, &db.db_path, task)?;
+            let open_claims = helpers::load_open_claims_for_task(&db.conn, &db.db_path, task, now)?;
+            let attempts_by_stage = helpers::load_task_attempts(&db.conn, &db.db_path, task)?;
+            let (eligible_stage_ids, stage_states) = crate::execution::evaluate_task_eligibility(
+                &status,
+                &stages,
+                &dependencies,
+                &assignments,
+                &supersessions,
+                &open_claims,
+                &attempts_by_stage,
+            );
             Ok(TaskDetail {
                 task: record,
                 stages,
                 dependencies,
+                status,
+                eligible_stage_ids,
+                stage_states,
             })
         })
     }
@@ -254,6 +284,8 @@ impl Database {
                 // Authorization before version: a non-owner learns nothing
                 // about the current version.
                 require_owner(&actor, &current)?;
+                let status = helpers::load_task_closure(conn, db_path, current.id)?;
+                execution::require_task_open(&current, &status)?;
                 require_expected_version(
                     TaskId::ENTITY,
                     request.task_id,
@@ -350,6 +382,8 @@ impl Database {
                 let current = load_task(conn, db_path, request.task_id)?
                     .ok_or_else(|| task_not_found(request.task_id))?;
                 require_owner(&actor, &current)?;
+                let status = helpers::load_task_closure(conn, db_path, current.id)?;
+                execution::require_task_open(&current, &status)?;
                 require_expected_version(
                     TaskId::ENTITY,
                     request.task_id,
@@ -619,7 +653,7 @@ pub(super) fn dependencies_of(
     Ok(dependencies)
 }
 
-fn insert_task(
+pub(super) fn insert_task(
     conn: &Connection,
     db_path: &Path,
     record: &TaskRecord,

@@ -28,25 +28,39 @@
 //! * every mutation re-reads the current rows inside `BEGIN IMMEDIATE` and
 //!   checks receipt → authorization → version → domain, so a caller without
 //!   authority learns nothing about versions;
+//! * Phase 3 freezes the definition verbs on a task that is no longer open
+//!   (`task_closed`) and on a stage that is running, awaiting review, accepted or
+//!   superseded (`docs/phase-3-contract.md` §5, §6): `stage add` only needs an
+//!   open task, `stage edit` additionally needs an editable stage, `stage
+//!   approver set` refuses a superseded stage, and `stage remove` needs a stage
+//!   with no attempt at all. The decision itself lives in [`crate::execution`];
+//!   this module only loads the rows it decides over, in the write transaction;
+//! * `stage show` reports the derived execution state of the stage — task status,
+//!   state, eligibility, assignee, supersession, open claim and attempts — read
+//!   from one snapshot against one `now`;
 //! * the implicit stage of `task create --simple` is written here, with the
 //!   task's own title, description and timestamp, in the task's transaction.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::json;
 
+use super::execution as helpers;
 use super::{Database, Mutation, codec, task};
 use crate::error::OlorError;
+use crate::execution;
 use crate::idempotency::IdempotencyKey;
 use crate::ids::{StageId, TaskId};
 use crate::models::{
-    ActorMetadata, AddStageRequest, EditStageRequest, RemoveStageRequest, StageApproverRequest,
-    StageDependency, StageDetail, StageEditOutcome, StageRecord, TaskRecord, validate_actor,
-    validate_description, validate_title,
+    ActorMetadata, AddStageRequest, AttemptRecord, EditStageRequest, RemoveStageRequest,
+    StageApproverRequest, StageDependency, StageDetail, StageEditOutcome, StageRecord, TaskRecord,
+    validate_actor, validate_description, validate_title,
 };
 use crate::roles;
+use crate::time::Timestamp;
 use crate::version::Version;
 
 /// Frozen operation ids stored with each receipt.
@@ -68,6 +82,8 @@ const SQL_UPDATE_STAGE_DEFINITION: &str = "UPDATE stages SET title = ?1, descrip
 
 const SQL_UPDATE_STAGE_APPROVER: &str =
     "UPDATE stages SET approver_actor = ?1, version = ?2 WHERE id = ?3";
+
+const SQL_UPDATE_STAGE_VERSION: &str = "UPDATE stages SET version = ?1 WHERE id = ?2";
 
 const SQL_DELETE_STAGE: &str = "DELETE FROM stages WHERE id = ?1";
 
@@ -157,6 +173,8 @@ impl Database {
                 let current = task::load_task(conn, db_path, request.task_id)?
                     .ok_or_else(|| task_not_found(request.task_id))?;
                 require_editor(&actor, &current)?;
+                let status = helpers::load_task_closure(conn, db_path, current.id)?;
+                execution::require_task_open(&current, &status)?;
                 task::require_expected_version(
                     TaskId::ENTITY,
                     request.task_id,
@@ -199,23 +217,58 @@ impl Database {
     ///
     /// `effective_approver` resolves stage override → task default → owner
     /// (§11). It is reported, never stored, and grants no edit authority.
+    ///
+    /// The execution fields are derived in the same snapshot as the row they
+    /// describe: one `now` decides `active` vs `stale` for the open claim and for
+    /// nothing else, and [`crate::execution::evaluate_stage_state`] applies the
+    /// frozen precedence over the rows just read, so `stage show` never mixes
+    /// two instants.
     pub fn describe_stage(&self, stage: StageId) -> Result<StageDetail, OlorError> {
         self.read_snapshot(|db| {
+            let now = Timestamp::now()?;
             let record =
                 load_stage(&db.conn, &db.db_path, stage)?.ok_or_else(|| stage_not_found(stage))?;
-            let owner = task::load_task(&db.conn, &db.db_path, record.task_id)?
+            let task = task::load_task(&db.conn, &db.db_path, record.task_id)?
                 .ok_or_else(|| task_not_found(record.task_id))?;
             let effective_approver = roles::effective_approver(
                 record.approver.as_deref(),
-                owner.default_approver.as_deref(),
-                &owner.owner,
+                task.default_approver.as_deref(),
+                &task.owner,
             )
             .to_owned();
             let dependencies = incident_edges(&db.conn, &db.db_path, &record)?;
+
+            let task_status = helpers::load_task_closure(&db.conn, &db.db_path, record.task_id)?;
+            let assignee = helpers::load_stage_assignment(&db.conn, &db.db_path, record.id)?;
+            let superseded_by = helpers::load_stage_supersession(&db.conn, &db.db_path, record.id)?;
+            let open_claim =
+                helpers::load_open_claim_for_stage(&db.conn, &db.db_path, record.id, now)?;
+            let attempts = helpers::load_stage_attempts(&db.conn, &db.db_path, record.id)?;
+            let attempts_by_stage =
+                helpers::load_task_attempts(&db.conn, &db.db_path, record.task_id)?;
+            let accepted_stages = accepted_stage_ids(&attempts_by_stage);
+            let predecessor_ids = predecessor_stage_ids(&db.conn, &db.db_path, record.id)?;
+            let (state, eligible) = execution::evaluate_stage_state(
+                &task_status,
+                record.id,
+                superseded_by,
+                open_claim.as_ref(),
+                &attempts,
+                &predecessor_ids,
+                &accepted_stages,
+            );
+
             Ok(StageDetail {
                 stage: record,
                 dependencies,
                 effective_approver,
+                task_status,
+                state,
+                eligible,
+                assignee,
+                superseded_by,
+                open_claim,
+                attempts,
             })
         })
     }
@@ -259,14 +312,26 @@ impl Database {
             EDIT_STAGE_OPERATION,
             key.as_str(),
             &request_bytes,
-            |conn, db_path, _now| {
+            |conn, db_path, now| {
                 let (current, task) = load_stage_and_task(conn, db_path, request.stage_id)?;
                 require_editor(&actor, &task)?;
+                let status = helpers::load_task_closure(conn, db_path, task.id)?;
+                execution::require_task_open(&task, &status)?;
                 task::require_expected_version(
                     StageId::ENTITY,
                     request.stage_id,
                     request.expected_stage_version,
                     current.version,
+                )?;
+                let superseded_by = helpers::load_stage_supersession(conn, db_path, current.id)?;
+                let open_claim =
+                    helpers::load_open_claim_for_stage(conn, db_path, current.id, now)?;
+                let attempts = helpers::load_stage_attempts(conn, db_path, current.id)?;
+                execution::require_stage_editable(
+                    current.id,
+                    superseded_by,
+                    open_claim.as_ref(),
+                    &attempts,
                 )?;
 
                 let updated_title = title.clone().unwrap_or_else(|| current.title.clone());
@@ -351,6 +416,13 @@ impl Database {
             |conn, db_path, _now| {
                 let (current, task) = load_stage_and_task(conn, db_path, request.stage_id)?;
                 require_owner(&actor, &task)?;
+                let status = helpers::load_task_closure(conn, db_path, task.id)?;
+                execution::require_task_open(&task, &status)?;
+                if let Some(superseding) =
+                    helpers::load_stage_supersession(conn, db_path, current.id)?
+                {
+                    return Err(stage_superseded_error(current.id, superseding));
+                }
                 task::require_expected_version(
                     StageId::ENTITY,
                     request.stage_id,
@@ -424,6 +496,8 @@ impl Database {
             |conn, db_path, _now| {
                 let (current, task) = load_stage_and_task(conn, db_path, request.stage_id)?;
                 require_editor(&actor, &task)?;
+                let status = helpers::load_task_closure(conn, db_path, task.id)?;
+                execution::require_task_open(&task, &status)?;
                 task::require_expected_version(
                     TaskId::ENTITY,
                     task.id,
@@ -436,6 +510,9 @@ impl Database {
                     request.expected_stage_version,
                     current.version,
                 )?;
+                let superseded_by = helpers::load_stage_supersession(conn, db_path, current.id)?;
+                let attempts = helpers::load_stage_attempts(conn, db_path, current.id)?;
+                execution::require_stage_removable(current.id, superseded_by, &attempts)?;
 
                 let dependent_ids = dependent_stage_ids(conn, db_path, task.id, request.stage_id)?;
                 let predecessor_ids = predecessor_stage_ids(conn, db_path, request.stage_id)?;
@@ -628,7 +705,7 @@ pub(super) fn load_stage(
 
 /// Load the stage and its task in one place, so authorization and version
 /// checks always read the current rows of the same transaction.
-fn load_stage_and_task(
+pub(super) fn load_stage_and_task(
     conn: &Connection,
     db_path: &Path,
     stage: StageId,
@@ -645,6 +722,34 @@ pub(super) fn task_not_found(task: TaskId) -> OlorError {
 
 pub(super) fn stage_not_found(stage: StageId) -> OlorError {
     OlorError::not_found(StageId::ENTITY, stage).with_detail("reason", json!("unknown_stage"))
+}
+
+/// `invalid_transition` for a stage that was already superseded.
+///
+/// Superseded stages are history: they cannot be edited, removed, assigned,
+/// claimed or superseded again (contract §1.7), and this is the one error every
+/// one of those verbs reports.
+pub(super) fn stage_superseded_error(stage_id: StageId, superseded_by: StageId) -> OlorError {
+    OlorError::invalid_transition(format!(
+        "stage {stage_id} was superseded by {superseded_by}"
+    ))
+    .with_detail("reason", json!(execution::REASON_STAGE_SUPERSEDED))
+    .with_detail("stage_id", json!(stage_id.to_string()))
+    .with_detail("superseded_by", json!(superseded_by.to_string()))
+}
+
+/// Stages of one task that already hold an accepted attempt.
+///
+/// Eligibility asks "is every predecessor in this set", so the set is derived
+/// once from the task's whole attempt history and then answered per stage.
+fn accepted_stage_ids(
+    attempts_by_stage: &HashMap<StageId, Vec<AttemptRecord>>,
+) -> HashSet<StageId> {
+    attempts_by_stage
+        .iter()
+        .filter(|(_, attempts)| attempts.iter().any(AttemptRecord::is_accepted))
+        .map(|(stage_id, _)| *stage_id)
+        .collect()
 }
 
 /// Authorization step of a stage definition/topology mutation: owner or editor.
@@ -676,13 +781,31 @@ fn require_owner(actor: &ActorMetadata, task: &TaskRecord) -> Result<(), OlorErr
     )
 }
 
-fn next_version(version: Version) -> Result<Version, OlorError> {
+/// Advance the *stage* version alone.
+///
+/// Used by the coordination verbs (assignment, supersession) that change how a
+/// stage is scheduled without touching its executable definition.
+pub(super) fn set_stage_version(
+    conn: &Connection,
+    db_path: &Path,
+    stage: StageId,
+    version: Version,
+) -> Result<(), OlorError> {
+    conn.execute(
+        SQL_UPDATE_STAGE_VERSION,
+        params![version.to_db(), stage.to_blob().to_vec()],
+    )
+    .map(|_| ())
+    .map_err(|error| super::conn::sql_failure(db_path, "advance a stage version", error))
+}
+
+pub(super) fn next_version(version: Version) -> Result<Version, OlorError> {
     version
         .checked_next()
         .map_err(|error| OlorError::internal(format!("stage version cannot advance: {error}")))
 }
 
-fn insert_stage(
+pub(super) fn insert_stage(
     conn: &Connection,
     db_path: &Path,
     record: &StageRecord,
@@ -773,7 +896,7 @@ fn dependent_stage_ids(
     Ok(ids)
 }
 
-fn predecessor_stage_ids(
+pub(super) fn predecessor_stage_ids(
     conn: &Connection,
     db_path: &Path,
     stage: StageId,

@@ -50,10 +50,12 @@
 //! memory, so listing N rows is never N+1 queries; `describe_task` issues four
 //! and `describe_stage` three.
 
+mod claim;
 mod codec;
 mod conn;
 mod dag;
 mod execution;
+mod review;
 mod schema;
 mod stage;
 mod task;

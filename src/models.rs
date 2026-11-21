@@ -576,11 +576,19 @@ pub struct StageDetail {
     pub dependencies: Vec<StageDependency>,
     /// Who may accept this stage right now: stage override, then the task's
     /// explicit default, then the owner (§11). Read-only convenience: it grants
-    /// no edit right and no acceptance exists yet.
+    /// no edit right.
     pub effective_approver: String,
+    pub task_status: TaskStatus,
+    pub state: StageExecutionState,
+    pub eligible: bool,
+    pub assignee: Option<String>,
+    pub superseded_by: Option<StageId>,
+    pub open_claim: Option<ClaimRecord>,
+    /// Ordered by `attempt_number` ascending.
+    pub attempts: Vec<AttemptRecord>,
 }
 
-/// One task with its graph, read from one SQLite snapshot.
+/// One task with its graph and execution summary, read from one SQLite snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDetail {
     pub task: TaskRecord,
@@ -588,6 +596,11 @@ pub struct TaskDetail {
     pub stages: Vec<StageRecord>,
     /// Ordered by `stage_id`, then `depends_on_stage_id`.
     pub dependencies: Vec<StageDependency>,
+    pub status: TaskStatus,
+    /// Canonical ascending list of currently eligible stage ids.
+    pub eligible_stage_ids: Vec<StageId>,
+    /// Execution summary for every stage, in the same order as `stages`.
+    pub stage_states: Vec<StageExecutionSummary>,
 }
 
 /// Validate an advisory actor name (task owner, editor, approver).

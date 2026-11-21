@@ -15,11 +15,6 @@
 //! Rows are decoded by [`super::codec`]; a stored value that contradicts the
 //! domain contract is `invalid_persisted_data`, never a panic.
 
-// Wave 2A/2B (claim, stage, task, dag and review slices) consume every helper
-// below. Until those slices land, the lib target has no caller for them and the
-// workspace is linted with `-D warnings`, so the allow is scoped to this module.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -34,17 +29,6 @@ use crate::models::{
 };
 use crate::time::{LeaseDuration, Timestamp};
 use crate::version::{Generation, Version};
-
-const ATTEMPT_COLUMNS: &str = "id, task_id, stage_id, attempt_number, claim_id, generation, \
-     executor_actor, executor_session, executor_harness, definition_revision, definition_title, \
-     definition_description, definition_required, started_at_ms, lifecycle, interruption_reason, \
-     interruption_note, interrupted_at_ms, interrupted_by_actor, interrupted_by_session, \
-     interrupted_by_harness, execution_outcome, outcome_reason, submitted_at_ms, review_state, \
-     review_reason, reviewed_at_ms, reviewed_by_actor, reviewed_by_session, reviewed_by_harness";
-
-const CLAIM_COLUMNS: &str = "id, task_id, stage_id, attempt_id, generation, holder_actor, \
-     holder_session, holder_harness, lease_ms, acquired_at_ms, renewed_at_ms, expires_at_ms, \
-     ended_at_ms, end_reason, ended_by_actor, ended_by_session, ended_by_harness";
 
 const SQL_TASK_CLOSURE: &str = "SELECT task_id, outcome, reason, closed_at_ms, closed_by_actor, \
      closed_by_session, closed_by_harness FROM task_closures WHERE task_id = ?1";

@@ -23,6 +23,11 @@
 //!   graph is always one valid DAG and a rejected edit changes nothing;
 //! * owner and editors may edit the graph; the effective approver may not
 //!   (holding an approval responsibility never grants edit authority);
+//! * Phase 3 freezes the edges of a task that is no longer open (`task_closed`)
+//!   and of a **dependent** stage that is running, awaiting review, accepted or
+//!   superseded: an edge is a property of the stage that waits, so a claimed
+//!   dependent stage may not gain or lose one, while its predecessor may be in
+//!   any state — a new stage waiting for an accepted one stays legal;
 //! * checks run receipt → authorization → version → domain, so a caller
 //!   without authority learns nothing about the current version, and no
 //!   failure writes a receipt.
@@ -33,9 +38,11 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::json;
 
+use super::execution as helpers;
 use super::{Database, Mutation, codec, stage, task};
 use crate::dag::{self, DagError};
 use crate::error::OlorError;
+use crate::execution;
 use crate::idempotency::IdempotencyKey;
 use crate::ids::{StageId, TaskId};
 use crate::models::{
@@ -103,12 +110,19 @@ impl Database {
             |conn, db_path, now| {
                 let (dependent, task) = load_stage_and_task(conn, db_path, request.stage_id)?;
                 stage::require_editor(&actor, &task)?;
+                let status = helpers::load_task_closure(conn, db_path, task.id)?;
+                execution::require_task_open(&task, &status)?;
                 task::require_expected_version(
                     TaskId::ENTITY,
                     task.id,
                     request.expected_task_version,
                     task.version,
                 )?;
+                // The dependent stage is the one being edited, so the execution
+                // guards apply to it alone: a *new* stage depending on an
+                // already accepted one stays legal, because the new stage is
+                // the editable side of the edge.
+                require_editable_dependent(conn, db_path, &dependent, now)?;
 
                 // Both endpoints must live in the task whose graph is edited.
                 // A global stage id that exists elsewhere is a different
@@ -186,15 +200,18 @@ impl Database {
             REMOVE_STAGE_DEPENDENCY_OPERATION,
             key.as_str(),
             &request_bytes,
-            |conn, db_path, _now| {
+            |conn, db_path, now| {
                 let (dependent, task) = load_stage_and_task(conn, db_path, request.stage_id)?;
                 stage::require_editor(&actor, &task)?;
+                let status = helpers::load_task_closure(conn, db_path, task.id)?;
+                execution::require_task_open(&task, &status)?;
                 task::require_expected_version(
                     TaskId::ENTITY,
                     task.id,
                     request.expected_task_version,
                     task.version,
                 )?;
+                require_editable_dependent(conn, db_path, &dependent, now)?;
 
                 // The DDL forbids a self-edge, so this exact request can never
                 // match a stored row: name the model rule instead of reporting
@@ -256,6 +273,23 @@ impl Database {
         value.replayed = replayed;
         Ok(value)
     }
+}
+
+/// Require the stage an edge is being attached to to be editable.
+///
+/// An edge is a property of the dependent stage, so the Phase 3 freeze applies
+/// to that side only: a claimed, superseded or accepted dependent stage may not
+/// gain or lose an edge, while its predecessor may be in any state.
+fn require_editable_dependent(
+    conn: &Connection,
+    db_path: &Path,
+    dependent: &StageRecord,
+    now: Timestamp,
+) -> Result<(), OlorError> {
+    let superseded_by = helpers::load_stage_supersession(conn, db_path, dependent.id)?;
+    let open_claim = helpers::load_open_claim_for_stage(conn, db_path, dependent.id, now)?;
+    let attempts = helpers::load_stage_attempts(conn, db_path, dependent.id)?;
+    execution::require_stage_editable(dependent.id, superseded_by, open_claim.as_ref(), &attempts)
 }
 
 fn canonical_edge_bytes(
