@@ -4,7 +4,7 @@ Durable, repository-aware execution state for coding agents. Olorin stores facts
 validates operations and reports state; it never runs agents, never chooses the
 next step, and never mutates state from a read.
 
-## Status: Phases 1–4 implemented (Foundation, Work Model, Execution Correctness, Durable Context)
+## Status: Phases 1–5 implemented (MVP complete)
 
 The Foundation milestone is implemented on top of the frozen contract in
 [`docs/implementation-contract.md`](docs/implementation-contract.md): shared
@@ -44,19 +44,24 @@ in `olor status` (`workflow.implemented = true`, real `summary` when registered
 and `summary = null` when storage is uninitialized or the repository is
 unregistered/ambiguous).
 
-Not implemented yet (deferred to Phase 5): dedicated property-based and
-fault-injection hardening suite, cross-platform state-directory support and
-packaging, state-machine reference guide, human-readable output, and license
-selection.
+Phase 5 completes MVP hardening and release readiness: exhaustive idempotency
+replay/conflict matrix across all 29 write operations, SQLite trigger-based
+transactional fault-injection and `v3 → v4` rollback verification, deterministic
+seeded DAG and multi-actor state-machine property tests, real-binary multi-repo
+and 8-process contention scenarios, cross-platform default state-path resolution
+(`src/paths.rs`), `[profile.release]` + `make release`/`make install` +
+multi-OS CI workflow (`.github/workflows/ci.yml`), and developer/operator
+documentation ([`docs/state-machine.md`](docs/state-machine.md),
+[`docs/cli-examples.md`](docs/cli-examples.md),
+[`docs/installation.md`](docs/installation.md)).
 
-All gates (`fmt`, `clippy` with warnings as errors, the full suite including
-multi-process claim/transfer races and real-binary CLI smoke tests across all
-15/15 MVP spec invariants) pass with **431 tests, 0 failed, 0 ignored**.
+All gates (`fmt`, `clippy` with warnings as errors, release build, and the full
+test suite covering all 15/15 MVP spec invariants) pass with **454 tests, 0
+failed, 0 ignored**. License selection remains pending (`publish = false`).
 
 ## Requirements
 
-* Linux (see [Limitations](#limitations)); Rust stable 1.100 (`rust-version` in
-  `Cargo.toml`).
+* Rust stable 1.100+ (`rust-version = "1.100"` in `Cargo.toml`, edition 2024).
 * `git` on `PATH`. SQLite is vendored through `rusqlite`'s `bundled` feature, so
   no system SQLite and no other runtime dependency is required.
 * A normal (non-root) user for the permission-sensitive tests: they fail loudly
@@ -66,9 +71,10 @@ multi-process claim/transfer races and real-binary CLI smoke tests across all
 
 ```sh
 make check      # cargo fmt --check, clippy -D warnings, cargo test
-cargo build
-./target/debug/olor --help
-./target/debug/olor --version
+make release    # cargo build --workspace --release
+make install    # cargo install --path . --locked
+./target/release/olor --help
+./target/release/olor --version
 ```
 
 ## Commands
@@ -203,17 +209,16 @@ conflict/ambiguous, `5` invalid transition (a valid command refused by ownership
 state), `6` storage or schema problem, `7` not implemented, `8` internal.
 
 `--path` defaults to the current directory. `--db-path` is an optional override
-for every storage command; without it the state database is
-`$XDG_STATE_HOME/olorin/olorin.sqlite3`, else
-`$HOME/.local/state/olorin/olorin.sqlite3`. An empty or relative
-`XDG_STATE_HOME` is ignored, and if neither variable names an absolute path the
-command fails with `usage` instead of guessing. `repo register`, `work create`,
-`task create`, `task editors set`, `task approver set`, `stage add`,
-`stage edit`, `stage approver set`, `stage remove`, `stage depends add` and
-`stage depends remove` are the write commands;
-none binds a worktree to a work item, and a work item never registers or infers
-a repository. `stage add` requires an explicit `--required` or `--optional`;
-omitting both is `usage`, never an implicit default.
+for every storage command; without it the state database defaults to
+`<state_root>/olorin/olorin.sqlite3` via `src/paths.rs` (`$XDG_STATE_HOME` else
+`$HOME/.local/state` on Linux/Unix, `$XDG_STATE_HOME` else
+`$HOME/Library/Application Support` on macOS, `%LOCALAPPDATA%` else `%APPDATA%`
+on Windows). Empty or relative environment variables are ignored, and if no
+absolute root is set the command fails with `usage` instead of guessing. Only
+explicit write verbs open storage read-write; registration never binds a
+worktree to a work item, and a work item never registers or infers a
+repository. `stage add` and `stage supersede` require an explicit `--required`
+or `--optional`; omitting both is `usage`, never an implicit default.
 
 ## Using it
 
@@ -224,7 +229,7 @@ $ olor worktree inspect --path ~/src/project
 
 # Status is read-only: a missing database is a reported state, not an error.
 $ olor status --path ~/src/project --db-path /tmp/state/olorin.sqlite3
-{"schema_version":1,"ok":true,"command":"status","result":{"git":{…},"context":{"state":"unavailable","reason":"storage_not_initialized"},"storage":{"state":"not_initialized","db_path":"/tmp/state/olorin.sqlite3"},"workflow":{"implemented":false}}}
+{"schema_version":1,"ok":true,"command":"status","result":{"git":{…},"context":{"state":"unavailable","reason":"storage_not_initialized"},"storage":{"state":"not_initialized","db_path":"/tmp/state/olorin.sqlite3"},"workflow":{"implemented":true,"summary":null}}}
 # exit 0, and /tmp/state/olorin.sqlite3 was not created
 
 # Other read commands refuse a missing database instead of creating it.
@@ -232,7 +237,7 @@ $ olor repo list --db-path /tmp/state/olorin.sqlite3
 {"schema_version":1,"ok":false,"command":"repo.list","error":{"code":"storage","message":"database does not exist; no read command creates it","details":{"db_path":"/tmp/state/olorin.sqlite3","reason":"missing"},"next_actions":[{"code":"write-path","hint":"run `olor repo register --path <PATH>` to create and migrate the database"}]}}
 # exit 6
 
-# The only command that creates/migrates storage, with an explicit key.
+# Explicit write commands create and migrate storage (starting here with `repo register`).
 $ olor repo register --idempotency-key setup-1 --actor me --path ~/src/project \
     --db-path /tmp/state/olorin.sqlite3
 {"schema_version":1,"ok":true,"command":"repo.register","result":{"repository":{"id":"repo_01a1eca4-6d97-723b-9de1-32280a55933d","canonical_git_common_dir":"/home/me/src/project/.git","created_at_ms":1794971561367},"worktrees":[{"id":"wt_01a1eca4-6d97-723b-9de1-3229f7a1720d","repository_id":"repo_01a1eca4-6d97-723b-9de1-32280a55933d","canonical_path":"/home/me/src/project","git_dir":"/home/me/src/project/.git","linked":false,"branch":"main","head_commit":"0632736911c36b9b273800c0f29690e90b096169","registered_at_ms":1794971561367}]}}
@@ -371,11 +376,11 @@ are ordered by `created_at_ms` then id, and its dependency edges by both stage
 ids (`stage show` lists every edge incident to the stage in that same order).
 The pure graph validator orders ready stages by canonical stage id, so a
 `dependency_cycle` witness is the same loop for the same stored graph. An
-existing v1 database is migrated to v2
-by the first write command, additively: every v1 row and idempotency receipt
-stays exactly as it was, and a v1 `repo register` receipt still replays byte for
-byte. Reads never migrate: a v0/v1 database is `migration_required` and a v3+
-database is `schema_too_new` (both exit 6).
+existing v1, v2 or v3 database is migrated to v4 by the first write command,
+additively and inside one `BEGIN IMMEDIATE` transaction: every prior row and
+idempotency receipt stays intact and replays byte for byte. Reads never migrate:
+a v0–v3 database is `migration_required` and a v5+ database is `schema_too_new`
+(both exit 6).
 
 A linked worktree (`git worktree add`) is a separate worktree row with
 `linked: true` and the same `git_common_dir` identity as its main checkout. A
@@ -402,6 +407,9 @@ pretending the database is absent or empty.
 
 | Document | Purpose |
 |---|---|
+| [`docs/installation.md`](docs/installation.md) | installation, cross-platform state paths, schema upgrades, troubleshooting |
+| [`docs/cli-examples.md`](docs/cli-examples.md) | copy-pasteable CLI workflows verified against the binary |
+| [`docs/state-machine.md`](docs/state-machine.md) | execution state machine, versions, leases/fencing, roles, error codes |
 | [`docs/spec/olorin.md`](docs/spec/olorin.md) | product specification (authoritative) |
 | [`docs/architecture.md`](docs/architecture.md) | architecture decisions and rationale |
 | [`docs/implementation-contract.md`](docs/implementation-contract.md) | frozen Foundation contract: types, schema v1, signatures, errors, CLI |
@@ -413,8 +421,10 @@ pretending the database is absent or empty.
 
 ## Limitations
 
-* **Linux only** for this milestone. macOS and Windows state-directory rules and
-  packaging are deferred; only `XDG_STATE_HOME`/`HOME` are honoured.
+* **Cross-platform paths implemented; local verification is Linux.** Default
+  state directories for Linux, macOS and Windows are implemented and unit-tested
+  in [`src/paths.rs`](src/paths.rs) and wired into `.github/workflows/ci.yml`,
+  while local end-to-end verification in this environment runs on Linux.
 * **`git` must be installed.** Discovery has no fallback: a missing binary is a
   `storage` error (`reason: git_unavailable`), never "not a Git repository".
   Git subprocesses have no timeout.
@@ -429,14 +439,11 @@ pretending the database is absent or empty.
 * **Remote URLs can contain sensitive path components.** Userinfo and URL
   query/fragment are stripped, but a URL such as `file:///srv/secret-project`
   keeps its path, so treat registry output as potentially sensitive.
-* **Single local store, Phase 5 hardening not yet complete.** SQLite
-  `BEGIN IMMEDIATE` transactions and partial unique indexes enforce
-  multi-process exclusive claim, fencing, review, closure, findings, evidence,
-  external references, explicit worktree binding, and read-only repo-aware
-  status on a single local database file. Dedicated property-based /
-  fault-injection hardening, cross-platform packaging, and final release docs
-  arrive in Phase 5. Registry records remain insert-only, and work items remain
-  create-only.
+* **Single local store.** SQLite `BEGIN IMMEDIATE` transactions, WAL mode, and
+  partial unique indexes enforce multi-process exclusive claim, fencing, review,
+  closure, findings, evidence, external references, explicit worktree binding,
+  and read-only repo-aware status on a single local database file. Registry
+  records remain insert-only, and work items remain create-only.
 * **Role metadata is advisory, not access control.** The owner, editor and
   approver names are recorded responsibilities supplied by the caller. There is
   no authentication, no account management, no ownership transfer and no

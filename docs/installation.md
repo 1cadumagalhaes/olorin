@@ -1,0 +1,244 @@
+# Installing and operating Olorin
+
+Olorin is a single static-ish Rust binary, `olor`, backed by one SQLite file. It
+has no daemon, no network access and no service to configure: installing it means
+putting the binary on `PATH` and letting it create its own state database.
+
+---
+
+## Prerequisites
+
+| Requirement | Detail |
+|---|---|
+| Rust toolchain | `rust-version = "1.100"` in `Cargo.toml` (edition 2024). A 1.100-or-newer stable toolchain is required. |
+| `git` on `PATH` | Discovery shells out to `git`; there is no fallback. A missing binary is a `storage` error (`details.reason = "git_unavailable"`), never "not a Git repository". |
+| SQLite | Vendored through `rusqlite`'s `bundled` feature. No system SQLite, no `libsqlite3`, no other runtime dependency. |
+| A normal user account | Not for the tool, but for the test suite: permission-sensitive tests fail loudly rather than passing vacuously when run as root. |
+
+Nothing else is needed at runtime — no Python, no Node, no `jq` (the docs use it
+only to read ids out of JSON by hand).
+
+---
+
+## Building from source
+
+```sh
+git clone <repository> olorin
+cd olorin
+
+# Debug build + the binary under test.
+cargo build
+./target/debug/olor --help
+./target/debug/olor --version
+
+# Optimised binary at target/release/olor.
+cargo build --release
+
+# The Makefile wraps the same commands.
+make build      # cargo build --workspace
+make release    # cargo build --workspace --release
+make install    # cargo install --path . --locked
+make check      # fmt --check + clippy -D warnings + the whole test suite
+```
+
+Install into `~/.cargo/bin` (or `$CARGO_HOME/bin`) either through the Makefile or
+directly:
+
+```sh
+make install
+# equivalent to
+cargo install --path . --locked
+
+which olor
+olor --version
+```
+
+To stage the binary somewhere else without installing:
+
+```sh
+cargo build --release
+install -Dm755 target/release/olor ~/.local/bin/olor
+```
+
+The package also exposes a library target (`olorin`), but only the `olor` binary
+is the supported interface.
+
+---
+
+## The state database
+
+### Default location
+
+The database always lives at `<state_root>/olorin/olorin.sqlite3`, where
+`<state_root>` is resolved per platform:
+
+| Platform | First choice | Fallback |
+|---|---|---|
+| Linux / other Unix | `$XDG_STATE_HOME` | `$HOME/.local/state` |
+| macOS | `$XDG_STATE_HOME` | `$HOME/Library/Application Support` |
+| Windows | `%LOCALAPPDATA%` | `%APPDATA%` |
+
+Examples:
+
+```text
+Linux:    /home/alice/.local/state/olorin/olorin.sqlite3
+macOS:    /Users/alice/Library/Application Support/olorin/olorin.sqlite3
+Windows:  C:\Users\alice\AppData\Local\olorin\olorin.sqlite3
+```
+
+Resolution rules, in order:
+
+1. An explicit `--db-path <PATH>` always wins and is used unchanged.
+2. Otherwise the first **absolute, non-empty** value from the table above is used.
+3. An empty or *relative* environment value is ignored, never honoured — a
+   relative `XDG_STATE_HOME=state` silently falls through to `$HOME`, exactly as
+   if it were unset.
+4. When no absolute root can be resolved at all, the command fails with
+   `usage` / exit 2 and a `pass-db-path` next action instead of writing into the
+   current directory.
+
+The platform table above is what the resolver in `src/paths.rs` implements. The
+project's stated support level for this milestone is Linux (see the README's
+limitations); treat the macOS and Windows paths as implemented but not part of
+the validated release surface.
+
+Always pin the path explicitly in scripts and CI so an ambient environment can
+never redirect state:
+
+```sh
+olor --db-path /srv/olorin/state.sqlite3 status
+OLORIN_DB=/srv/olorin/state.sqlite3
+olor repo register --db-path "$OLORIN_DB" --idempotency-key ci-1 --actor ci
+```
+
+### Who creates it
+
+Only explicit write commands (`olor repo register`, `olor work create`, and the
+other write verbs) open the database read-write, creating the directory, the
+file, and the schema if missing (after pre-DB input validation succeeds). Every
+read command other than `olor status` refuses a missing file with `storage` /
+exit 6 (`details.reason = "missing"`) instead of creating anything; `olor
+status` reports `storage.state = "not_initialized"` with exit 0.
+
+Reads may still touch `-wal` / `-shm` sidecars: those are SQLite coordination
+files, not permission to change schema or domain rows. Reads never use
+`immutable=1`, so a reader that cannot read its WAL reports `storage` / exit 6
+rather than pretending the database is empty.
+
+A single database file can hold any number of repositories and worktrees, and it
+is safe to point several processes at it: writers run inside transactions with a
+bounded 5000 ms `busy_timeout`, and SQLite runs in WAL mode. Losing that race is
+still a clean domain error, never a raw lock failure.
+
+---
+
+## Schema versions and safe upgrades
+
+There are two independent version numbers:
+
+| Version | Where | Current value |
+|---|---|---|
+| Storage schema | `PRAGMA user_version` in the SQLite file | **4** |
+| JSON envelope | `schema_version` in every response | **1** |
+
+Schema v1 → v2 → v3 → v4 are strictly **additive**: later versions add tables
+and indexes and never `ALTER` or rewrite an earlier object.
+
+### Migration happens on the first write
+
+Opening a database for writing (`repo register`, or any write verb) compares the
+stored version with the binary's:
+
+* equal → the schema is verified as present and the command proceeds;
+* older (v0/v1/v2/v3) → the missing steps are applied and `user_version` is set
+  to 4, all inside **one `BEGIN IMMEDIATE` transaction**. A second process that
+  queues behind it observes the finished schema and takes the no-op path, so
+  concurrent first-time initialisation cannot replay DDL;
+* newer than the binary → refused with `schema_too_new` / exit 6.
+
+A file that declares an older schema is never migrated by a read. Every read —
+including `olor status` — fails with `migration_required` / exit 6 and leaves
+`PRAGMA user_version` exactly as it was; the error carries the `write-path` next
+action that says which kind of command will migrate it. (`status` is only able to
+report `storage.state = "not_initialized"` when the file is *absent*; a present
+file with an older schema is an error, not a reported state.)
+
+```json
+{
+  "code": "migration_required",
+  "message": "database schema is older than this binary; only an explicit write path migrates it",
+  "details": {"db_path": "…", "found_version": 3, "required_version": 4},
+  "next_actions": [
+    {"code": "write-path", "hint": "run an explicit write command (for example `olor repo register`) to migrate"}
+  ]
+}
+```
+
+### Upgrading in practice
+
+Because the migration is in-place and atomic, the operative advice is the
+ordinary one:
+
+```sh
+# Stop writers, then take a copy before changing the binary.
+sqlite3 "$OLORIN_DB" ".backup '/backup/olorin-$(date +%F).sqlite3'"   # optional
+olor repo register --db-path "$OLORIN_DB" --idempotency-key upgrade-1 --actor ops
+```
+
+Notes:
+
+* The migration is not reversible. Keep a copy if you may need to downgrade —
+  an older binary against a v4 file returns `schema_too_new`.
+* A database whose objects are not Olorin's own is refused, not adopted
+  (`storage` / exit 6). An incomplete or hand-edited v4 file reports
+  `schema_incomplete` naming the missing table.
+* A stored version this binary has no migration path for reports
+  `unsupported_version`.
+
+---
+
+## Troubleshooting
+
+| Symptom | Meaning | Fix |
+|---|---|---|
+| `{"code":"storage","details":{"reason":"missing"}}`, exit 6 | A read ran against a database file that does not exist. Reads never create it. | Run `olor repo register --db-path … --idempotency-key … --actor …` first. |
+| `status` shows `"storage":{"state":"not_initialized"}` | Nothing has been registered yet. Not an error: exit 0. | Same as above when you are ready to persist state. |
+| `migration_required`, exit 6 | The file holds an older schema and the command was a read. | Run any write verb; it migrates atomically. |
+| `schema_too_new`, exit 6 | The file was written by a newer Olorin. | Upgrade the binary, or use a different `--db-path`. |
+| `schema_incomplete`, exit 6 | A v4 file is missing a table (damaged or partially restored). | Restore the file from backup, or move it aside and register again. |
+| `conflict` / `idempotency_conflict`, exit 4 | The same `--idempotency-key` was reused with different request bytes or a different command. | Retry the new intent with a fresh key. Replaying the *same* request is not an error. |
+| `conflict` / `stale_version`, exit 4 | `--expected-version`, `--expected-task-version` or `--expected-stage-version` is out of date. | Re-read the entity (`task show`, `stage show`, `finding show`) and retry with `details.current_version`. |
+| `conflict` / `claim_fenced`, exit 4 | The `(claim_id, generation)` pair is no longer the stage's current claim — you were recovered, transferred or superseded. | Stop working: re-read the stage, and only reclaim if it is eligible again. |
+| `conflict` / `stage_claim_stale`, exit 4 | You tried to claim a stage whose previous lease expired but whose claim is still open. | The owner/editor must `stage recover` (or `release`/`transfer`) first. |
+| A lease looks expired but nothing happened | Correct behaviour. Expiry changes the reported state (`stale`) and nothing else. | `stage recover` (owner/editor), `stage release`, or `stage transfer`. |
+| `status` reports `context.state = "unregistered"` | Git facts were found but this path is not in the registry. | `olor repo register --path <PATH>`. |
+| `status` reports `context.state = "needs_selection"` | More than one plausible registry match; Olorin refuses to guess. | Choose the repository/worktree explicitly (`olor repo show <REPO_ID>`). |
+| A linked worktree is not associated with a work item | Registration never binds; binding is always explicit. | `olor worktree bind <WORKTREE_ID> --work <WORK_ITEM_ID> --idempotency-key … --actor …`. |
+| `details.reason = "git_unavailable"` | `git` is not on `PATH` for the process. | Install Git or fix `PATH`. |
+| `details.reason = "not_a_git_repository"` | The path is not inside a Git working tree. | Point `--path` at the checkout. |
+| Two repositories appear as one | Repository identity is the canonical `git_common_dir`, not the path or the remote URL. | That is by design; a linked worktree is a second worktree of the same repository. |
+
+Handy diagnostics, all read-only:
+
+```sh
+olor --version
+olor status --path .
+olor repo inspect --path .
+olor worktree inspect --path .
+olor repo list
+```
+
+---
+
+## Packaging and license status
+
+* The crate is marked `publish = false` in `Cargo.toml`, so it is not published
+  to crates.io. Distribution is from source (`cargo build --release`,
+  `cargo install --path .`) or from a prebuilt `olor` binary.
+* **No license has been selected yet.** There is no `LICENSE` file in the
+  repository and no `license` field in `Cargo.toml`; the architecture notes
+  record the selection as pending. Do not assume any particular license, and do
+  not redistribute the binary until that decision is made and recorded.
+* The only build-time profile of note is `[profile.release]`
+  (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), which keeps the
+  release binary small and self-contained.
