@@ -185,7 +185,7 @@ Before adding anything beyond the above, compare the interaction cost and failur
 - Physical table layout, stage definition snapshot strategy, migration implementation, and DB location conventions per OS.
 - Practical defaults for lease duration, inline evidence limits, and idempotency-record retention.
 - Whether exceptional transition overrides merit an MVP command; hard invariants must remain non-overridable.
-- Final license selection: **AGPL-3.0-only is the proposed copyleft choice**, not yet treated as formally selected.
+- Final license selection: **AGPL-3.0-or-later** (formally selected; declared in `Cargo.toml` and `LICENSE`).
 - Evidence authenticity attestation is **not** part of the MVP; evidence references and descriptions do not imply that Olorin has verified external contents.
 
 These must not be allowed to silently expand the product into a policy engine, project tracker, memory system, or harness runtime.

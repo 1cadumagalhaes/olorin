@@ -8,6 +8,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "AGPL-3.0-or-later"
 description = "Durable, repository-aware execution-state tool for coding agents"
 
 [lib]

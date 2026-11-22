@@ -230,15 +230,14 @@ olor repo list
 
 ---
 
-## Packaging and license status
+## Packaging and license
 
 * The crate is marked `publish = false` in `Cargo.toml`, so it is not published
-  to crates.io. Distribution is from source (`cargo build --release`,
+  to crates.io yet. Distribution is from source (`cargo build --release`,
   `cargo install --path .`) or from a prebuilt `olor` binary.
-* **No license has been selected yet.** There is no `LICENSE` file in the
-  repository and no `license` field in `Cargo.toml`; the architecture notes
-  record the selection as pending. Do not assume any particular license, and do
-  not redistribute the binary until that decision is made and recorded.
+* Olorin is licensed under the **GNU Affero General Public License v3.0 or
+  later** (`AGPL-3.0-or-later`), declared in `Cargo.toml` and included verbatim
+  in `LICENSE`.
 * The only build-time profile of note is `[profile.release]`
   (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), which keeps the
   release binary small and self-contained.

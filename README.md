@@ -57,7 +57,8 @@ documentation ([`docs/state-machine.md`](docs/state-machine.md),
 
 All gates (`fmt`, `clippy` with warnings as errors, release build, and the full
 test suite covering all 15/15 MVP spec invariants) pass with **456 tests, 0
-failed, 0 ignored**. License selection remains pending (`publish = false`).
+failed, 0 ignored**. Licensed under `AGPL-3.0-or-later` (`Cargo.toml` keeps
+`publish = false`).
 
 ## Requirements
 
@@ -454,5 +455,6 @@ pretending the database is absent or empty.
 
 ## License
 
-Not selected yet. Nothing in this repository is distributed under a license
-until one is chosen; `Cargo.toml` keeps `publish = false`.
+Licensed under the **GNU Affero General Public License v3.0 or later**
+([`AGPL-3.0-or-later`](LICENSE)). See [`LICENSE`](LICENSE) for the full text.
+`Cargo.toml` keeps `publish = false` for now.
