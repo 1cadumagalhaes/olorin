@@ -11,6 +11,9 @@
 //! Lane-owned, replaced by one parallel lane each: `storage` (storage lane),
 //! `discovery` (discovery lane), `status` + `cli` (CLI/status lane). Lanes never
 //! edit shared files; they report contract gaps to the integrator instead.
+//!
+//! `telemetry` is a small integrator-owned shared module: local-only invocation
+//! logging, never a source of truth and never able to fail a command.
 
 #![deny(missing_debug_implementations)]
 
@@ -27,6 +30,7 @@ pub mod paths;
 pub mod roles;
 pub mod status;
 pub mod storage;
+pub mod telemetry;
 pub mod time;
 pub mod version;
 

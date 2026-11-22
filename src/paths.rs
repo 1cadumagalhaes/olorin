@@ -9,6 +9,10 @@
 //! * Empty or relative environment values are ignored, never honoured.
 //! * When no absolute environment root is set, Olorin fails with a structured
 //!   `usage` error instead of guessing or writing into the current directory.
+//! * The invocation telemetry log lives at
+//!   `<state_root>/olorin-telemetry/events.jsonl`, deliberately beside the
+//!   SQLite directory: read commands promise to create nothing under
+//!   `<state_root>/olorin/`, so telemetry can never share that directory.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -19,6 +23,12 @@ use crate::error::OlorError;
 pub const STATE_DIR_NAME: &str = "olorin";
 /// Default database file name inside [`STATE_DIR_NAME`].
 pub const DATABASE_FILE_NAME: &str = "olorin.sqlite3";
+/// Directory created under the platform state root for invocation telemetry.
+pub const TELEMETRY_DIR_NAME: &str = "olorin-telemetry";
+/// Telemetry log file name inside [`TELEMETRY_DIR_NAME`].
+pub const TELEMETRY_FILE_NAME: &str = "events.jsonl";
+/// Environment variable that overrides the telemetry log path outright.
+pub const TELEMETRY_LOG_ENV: &str = "OLOR_TELEMETRY_LOG";
 
 /// Target OS family for default state-directory resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,24 +74,7 @@ pub fn resolve_db_path_for(
         return Ok(path.to_path_buf());
     }
 
-    let state_root = match platform {
-        Platform::Linux => {
-            absolute_env_path(platform, &mut env_var, "XDG_STATE_HOME").or_else(|| {
-                absolute_env_path(platform, &mut env_var, "HOME")
-                    .map(|home| home.join(".local").join("state"))
-            })
-        }
-        Platform::MacOs => {
-            absolute_env_path(platform, &mut env_var, "XDG_STATE_HOME").or_else(|| {
-                absolute_env_path(platform, &mut env_var, "HOME")
-                    .map(|home| home.join("Library").join("Application Support"))
-            })
-        }
-        Platform::Windows => absolute_env_path(platform, &mut env_var, "LOCALAPPDATA")
-            .or_else(|| absolute_env_path(platform, &mut env_var, "APPDATA")),
-    };
-
-    match state_root {
+    match state_root_for(platform, &mut env_var) {
         Some(root) => Ok(root.join(STATE_DIR_NAME).join(DATABASE_FILE_NAME)),
         None => {
             let vars = match platform {
@@ -96,6 +89,55 @@ pub fn resolve_db_path_for(
                 "pass --db-path <PATH> to choose the database location explicitly",
             ))
         }
+    }
+}
+
+/// Resolve the invocation telemetry log path for the current platform and
+/// process environment.
+///
+/// `None` means telemetry cannot be written anywhere sane; the caller skips
+/// logging silently instead of failing the command.
+pub fn resolve_telemetry_log_path() -> Option<PathBuf> {
+    resolve_telemetry_log_path_for(Platform::current(), |name| std::env::var_os(name))
+}
+
+/// Pure, testable telemetry path resolution for any [`Platform`] and
+/// environment lookup.
+///
+/// `OLOR_TELEMETRY_LOG` wins when it is set to a non-empty value; otherwise the
+/// log is `<state_root>/olorin-telemetry/events.jsonl` under the same
+/// cross-platform state root the database uses.
+pub fn resolve_telemetry_log_path_for(
+    platform: Platform,
+    mut env_var: impl FnMut(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = env_var(TELEMETRY_LOG_ENV)
+        && !explicit.is_empty()
+        && explicit.to_str().is_none_or(|text| !text.trim().is_empty())
+    {
+        return Some(PathBuf::from(explicit));
+    }
+
+    state_root_for(platform, &mut env_var)
+        .map(|root| root.join(TELEMETRY_DIR_NAME).join(TELEMETRY_FILE_NAME))
+}
+
+/// Absolute state root of the platform, before any Olorin subdirectory.
+fn state_root_for(
+    platform: Platform,
+    env_var: &mut impl FnMut(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    match platform {
+        Platform::Linux => absolute_env_path(platform, env_var, "XDG_STATE_HOME").or_else(|| {
+            absolute_env_path(platform, env_var, "HOME")
+                .map(|home| home.join(".local").join("state"))
+        }),
+        Platform::MacOs => absolute_env_path(platform, env_var, "XDG_STATE_HOME").or_else(|| {
+            absolute_env_path(platform, env_var, "HOME")
+                .map(|home| home.join("Library").join("Application Support"))
+        }),
+        Platform::Windows => absolute_env_path(platform, env_var, "LOCALAPPDATA")
+            .or_else(|| absolute_env_path(platform, env_var, "APPDATA")),
     }
 }
 
@@ -327,5 +369,148 @@ mod tests {
         })
         .expect_err("relative non-UTF-8 path must be ignored");
         assert_eq!(rejected.code(), ErrorCode::Usage);
+    }
+
+    #[test]
+    fn linux_telemetry_log_sits_beside_the_state_directory() {
+        let xdg = resolve_telemetry_log_path_for(
+            Platform::Linux,
+            env_map(&[("XDG_STATE_HOME", "/var/state"), ("HOME", "/home/alice")]),
+        )
+        .expect("xdg telemetry path");
+        assert_eq!(
+            xdg,
+            PathBuf::from("/var/state/olorin-telemetry/events.jsonl")
+        );
+        assert_ne!(
+            xdg,
+            PathBuf::from("/var/state/olorin/olorin-telemetry/events.jsonl"),
+            "telemetry must never live inside the SQLite state directory"
+        );
+
+        let fallback =
+            resolve_telemetry_log_path_for(Platform::Linux, env_map(&[("HOME", "/home/alice")]))
+                .expect("home fallback");
+        assert_eq!(
+            fallback,
+            PathBuf::from("/home/alice/.local/state/olorin-telemetry/events.jsonl")
+        );
+
+        assert_eq!(
+            resolve_telemetry_log_path_for(
+                Platform::Linux,
+                env_map(&[("XDG_STATE_HOME", "relative/state"), ("HOME", "relative")]),
+            ),
+            None,
+            "relative environment roots must be ignored, never guessed"
+        );
+        assert_eq!(
+            resolve_telemetry_log_path_for(Platform::Linux, env_map(&[])),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_telemetry_log_uses_xdg_then_application_support() {
+        let xdg = resolve_telemetry_log_path_for(
+            Platform::MacOs,
+            env_map(&[("XDG_STATE_HOME", "/opt/state"), ("HOME", "/Users/alice")]),
+        )
+        .expect("xdg on macos");
+        assert_eq!(
+            xdg,
+            PathBuf::from("/opt/state/olorin-telemetry/events.jsonl")
+        );
+
+        let app_support =
+            resolve_telemetry_log_path_for(Platform::MacOs, env_map(&[("HOME", "/Users/alice")]))
+                .expect("macOS Application Support");
+        assert_eq!(
+            app_support,
+            PathBuf::from("/Users/alice/Library/Application Support/olorin-telemetry/events.jsonl")
+        );
+
+        assert_eq!(
+            resolve_telemetry_log_path_for(Platform::MacOs, env_map(&[])),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_telemetry_log_prefers_localappdata_then_appdata() {
+        let local = resolve_telemetry_log_path_for(
+            Platform::Windows,
+            env_map(&[
+                ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"),
+                ("APPDATA", r"C:\Users\alice\AppData\Roaming"),
+            ]),
+        )
+        .expect("LOCALAPPDATA");
+        assert_eq!(
+            local,
+            PathBuf::from(r"C:\Users\alice\AppData\Local")
+                .join("olorin-telemetry")
+                .join("events.jsonl")
+        );
+
+        let roaming = resolve_telemetry_log_path_for(
+            Platform::Windows,
+            env_map(&[
+                ("LOCALAPPDATA", r"relative\path"),
+                ("APPDATA", r"C:\Users\alice\AppData\Roaming"),
+            ]),
+        )
+        .expect("APPDATA fallback");
+        assert_eq!(
+            roaming,
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming")
+                .join("olorin-telemetry")
+                .join("events.jsonl")
+        );
+
+        assert_eq!(
+            resolve_telemetry_log_path_for(
+                Platform::Windows,
+                env_map(&[("LOCALAPPDATA", ""), ("APPDATA", "relative")]),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn telemetry_log_env_override_wins_on_every_platform() {
+        let explicit = PathBuf::from("/tmp/custom/olorin-events.jsonl");
+        for platform in [Platform::Linux, Platform::MacOs, Platform::Windows] {
+            let resolved = resolve_telemetry_log_path_for(
+                platform,
+                env_map(&[
+                    (TELEMETRY_LOG_ENV, "/tmp/custom/olorin-events.jsonl"),
+                    ("XDG_STATE_HOME", "/var/state"),
+                    ("HOME", "/home/alice"),
+                    ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"),
+                ]),
+            );
+            assert_eq!(resolved, Some(explicit.clone()));
+        }
+
+        let empty_override = resolve_telemetry_log_path_for(
+            Platform::Linux,
+            env_map(&[(TELEMETRY_LOG_ENV, ""), ("XDG_STATE_HOME", "")]),
+        );
+        assert_eq!(empty_override, None, "an empty override falls through");
+
+        for blank in ["", "   \t "] {
+            let empty_override_with_root = resolve_telemetry_log_path_for(
+                Platform::Linux,
+                env_map(&[(TELEMETRY_LOG_ENV, blank), ("HOME", "/home/alice")]),
+            );
+            assert_eq!(
+                empty_override_with_root,
+                Some(PathBuf::from(
+                    "/home/alice/.local/state/olorin-telemetry/events.jsonl"
+                )),
+                "blank override {blank:?} falls through"
+            );
+        }
     }
 }

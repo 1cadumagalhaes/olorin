@@ -151,13 +151,14 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
 
 use crate::discovery;
-use crate::error::OlorError;
+use crate::error::{ErrorCode, OlorError};
 use crate::idempotency::IdempotencyKey;
 use crate::ids::{
     AttemptId, ClaimId, FindingId, RepositoryId, StageId, TaskId, WorkItemId, WorktreeId,
@@ -180,6 +181,7 @@ use crate::models::{
 use crate::output::{ErrorDocument, SuccessDocument, render};
 use crate::status;
 use crate::storage::Database;
+use crate::telemetry::{self, TelemetryEvent, TelemetryKind};
 use crate::time::LeaseDuration;
 use crate::version::{Generation, Version};
 
@@ -1342,16 +1344,278 @@ pub enum WorktreeCommand {
 }
 
 /// Parse arguments, dispatch, emit exactly one JSON document, return the exit code.
+///
+/// Every outcome — success, domain error, help, version and parse error — also
+/// appends one best-effort telemetry event. Telemetry never changes the
+/// document, the streams or the exit code; a log it cannot write is skipped.
 pub fn run(args: Vec<OsString>) -> ExitCode {
-    let cli = match Cli::try_parse_from(args) {
+    let started = Instant::now();
+    let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
-        Err(error) => return emit_parse_failure(&error),
+        Err(error) => {
+            let hint = telemetry::argv_hint(args.iter().skip(1).map(|arg| arg.to_string_lossy()));
+            return emit_parse_failure(&error, started, hint);
+        }
     };
 
     let command_id = command_id(&cli.command);
+    let attribution = owned_attribution(&cli.command);
     match dispatch(cli) {
-        Ok(exit_code) => exit_code,
-        Err(error) => emit_error(Some(command_id), &error),
+        Ok(exit_code) => {
+            let recorded_exit = exit_code_number(exit_code);
+            let mut event =
+                TelemetryEvent::new(TelemetryKind::Command, telemetry::elapsed_ms(started));
+            event.command = Some(command_id);
+            event.ok = recorded_exit == 0;
+            event.exit_code = recorded_exit;
+            if recorded_exit != 0 {
+                // The only non-zero `Ok` is the envelope-render fallback inside
+                // `emit_success`, and that failure is always `internal`.
+                event.error_code = Some(ErrorCode::Internal.as_str());
+            }
+            event.actor = attribution.0.as_deref();
+            event.session = attribution.1.as_deref();
+            event.harness = attribution.2.as_deref();
+            telemetry::record(&event);
+            exit_code
+        }
+        Err(error) => {
+            let (exit_code, render_failed) = emit_error(Some(command_id), &error);
+            let mut event =
+                TelemetryEvent::new(TelemetryKind::Command, telemetry::elapsed_ms(started));
+            event.command = Some(command_id);
+            event.ok = false;
+            if render_failed {
+                event.exit_code = ErrorCode::Internal.exit_code();
+                event.error_code = Some(ErrorCode::Internal.as_str());
+            } else {
+                event.exit_code = error.exit_code();
+                event.error_code = Some(error.code().as_str());
+                event.error_reason = error_reason(&error);
+            }
+            event.actor = attribution.0.as_deref();
+            event.session = attribution.1.as_deref();
+            event.harness = attribution.2.as_deref();
+            telemetry::record(&event);
+            exit_code
+        }
+    }
+}
+
+/// Owned copy of [`command_attribution`], so the parsed command can be moved
+/// into [`dispatch`] while telemetry still records who acted.
+fn owned_attribution(command: &Command) -> (Option<String>, Option<String>, Option<String>) {
+    let (actor, session, harness) = command_attribution(command);
+    (
+        actor.map(str::to_owned),
+        session.map(str::to_owned),
+        harness.map(str::to_owned),
+    )
+}
+
+/// Numeric value of the exit code `dispatch` already produced, for telemetry.
+///
+/// A successful command reports `0`. The single way `Ok` can be non-zero is the
+/// render fallback in [`emit_success`], whose `ExitCode` carries no readable
+/// number; that failure is an `internal` one, so that is what gets recorded.
+fn exit_code_number(exit_code: ExitCode) -> u8 {
+    if exit_code == ExitCode::SUCCESS {
+        0
+    } else {
+        ErrorCode::Internal.exit_code()
+    }
+}
+
+/// Stable `error.details.reason` token of a failure, never the message.
+fn error_reason(error: &OlorError) -> Option<&str> {
+    error
+        .details()
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+}
+
+/// Advisory `(actor, session, harness)` of a parsed command.
+///
+/// Only the flags the parsed verb actually carries are reported: read verbs
+/// carry none, several write verbs carry `--actor` alone, and the remaining
+/// write verbs carry the full trio.
+fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option<&str>) {
+    match command {
+        Command::Status { .. } => (None, None, None),
+        Command::Repo { command } => match command {
+            RepoCommand::Register {
+                actor,
+                session,
+                harness,
+                ..
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            RepoCommand::List | RepoCommand::Show { .. } | RepoCommand::Inspect { .. } => {
+                (None, None, None)
+            }
+        },
+        Command::Worktree { command } => match command {
+            WorktreeCommand::Inspect { .. } => (None, None, None),
+            WorktreeCommand::Bind {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | WorktreeCommand::Unbind {
+                actor,
+                session,
+                harness,
+                ..
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+        },
+        Command::Work { command } => match command {
+            WorkCommand::Create {
+                actor,
+                session,
+                harness,
+                ..
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            WorkCommand::List { .. } | WorkCommand::Show { .. } => (None, None, None),
+        },
+        Command::Task { command } => match command {
+            TaskCommand::Create {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | TaskCommand::Complete {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | TaskCommand::Fail {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | TaskCommand::Cancel {
+                actor,
+                session,
+                harness,
+                ..
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            TaskCommand::Editors {
+                command: TaskEditorsCommand::Set { actor, .. },
+            }
+            | TaskCommand::Approver {
+                command: TaskApproverCommand::Set { actor, .. },
+            } => (Some(actor.as_str()), None, None),
+            TaskCommand::Show { .. } => (None, None, None),
+        },
+        Command::Stage { command } => match command {
+            StageCommand::Show { .. } => (None, None, None),
+            StageCommand::Add { actor, .. }
+            | StageCommand::Edit { actor, .. }
+            | StageCommand::Remove { actor, .. }
+            | StageCommand::Approver {
+                command: StageApproverCommand::Set { actor, .. },
+            }
+            | StageCommand::Depends {
+                command:
+                    StageDependsCommand::Add { actor, .. } | StageDependsCommand::Remove { actor, .. },
+            } => (Some(actor.as_str()), None, None),
+            StageCommand::Assign {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Supersede {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Claim {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Renew {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Release {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Recover {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Transfer {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Submit {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Accept {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Reject {
+                actor,
+                session,
+                harness,
+                ..
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+        },
+        Command::Finding { command } => match command {
+            FindingCommand::Add {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | FindingCommand::Update {
+                actor,
+                session,
+                harness,
+                ..
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            FindingCommand::List { .. } | FindingCommand::Show { .. } => (None, None, None),
+        },
+        Command::Evidence { command } => match command {
+            EvidenceCommand::Add {
+                actor,
+                session,
+                harness,
+                ..
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            EvidenceCommand::List { .. } => (None, None, None),
+        },
+        Command::Ref { command } => match command {
+            RefCommand::Add {
+                actor,
+                session,
+                harness,
+                ..
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            RefCommand::List { .. } => (None, None, None),
+        },
     }
 }
 
@@ -2979,17 +3243,41 @@ fn parse_expected_version(value: i64) -> Result<Version, OlorError> {
     })
 }
 
-fn emit_parse_failure(error: &clap::Error) -> ExitCode {
+fn emit_parse_failure(
+    error: &clap::Error,
+    started: Instant,
+    argv_hint: Option<Vec<String>>,
+) -> ExitCode {
     use clap::error::ErrorKind;
 
     match error.kind() {
         ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
             let _ = error.print();
+            let kind = if error.kind() == ErrorKind::DisplayHelp {
+                TelemetryKind::Help
+            } else {
+                TelemetryKind::Version
+            };
+            telemetry::record(&TelemetryEvent::new(kind, telemetry::elapsed_ms(started)));
             ExitCode::SUCCESS
         }
         _ => {
             let usage = OlorError::usage(error.to_string().trim_end().to_owned());
-            emit_error(None, &usage)
+            let (exit_code, render_failed) = emit_error(None, &usage);
+            let mut event =
+                TelemetryEvent::new(TelemetryKind::ParseError, telemetry::elapsed_ms(started));
+            event.argv_hint = argv_hint;
+            event.ok = false;
+            if render_failed {
+                event.exit_code = ErrorCode::Internal.exit_code();
+                event.error_code = Some(ErrorCode::Internal.as_str());
+            } else {
+                event.exit_code = usage.exit_code();
+                event.error_code = Some(usage.code().as_str());
+                event.error_reason = error_reason(&usage);
+            }
+            telemetry::record(&event);
+            exit_code
         }
     }
 }
@@ -3001,23 +3289,24 @@ fn emit_success<T: Serialize>(command: &str, result: &T) -> ExitCode {
             println!("{text}");
             ExitCode::SUCCESS
         }
-        Err(error) => emit_error(Some(command), &error),
+        Err(error) => emit_error(Some(command), &error).0,
     }
 }
 
-fn emit_error(command: Option<&str>, error: &OlorError) -> ExitCode {
+/// Emit an error envelope and report `(exit_code, render_failed)`.
+fn emit_error(command: Option<&str>, error: &OlorError) -> (ExitCode, bool) {
     let exit_code = error.exit_code();
     let document = ErrorDocument::new(command, error.clone());
     match render(&document) {
         Ok(text) => {
             println!("{text}");
-            ExitCode::from(exit_code)
+            (ExitCode::from(exit_code), false)
         }
         // The only way to reach stderr: the process itself could not render
         // its own envelope.
         Err(render_error) => {
             eprintln!("{render_error}");
-            ExitCode::from(render_error.exit_code())
+            (ExitCode::from(render_error.exit_code()), true)
         }
     }
 }
