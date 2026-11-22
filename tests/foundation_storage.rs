@@ -1202,6 +1202,7 @@ fn read_snapshot_sees_one_stable_view_across_a_concurrent_write() {
     assert_eq!(count(&db_path, "repositories"), 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn read_only_open_works_when_the_directory_is_not_writable() {
     use std::os::unix::fs::PermissionsExt;
@@ -1248,6 +1249,7 @@ fn read_only_open_works_when_the_directory_is_not_writable() {
 }
 
 /// Directory entries with size and modification time, for "created nothing" checks.
+#[cfg(unix)]
 fn directory_snapshot(directory: &Path) -> Vec<(String, u64)> {
     let mut entries = fs::read_dir(directory)
         .expect("read the fixture directory")
@@ -1293,6 +1295,7 @@ fn restrict_permissions(path: &Path, mode: u32) -> RestrictedEntry {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_reader_uses_existing_wal_sidecars_in_a_non_writable_directory() {
     let scratch = Scratch::new("wal-reader");
@@ -1348,6 +1351,7 @@ fn a_reader_uses_existing_wal_sidecars_in_a_non_writable_directory() {
     drop(writer);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_reader_that_cannot_read_the_wal_reports_storage_not_absence() {
     let scratch = Scratch::new("wal-unreadable");

@@ -53,6 +53,14 @@ pub fn resolve_db_path_for(
     mut env_var: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<PathBuf, OlorError> {
     if let Some(path) = explicit {
+        if path.as_os_str().is_empty() {
+            return Err(
+                OlorError::usage("invalid --db-path: path must not be empty").with_next_action(
+                    "pass-db-path",
+                    "pass a non-empty file path to --db-path <PATH>",
+                ),
+            );
+        }
         return Ok(path.to_path_buf());
     }
 
@@ -123,7 +131,16 @@ fn is_absolute_for_platform(platform: Platform, path: &Path) -> bool {
                 && bytes[0].is_ascii_alphabetic()
                 && bytes[1] == b':'
                 && matches!(bytes[2], b'\\' | b'/');
-            let is_unc = text.starts_with(r"\\") && text.len() > 2;
+            let is_unc = text
+                .strip_prefix(r"\\")
+                .or_else(|| text.strip_prefix("//"))
+                .and_then(|rest| {
+                    let mut parts = rest.split(['\\', '/']);
+                    let server = parts.next()?;
+                    let share = parts.next()?;
+                    Some(!server.is_empty() && !share.is_empty())
+                })
+                .unwrap_or(false);
             is_drive || is_unc
         }
     }
@@ -261,5 +278,54 @@ mod tests {
         .expect_err("must refuse missing Windows env vars");
         assert_eq!(missing.code(), ErrorCode::Usage);
         assert!(missing.message().contains("LOCALAPPDATA"));
+
+        for invalid in [
+            r"C:relative\dir",
+            r"\root-relative",
+            r"\\server-only",
+            r"\\\share",
+        ] {
+            let rejected = resolve_db_path_for(
+                Platform::Windows,
+                None,
+                env_map(&[("LOCALAPPDATA", invalid)]),
+            )
+            .expect_err("must reject non-absolute or incomplete Windows path");
+            assert_eq!(rejected.code(), ErrorCode::Usage, "rejected: {invalid}");
+        }
+    }
+
+    #[test]
+    fn explicit_empty_db_path_is_rejected_as_usage() {
+        for platform in [Platform::Linux, Platform::MacOs, Platform::Windows] {
+            let error = resolve_db_path_for(platform, Some(Path::new("")), env_map(&[]))
+                .expect_err("empty --db-path must fail as usage");
+            assert_eq!(error.code(), ErrorCode::Usage);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_accepts_absolute_non_utf8_state_root_and_rejects_relative() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let abs = OsString::from_vec(b"/var/state-\xff".to_vec());
+        let resolved = resolve_db_path_for(Platform::Linux, None, |name| {
+            (name == "XDG_STATE_HOME").then(|| abs.clone())
+        })
+        .expect("absolute non-UTF-8 Unix path resolves cleanly");
+        assert_eq!(
+            resolved,
+            PathBuf::from(abs)
+                .join(STATE_DIR_NAME)
+                .join(DATABASE_FILE_NAME)
+        );
+
+        let rel = OsString::from_vec(b"relative-\xff".to_vec());
+        let rejected = resolve_db_path_for(Platform::Linux, None, |name| {
+            (name == "XDG_STATE_HOME").then(|| rel.clone())
+        })
+        .expect_err("relative non-UTF-8 path must be ignored");
+        assert_eq!(rejected.code(), ErrorCode::Usage);
     }
 }

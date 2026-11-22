@@ -206,7 +206,7 @@ Notes:
 | `migration_required`, exit 6 | The file holds an older schema and the command was a read. | Run any write verb; it migrates atomically. |
 | `schema_too_new`, exit 6 | The file was written by a newer Olorin. | Upgrade the binary, or use a different `--db-path`. |
 | `schema_incomplete`, exit 6 | A v4 file is missing a table (damaged or partially restored). | Restore the file from backup, or move it aside and register again. |
-| `conflict` / `idempotency_conflict`, exit 4 | The same `--idempotency-key` was reused with different request bytes or a different command. | Retry the new intent with a fresh key. Replaying the *same* request is not an error. |
+| `conflict` with `details.idempotency_key`, `stored_operation`, `requested_operation` (no `details.reason`), exit 4 | The same `--idempotency-key` was reused with different request bytes or a different command. | Retry the new intent with a fresh key. Replaying the *same* request is not an error. |
 | `conflict` / `stale_version`, exit 4 | `--expected-version`, `--expected-task-version` or `--expected-stage-version` is out of date. | Re-read the entity (`task show`, `stage show`, `finding show`) and retry with `details.current_version`. |
 | `conflict` / `claim_fenced`, exit 4 | The `(claim_id, generation)` pair is no longer the stage's current claim — you were recovered, transferred or superseded. | Stop working: re-read the stage, and only reclaim if it is eligible again. |
 | `conflict` / `stage_claim_stale`, exit 4 | You tried to claim a stage whose previous lease expired but whose claim is still open. | The owner/editor must `stage recover` (or `release`/`transfer`) first. |
@@ -215,7 +215,7 @@ Notes:
 | `status` reports `context.state = "needs_selection"` | More than one plausible registry match; Olorin refuses to guess. | Choose the repository/worktree explicitly (`olor repo show <REPO_ID>`). |
 | A linked worktree is not associated with a work item | Registration never binds; binding is always explicit. | `olor worktree bind <WORKTREE_ID> --work <WORK_ITEM_ID> --idempotency-key … --actor …`. |
 | `details.reason = "git_unavailable"` | `git` is not on `PATH` for the process. | Install Git or fix `PATH`. |
-| `details.reason = "not_a_git_repository"` | The path is not inside a Git working tree. | Point `--path` at the checkout. |
+| `status` / `repo inspect` shows `context.reason = "not_a_git_repository"` (exit 0), or `repo register` fails with `usage` (exit 2) | The path is not inside a Git working tree (reported as `unavailable` on reads, refused as `usage` on registration). | Point `--path` at the checkout. |
 | Two repositories appear as one | Repository identity is the canonical `git_common_dir`, not the path or the remote URL. | That is by design; a linked worktree is a second worktree of the same repository. |
 
 Handy diagnostics, all read-only:

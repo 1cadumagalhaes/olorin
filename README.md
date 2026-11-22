@@ -56,7 +56,7 @@ documentation ([`docs/state-machine.md`](docs/state-machine.md),
 [`docs/installation.md`](docs/installation.md)).
 
 All gates (`fmt`, `clippy` with warnings as errors, release build, and the full
-test suite covering all 15/15 MVP spec invariants) pass with **454 tests, 0
+test suite covering all 15/15 MVP spec invariants) pass with **456 tests, 0
 failed, 0 ignored**. License selection remains pending (`publish = false`).
 
 ## Requirements

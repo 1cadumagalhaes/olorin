@@ -58,8 +58,8 @@ const SHORT_LEASE_MS: u32 = 1_000;
 const STALE_SLEEP: Duration = Duration::from_millis(1_300);
 
 /// Exit codes a clean domain outcome may use in the contention scenario:
-/// success, usage, conflict (or ambiguous), invalid transition.
-const CLEAN_EXIT_CODES: [i32; 4] = [0, 2, 4, 5];
+/// success, conflict (or ambiguous), invalid transition.
+const CLEAN_EXIT_CODES: [i32; 3] = [0, 4, 5];
 
 static NEXT_SANDBOX: AtomicU64 = AtomicU64::new(0);
 
@@ -1517,10 +1517,7 @@ fn concurrent_processes_never_surface_storage_or_lock_failures() {
             assert_eq!(run.document["ok"], json!(false), "`{name}`: {rendered}");
             let code = text(&run.document, "/error/code");
             assert!(
-                matches!(
-                    code,
-                    "usage" | "conflict" | "ambiguous" | "invalid_transition"
-                ),
+                matches!(code, "conflict" | "ambiguous" | "invalid_transition"),
                 "`{name}` failed with `{code}`, which is not a domain outcome: {rendered}"
             );
         }
@@ -1587,14 +1584,25 @@ fn concurrent_processes_never_surface_storage_or_lock_failures() {
         "both concurrent findings must be durable"
     );
 
-    // The assignment, when it won, is a versioned write with its own outcome.
+    // At most one of the competing stage edits (both expecting version 1 on
+    // `contended`) may succeed; if a claim won first, neither may succeed.
+    let edit_winners = results
+        .iter()
+        .filter(|(name, run)| name.starts_with("edit:") && run.exit == 0)
+        .count();
+    assert!(
+        edit_winners <= 1,
+        "at most one competing stage edit on expected_stage_version=1 may win, got {edit_winners}"
+    );
+
+    // Nothing else contends on `other`, so the assignment must succeed cleanly.
     let assign = results
         .iter()
         .find(|(name, _)| name == "assign")
         .expect("assign contender");
-    assert!(
-        assign.1.exit == 0 || assign.1.exit == 4,
-        "the assignment may only succeed or lose a version race: {}",
+    assert_eq!(
+        assign.1.exit, 0,
+        "the uncontended assignment on `other` must succeed: {}",
         assign.1.document
     );
 

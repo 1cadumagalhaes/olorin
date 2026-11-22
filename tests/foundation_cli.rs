@@ -25,9 +25,11 @@ use serde_json::{Value, json};
 use olorin::storage::SCHEMA_VERSION;
 
 /// Variables the child process must never inherit from the test session.
-const ISOLATED_ENV: [&str; 9] = [
+const ISOLATED_ENV: [&str; 11] = [
     "XDG_STATE_HOME",
     "HOME",
+    "LOCALAPPDATA",
+    "APPDATA",
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
@@ -98,6 +100,8 @@ impl Sandbox {
         }
         command.env("XDG_STATE_HOME", self.state_dir());
         command.env("HOME", self.home_dir());
+        command.env("LOCALAPPDATA", self.state_dir());
+        command.env("APPDATA", self.home_dir());
         for (key, value) in env {
             match value {
                 Some(value) => {
@@ -177,10 +181,11 @@ fn git(directory: &Path, args: &[&str]) -> String {
     ] {
         command.env_remove(variable);
     }
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let output = command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_device)
         .output()
         .expect("run git; the CLI/status lane tests require git on PATH");
     assert!(
@@ -698,29 +703,52 @@ fn register_and_reads_share_the_xdg_default_path() {
 #[test]
 fn default_db_path_falls_back_to_home_and_ignores_invalid_xdg() {
     let sandbox = Sandbox::new("state-fallback");
-    let home_db = sandbox
-        .home_dir()
-        .join(".local")
-        .join("state")
-        .join("olorin")
-        .join("olorin.sqlite3");
+    let (primary_var, fallback_var, fallback_db) = if cfg!(target_os = "windows") {
+        (
+            "LOCALAPPDATA",
+            "APPDATA",
+            sandbox.home_dir().join("olorin").join("olorin.sqlite3"),
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "XDG_STATE_HOME",
+            "HOME",
+            sandbox
+                .home_dir()
+                .join("Library")
+                .join("Application Support")
+                .join("olorin")
+                .join("olorin.sqlite3"),
+        )
+    } else {
+        (
+            "XDG_STATE_HOME",
+            "HOME",
+            sandbox
+                .home_dir()
+                .join(".local")
+                .join("state")
+                .join("olorin")
+                .join("olorin.sqlite3"),
+        )
+    };
 
-    for xdg in [Some(""), Some("relative/state")] {
-        let run = sandbox.run_env(&["repo", "list"], &[("XDG_STATE_HOME", xdg)]);
+    for invalid in [Some(""), Some("relative/state")] {
+        let run = sandbox.run_env(&["repo", "list"], &[(primary_var, invalid)]);
         assert_eq!(run.exit, 6, "{}", run.stdout);
         let document = run.json();
         assert_eq!(document["error"]["code"], json!("storage"));
         assert_eq!(document["error"]["details"]["reason"], json!("missing"));
         assert_eq!(
             document["error"]["details"]["db_path"],
-            json!(text(&home_db)),
-            "an empty or relative XDG_STATE_HOME is ignored, not honoured"
+            json!(text(&fallback_db)),
+            "an empty or relative {primary_var} is ignored, not honoured"
         );
     }
 
     let unset = sandbox.run_env(
         &["repo", "list"],
-        &[("XDG_STATE_HOME", None), ("HOME", None)],
+        &[(primary_var, None), (fallback_var, None)],
     );
     assert_eq!(unset.exit, 2, "{}", unset.stdout);
     let document = unset.json();
@@ -730,7 +758,7 @@ fn default_db_path_falls_back_to_home_and_ignores_invalid_xdg() {
         json!("pass-db-path")
     );
 
-    assert!(!home_db.exists(), "reads create nothing");
+    assert!(!fallback_db.exists(), "reads create nothing");
 }
 
 // ---------------------------------------------------------------------------

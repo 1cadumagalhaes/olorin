@@ -14,6 +14,7 @@
 //! `git` binary.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -77,11 +78,13 @@ impl Drop for Scratch {
 }
 
 /// Restores directory permissions even if an assertion panics first.
+#[cfg(unix)]
 struct PermissionGuard {
     path: PathBuf,
     mode: u32,
 }
 
+#[cfg(unix)]
 impl Drop for PermissionGuard {
     fn drop(&mut self) {
         let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
@@ -114,8 +117,9 @@ fn git(directory: &Path, args: &[&str]) -> String {
     ] {
         command.env_remove(variable);
     }
-    command.env("GIT_CONFIG_GLOBAL", "/dev/null");
-    command.env("GIT_CONFIG_SYSTEM", "/dev/null");
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    command.env("GIT_CONFIG_GLOBAL", null_device);
+    command.env("GIT_CONFIG_SYSTEM", null_device);
     command.env("GIT_TERMINAL_PROMPT", "0");
     command.env("LC_ALL", "C");
 
@@ -385,6 +389,7 @@ fn a_missing_path_is_not_found_and_changes_nothing() {
     assert!(!missing.exists(), "inspection must not create the path");
 }
 
+#[cfg(unix)]
 #[test]
 fn an_unreadable_directory_is_a_storage_error_with_the_path_and_reason() {
     let scratch = Scratch::new("unreadable");
@@ -620,6 +625,7 @@ fn remote_urls_are_sorted_sanitized_and_keep_local_paths() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlinked_checkout_has_exactly_one_identity() {
     let scratch = Scratch::new("symlink");

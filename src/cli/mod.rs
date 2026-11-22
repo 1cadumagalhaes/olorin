@@ -900,7 +900,7 @@ pub enum StageCommand {
     ///
     /// Assignment is coordination metadata: it restricts *who may claim* and
     /// grants nothing else. Advances the stage version only, never the
-    /// definition revision; an unchanged assignee is an applied no-op.
+    /// definition revision; an unchanged assignee is a no-op (`applied = false`).
     Assign {
         /// Stage id in canonical text form.
         stage: String,

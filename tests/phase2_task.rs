@@ -961,7 +961,10 @@ impl Sandbox {
             .args(["init", "--quiet"])
             .current_dir(&path)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
             .output()
             .expect("git is required for the CLI tests");
         assert!(output.status.success(), "git init failed");

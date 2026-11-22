@@ -43,19 +43,25 @@ explicit, idempotency-keyed write by an actor.
 
 Two independent counters exist on a stage and they mean different things:
 
-* `stages.version` advances on **every** stage-local write: `stage edit`,
-  `stage assign`, `stage approver set`, `stage remove` and `stage supersede`
-  (the superseded side). It is the optimistic-concurrency token for
+* `stages.version` advances on **every** surviving stage-local write:
+  `stage edit`, `stage assign`, `stage approver set`, and `stage supersede`
+  (the superseded side). `stage remove` validates `--expected-stage-version`
+  and deletes the row. It is the optimistic-concurrency token for
   `--expected-stage-version`.
-* `stages.definition_revision` advances only when the *definition* changes
-  (title, description, `required`, or the superseding replacement). A claim
-  snapshots it into the attempt, so the attempt records the definition it was
-  executed against.
+* `stages.definition_revision` advances only on `stage edit` when the
+  *definition* changes (`title`, `description`, or `required`). `stage
+  supersede` creates the replacement stage at `definition_revision = 1` and
+  advances `version` on the superseded stage. A claim snapshots the stage's
+  `definition_revision` into the attempt, so the attempt records the definition
+  it was executed against.
 
-`tasks.version` advances on every task-graph write — `stage add`,
-`stage depends add`, `stage depends remove`, `stage remove`, `stage supersede`,
-and the three closure verbs. `stage add` and `stage depends add|remove` take
-`--expected-task-version`; `stage remove` and `stage supersede` take both
+`tasks.version` advances on every task-level and task-graph write — `task
+editors set`, `task approver set`, `stage add`, `stage depends add`,
+`stage depends remove`, `stage remove`, `stage supersede`, `stage submit
+--complete-task`, and the three closure verbs (`task complete`, `task fail`,
+`task cancel`). `task editors set`, `task approver set`, and the three closure
+verbs take `--expected-version`; `stage add` and `stage depends add|remove`
+take `--expected-task-version`; `stage remove` and `stage supersede` take both
 `--expected-task-version` and `--expected-stage-version`; `stage edit`,
 `stage assign` and `stage approver set` take `--expected-stage-version` only and
 never touch the task version.
@@ -305,8 +311,7 @@ Refusal shape: `invalid_transition` / exit 5 with one of
 
 Ownership outranks a stale editor entry: if the owner also appears in the editor
 list, it still classifies as owner. Adding an existing editor or removing an
-absent one is an applied no-op; an identical editor set returns
-`applied = false`.
+absent one is a no-op; an unchanged editor set returns `applied = false`.
 
 ---
 
@@ -377,20 +382,25 @@ produces no other exit codes.
 
 ### `details.reason` reference
 
-| `reason` | Code | Typically raised by |
+| `reason` | Exit | Typically raised by |
 |---|---|---|
+| `self_dependency`, `conflicting_role_change`, `origin_mismatch` | 2 | invalid self-edge, contradictory editor add/remove, or mismatched finding origin hierarchy |
+| `unknown_repository`, `unknown_work_item`, `unknown_task`, `unknown_stage`, `unknown_attempt`, `unknown_finding`, `unknown_worktree` | 3 | referencing an entity id that does not exist |
+| `worktree_not_bound`, `dependency_not_found`, `stage_not_in_task`, `attempt_not_in_stage` | 3 | unbinding an unbound worktree, removing a missing edge, or cross-entity id mismatch |
 | `stale_version` | 4 | any `--expected-version` / `--expected-task-version` / `--expected-stage-version` write |
 | `claim_fenced` | 4 | `stage renew` / `submit` / `release` / `recover` / `transfer` with a superseded `(claim_id, generation)` |
 | `stage_already_claimed` | 4 | `stage claim` while a live open claim exists |
 | `stage_claim_stale` | 4 | `stage claim` while an expired claim still occupies the stage |
+| `stage_pending_review` | 4 | `stage edit`, `stage supersede`, `stage claim`, `stage depends add\|remove` while a stage awaits review |
+| `duplicate_dependency`, `stage_has_dependencies`, `worktree_already_bound` | 4 | adding an existing edge, removing a stage with incident edges, or binding a worktree already bound to another work item |
 | `task_closed` | 5 | any write against a closed task |
-| `stage_superseded` | 5 | editing or removing a replaced stage |
-| `stage_already_accepted` | 5 | editing/removing/superseding an accepted stage |
-| `stage_has_active_attempt` | 5 | editing/removing/superseding a stage with an open claim |
-| `stage_pending_review` | 5 | editing/removing a stage awaiting review |
-| `stage_has_attempts` | 5 | removing a stage that already has history |
+| `stage_superseded` | 5 | `stage edit` / `assign` / `approver set` / `supersede` / `remove` / `claim` / `depends add\|remove` on a replaced stage |
+| `stage_already_accepted` | 5 | editing, superseding, or claiming an accepted stage |
+| `stage_has_active_attempt` | 5 | editing or superseding a stage with an open claim |
+| `stage_has_attempts` | 5 | `stage remove` on a stage that already has attempt history |
 | `dependencies_unmet` | 5 | claiming a stage whose predecessors are not accepted |
-| `claim_stale` | 5 | `stage renew` on an expired lease |
+| `dependency_cycle` | 5 | `stage depends add` that would close a cycle (includes `details.cycle`) |
+| `claim_stale` | 5 | `stage renew` or `stage submit` on an expired lease |
 | `claim_not_stale` | 5 | `stage recover` on a live lease |
 | `actor_not_owner` | 5 | owner-only verbs |
 | `actor_not_owner_or_editor` | 5 | graph and definition edits |
@@ -398,18 +408,20 @@ produces no other exit codes.
 | `actor_not_assignee` | 5 | `stage claim` when assigned to someone else |
 | `actor_not_claim_holder` | 5 | `stage renew` / `submit` by a non-holder |
 | `actor_not_holder_or_editor` | 5 | `stage release` by an outsider |
-| `required_stages_incomplete` | 5 | `task complete` with required stages outstanding |
+| `required_stages_incomplete` | 5 | `task complete` or `--complete-task` with required stages outstanding |
 | `attempt_not_pending_review` | 5 | `stage accept` / `reject` on an attempt that is not awaiting review |
 | `missing` | 6 | a read command against a database file that does not exist |
-| `busy` | 6 | SQLite lock won no `busy_timeout` race |
-| `read_only`, `cannot_open`, `not_a_database`, `sqlite` | 6 | remaining SQLite failures |
-| `unsupported_version`, `schema_incomplete` | 6 | a schema this binary cannot adopt |
-| `not_a_git_repository`, `git_unavailable` | 6 | discovery failures |
-| `storage_not_initialized` | — | `status` only: a reported state, not an error |
+| `busy` | 6 | SQLite lock did not clear within `busy_timeout` |
+| `read_only`, `cannot_open`, `not_a_database`, `sqlite`, `undecodable_receipt` | 6 | remaining SQLite / persistence failures |
+| `unsupported_version`, `schema_incomplete`, `partial_schema`, `foreign_schema`, `schema_collision`, `foreign_keys_unavailable`, `wal_unavailable` | 6 | schema or pragma incompatibility this binary cannot adopt |
+| `permission_denied`, `io`, `cwd_unavailable` | 6 | filesystem or working-directory errors |
+| `git_unavailable`, `unrecognized_repository`, `git_failed`, `missing_head`, `inconsistent_git_dirs`, `non_utf8_git_output`, `empty_git_path`, `unexpected_git_output`, `git_terminated`, `git_spawn_failed` | 6 | Git binary / broken-repository discovery failures |
+| `storage_not_initialized`, `not_a_git_repository` | 0 | reported `context.state = "unavailable"` reasons in `status` / `repo inspect`, **not** errors (`repo register` on a non-Git path returns `usage` / exit 2 with `details.path`) |
 
-`idempotency_conflict` additionally reports `idempotency_key`,
-`stored_operation` and `requested_operation`; migration errors report
-`found_version` and `required_version` / `supported_version`.
+Idempotency-key conflicts emit `error.code = "conflict"` (exit 4) with
+`details.idempotency_key`, `stored_operation` and `requested_operation` (and no
+`details.reason` field); migration errors report `found_version` and
+`required_version` / `supported_version`.
 
 ---
 

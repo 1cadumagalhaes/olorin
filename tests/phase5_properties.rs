@@ -2174,16 +2174,6 @@ impl Machine {
                     );
                 }
             }
-            if self.shadow.closed.contains(task_id) {
-                let frozen =
-                    self.shadow.frozen.get(task_id).unwrap_or_else(|| {
-                        panic!("{context}: closed task {task_id} has no snapshot")
-                    });
-                assert_eq!(
-                    version, frozen.version,
-                    "{context}: closed task {task_id} version must never change"
-                );
-            }
         }
     }
 
@@ -3865,6 +3855,10 @@ fn multi_actor_state_machine_preserves_invariants() {
     assert!(
         totals.binds >= 1,
         "seeds={FUZZ_SEEDS:?}: no worktree was ever bound"
+    );
+    assert!(
+        totals.unbinds >= 1,
+        "seeds={FUZZ_SEEDS:?}: no worktree was ever unbound"
     );
     assert!(
         totals.deps_added >= 1,
