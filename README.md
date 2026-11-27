@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/brand/olorin-lockup-gsf.svg" alt="Olorin" height="120" />
+  <img src="docs/assets/brand/olorin-lockup-jbm.svg" alt="Olorin" height="120" />
 </p>
 
 <p align="center"><strong>Durable, repository-aware execution state for coding agents.</strong></p>

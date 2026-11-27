@@ -28,11 +28,11 @@ All assets live under `docs/assets/brand/`, use pure self-contained SVG (no `<te
 | [`olorin-mark-accent.svg`](./olorin-mark-accent.svg) | Accent-led glyph (Starlight frame, Mist step) | `0 0 24 24` | 541 B | Dark surfaces |
 | [`olorin-mark-mono.svg`](./olorin-mark-mono.svg) | Single-color glyph using `stroke="currentColor"` | `0 0 24 24` | 556 B | Any (inherits CSS `color`; black standalone) |
 | [`olorin-tile.svg`](./olorin-tile.svg) | Rounded-square icon tile (`#1E5B88` fill, `#F1F5F9` mark) | `0 0 24 24` | 644 B | Favicons, repo/org avatars, app tiles |
-| [`olorin-lockup-gsf.svg`](./olorin-lockup-gsf.svg) | **Primary lockup**: mark on top, `Olorin` in Google Sans Flex 600 + rule + Tengwar below | `~158 × 99` | 7.0 KB | Light surfaces — README lockup |
+| [`olorin-lockup-jbm.svg`](./olorin-lockup-jbm.svg) | **Primary lockup**: mark on top, `Olorin` in JetBrains Mono 500 + rule + Tengwar below | `~157 × 99` | 6.9 KB | Light surfaces — README lockup |
 | [`olorin-lockup-gsf-inverse.svg`](./olorin-lockup-gsf-inverse.svg) | Same, inverse | `~158 × 99` | 7.0 KB | Dark surfaces |
-| [`olorin-lockup-jbm.svg`](./olorin-lockup-jbm.svg) | Alternative wordmark in JetBrains Mono 500, same layout | `~157 × 99` | 6.9 KB | Light surfaces |
-| [`olorin-lockup-jbm-inverse.svg`](./olorin-lockup-jbm-inverse.svg) | Same, inverse | `~157 × 99` | 6.9 KB | Dark surfaces |
-| [`olorin-lockup.svg`](./olorin-lockup.svg) | Compact single-line lockup (Inter 600), for side-by-side use | `0 0 190 52` | 6.5 KB | Light surfaces — use at small sizes |
+| [`olorin-lockup-gsf.svg`](./olorin-lockup-gsf.svg) | Alternative wordmark in Google Sans Flex 600, same layout | `~158 × 99` | 7.0 KB | Light surfaces |
+| [`olorin-lockup-jbm-inverse.svg`](./olorin-lockup-jbm-inverse.svg) | Primary lockup, inverse | `~157 × 99` | 6.9 KB | Dark surfaces |
+| [`olorin-lockup.svg`](./olorin-lockup.svg) | Inline single-line lockup, same JetBrains Mono wordmark, for small or narrow placements | `0 0 188 51` | 6.4 KB | Light surfaces — use at small sizes |
 | [`olorin-lockup-inverse.svg`](./olorin-lockup-inverse.svg) | Compact single-line lockup, inverse | `0 0 190 52` | 6.5 KB | Dark surfaces |
 
 ---
@@ -45,7 +45,7 @@ Matches the centered `height="120"` README convention:
 
 ```html
 <p align="center">
-  <img src="docs/assets/brand/olorin-lockup.svg" alt="Olorin" height="32" />
+  <img src="docs/assets/brand/olorin-lockup-jbm.svg" alt="Olorin" height="120" />
 </p>
 ```
 
@@ -58,7 +58,7 @@ Automatically swaps between light and dark lockups on GitHub:
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/olorin-lockup-inverse.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/olorin-lockup.svg" />
-    <img src="docs/assets/brand/olorin-lockup.svg" alt="Olorin" height="32" />
+    <img src="docs/assets/brand/olorin-lockup-jbm.svg" alt="Olorin" height="120" />
   </picture>
 </p>
 ```
