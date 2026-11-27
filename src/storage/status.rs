@@ -403,6 +403,15 @@ fn query_optional_id<T>(
 
 #[cfg(test)]
 mod tests {
+    /// Absolute bare-repository paths that satisfy the host's own rules: a
+    /// literal "/tmp/..." is not absolute on Windows.
+    fn bare_root(label: &str) -> (String, String) {
+        let base = std::env::temp_dir().join(label);
+        let root = base.to_string_lossy().into_owned();
+        let git = format!("{root}.git");
+        (root, git)
+    }
+
     use std::fs;
     use std::path::PathBuf;
     use std::process;
@@ -466,9 +475,9 @@ mod tests {
                 idempotency_key: key("status-reg"),
                 actor: actor("alice"),
                 context: PhysicalGitContext {
-                    input_path: "/tmp/olorin-status-repo".to_owned(),
+                    input_path: bare_root("olorin-status-repo").0.to_owned(),
                     location: GitLocation::Bare {
-                        git_dir: "/tmp/olorin-status-repo.git".to_owned(),
+                        git_dir: bare_root("olorin-status-repo").1.to_owned(),
                         head_commit: None,
                     },
                     remotes: Vec::new(),

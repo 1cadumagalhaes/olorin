@@ -205,6 +205,25 @@ first if you may need to go back. `olor status` on a v4 file still refuses with
 - Nested task summaries are capped at 200 per work item (`tasks_total` / `tasks_has_more`); there is no nested cursor.
 - Cross-platform paths are implemented for Linux, macOS and Windows, but the suite is verified on Linux.
 
+## Telemetry
+
+Every invocation appends one JSON line to a **local** log. Nothing leaves the
+machine: the binary contains no network code.
+
+- **Path:** `<state_root>/olorin-telemetry/events.jsonl`, beside the database
+  directory. `OLOR_TELEMETRY_LOG=<path>` moves it.
+- **Off:** `OLOR_TELEMETRY=0` (also `false`, `off`, `no`, case-insensitive).
+  Unset or empty leaves it **on**; telemetry is opt-out.
+- **What a line holds:** frozen command id (`stage.claim`), exit code, error
+  code and `details.reason`, duration, and the `--actor`/`--session`/`--harness`
+  values when the command carried them.
+- **What it never holds:** titles, descriptions, reasons, paths, URLs,
+  idempotency keys, or any argument value.
+
+The event schema is frozen at `schema_version: 1` and is documented in
+[`integrations/README.md`](integrations/README.md#4-local-telemetry-inspection),
+which also has `jq` recipes for reading it.
+
 ## Development
 
 ```sh

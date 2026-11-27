@@ -159,7 +159,13 @@ fn absolute_env_path(
 
 fn is_absolute_for_platform(platform: Platform, path: &Path) -> bool {
     match platform {
-        Platform::Linux | Platform::MacOs => path.is_absolute(),
+        Platform::Linux | Platform::MacOs => {
+            if cfg!(windows) {
+                // Deterministic unit-testing of POSIX roots on a Windows host.
+                return path.to_str().is_some_and(|text| text.starts_with('/'));
+            }
+            path.is_absolute()
+        }
         Platform::Windows => {
             if cfg!(windows) {
                 return path.is_absolute();

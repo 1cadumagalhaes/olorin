@@ -612,8 +612,9 @@ mod tests {
         let db_path = dir.join("olorin.sqlite3");
         let mut db = Database::open_read_write(&db_path).expect("write path opens");
 
-        let hot = register_repository(&mut db, "/src/hot");
-        let cold = register_repository(&mut db, "/src/cold");
+        let root = std::env::temp_dir();
+        let hot = register_repository(&mut db, root.join("src-hot").to_str().unwrap());
+        let cold = register_repository(&mut db, root.join("src-cold").to_str().unwrap());
 
         // Enough rows that the planner has a reason to prefer the index.
         for index in 0..40 {
