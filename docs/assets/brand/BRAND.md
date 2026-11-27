@@ -104,28 +104,28 @@ On `olorin-tile.svg`, Mist Silver (`#F1F5F9`) over Mithril Steel (`#1E5B88`) ach
 
 ### Mode and Sequence
 
-The inscription spells **Olórin** in **Classical Quenya mode**: a vowel *tehta*
-sits over the **preceding** consonant, and an initial vowel rides on a carrier.
+**Olórin** in Classical Quenya mode. The sequence is authoritative, not
+reconstructed — it is the string the owner supplied from Tecendil's output
+(`od -An -tx1` of the copied text):
 
-The string is built from the font's own glyph names (Artano ships readable names,
-unlike Telcontar's `uniE0xx`), so the mapping is checkable rather than guessed:
+```
+U+E02E U+E04A U+E022 U+E02C U+E04A U+E020 U+E044 U+E010
+```
 
-| Cluster | Glyphs | Codepoints |
+| Cluster | Glyphs (Artano names) | Codepoints |
 | :--- | :--- | :--- |
 | **o** (initial) | `telco` + `rightcurl_above` | `U+E02E` + `U+E04A` |
-| **ló** | `lambe` + `rightcurl_above` + `bar_above` (*andaith*, marks the long vowel) | `U+E022` + `U+E04A` + `U+E050` |
+| **l** | `lambe` | `U+E022` |
+| **ó** (long) | `aara` (long carrier) + `rightcurl_above` | `U+E02C` + `U+E04A` |
 | **ri** | `roomen` + `amatixe` | `U+E020` + `U+E044` |
 | **n** | `nuumen` | `U+E010` |
 
-Sequence: `U+E02E U+E04A U+E022 U+E04A U+E050 U+E020 U+E044 U+E010`.
-
-Two earlier revisions were wrong and are recorded here so they are not repeated:
-
-1. A hand-assembled sequence put the `ó` on its own long carrier (`aara`), which
-   reads as a second vowel. Classical Quenya attaches it to `lambe`.
-2. A later revision scraped the codepoints from the Tecendil page — but took them
-   from the site's `<h1>`, which spells **Tecendil**, not *Olórin*. That is the
-   string that rendered as nonsense.
+Three earlier attempts in this file were wrong, and are recorded so they are not
+repeated: a hand-assembled sequence that put `ó` on the **aara** carrier without
+the preceding `lambe`; a scrape of the Tecendil page that took the site's `<h1>`
+(which spells *Tecendil*) instead of the transcription; and a variant that
+attached the `o` curl to `lambe` with an `andaith` bar, dropping the long
+carrier that Quenya full writing uses here.
 
 ### Rendering and Font Licensing
 
