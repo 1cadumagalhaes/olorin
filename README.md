@@ -1,8 +1,16 @@
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/olorin-mark-inverse.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/olorin-mark.svg" />
+    <img src="docs/assets/brand/olorin-mark.svg" alt="Olorin mark" height="72" />
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/olorin-wordmark-inverse.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/olorin-wordmark.svg" />
-    <img src="docs/assets/brand/olorin-wordmark.svg" alt="Olorin — Olórin" height="64" />
+    <img src="docs/assets/brand/olorin-wordmark.svg" alt="Olorin — Olórin" height="52" />
   </picture>
 </p>
 
