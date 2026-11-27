@@ -79,7 +79,9 @@ olor repo list --db-path /tmp/olorin-does-not-exist.sqlite3
 olor status --path . | jq '.result.workflow.summary'
 # { "repository_id": "repo_…", "bound_work_item_id": null,
 #   "active_tasks": [],
-#   "stage_counts": {"eligible":0,"claimed":0,"stale":0,"submitted":0,
+#   "active_tasks_total": 0, "active_tasks_has_more": false,
+#   "stage_counts": {"eligible":0,"externally_blocked":0,"deferred":0,
+#                    "accepted":0,"claimed":0,"stale":0,"submitted":0,
 #                    "blocked_by_dependencies":0},
 #   "unresolved_findings": 0 }
 ```
@@ -260,7 +262,7 @@ sleep 2
 
 # status reports the claim as stale — it is still an open claim.
 olor status --path . | jq '.result.workflow.summary.stage_counts'
-# {"eligible":0,"claimed":0,"stale":1,"submitted":0,"blocked_by_dependencies":0}
+# {"eligible":0,"externally_blocked":0,"deferred":0,"accepted":0,"claimed":0,"stale":1,"submitted":0,"blocked_by_dependencies":0}
 
 # A competing claim is refused while the stale claim occupies the stage.
 olor stage claim "$STAGE" --idempotency-key lease-claim-2 --actor worker-1
@@ -491,7 +493,7 @@ safe: the original outcome is replayed instead of applied twice.
 ## Quick reference
 
 ```text
-olor status                [--path PATH]
+olor status                [--path PATH] [--work WORK_ID] [--owner ACTOR]
 olor repo register         --idempotency-key KEY --actor NAME [--path PATH]
 olor repo list
 olor repo show             <REPOSITORY>
@@ -501,10 +503,17 @@ olor worktree bind         <WORKTREE> --work WORK_ITEM_ID --idempotency-key KEY 
 olor worktree unbind       <WORKTREE> --idempotency-key KEY --actor NAME
 olor work create           --title TITLE --idempotency-key KEY --actor NAME
                            [--description TEXT] [--repository ID]...
-olor work list             [--repository ID]
+olor work list             [--repository ID] [--limit N] [--cursor CURSOR]
 olor work show             <WORK_ITEM>
 olor task create           --work WORK_ITEM_ID --title TITLE --idempotency-key KEY --actor NAME
                            [--description TEXT] [--simple] [--claim] [--lease-ms MS]
+                           [--approver ACTOR] [--graph-file PATH | --graph-json JSON]
+olor task list             [--work WORK_ID] [--repository REPO_ID] [--owner ACTOR]
+                           [--status open|completed|failed|cancelled|all] [--deferred-only]
+                           [--limit N] [--cursor CURSOR]
+olor task defer            <TASK> --reason TEXT [--snooze-ms MS | --until RFC3339]
+                           --expected-version N --idempotency-key KEY --actor NAME
+olor task resume           <TASK> --expected-version N --idempotency-key KEY --actor NAME
 olor task show             <TASK>
 olor task editors set      <TASK> --expected-version N --idempotency-key KEY --actor NAME
                            [--add ACTOR]... [--remove ACTOR]...
@@ -516,6 +525,12 @@ olor task cancel           <TASK> --expected-version N --reason TEXT --idempoten
 olor stage add             --task TASK_ID --title TITLE (--required | --optional)
                            --expected-task-version N --idempotency-key KEY --actor NAME
                            [--description TEXT]
+olor stage graph apply     --task TASK_ID --expected-task-version N (--file PATH | --json JSON)
+                           --idempotency-key KEY --actor NAME
+olor stage defer           <STAGE> --reason TEXT [--snooze-ms MS | --until RFC3339]
+                           --expected-stage-version N [--claim-id CLAIM_ID --generation G]
+                           --idempotency-key KEY --actor NAME
+olor stage resume          <STAGE> --expected-stage-version N --idempotency-key KEY --actor NAME
 olor stage show            <STAGE>
 olor stage edit            <STAGE> --expected-stage-version N --idempotency-key KEY --actor NAME
                            [--title T] [--description D | --clear-description] [--required | --optional]
@@ -533,6 +548,7 @@ olor stage supersede       <STAGE> --title TITLE (--required | --optional)
                            --expected-task-version N --expected-stage-version N
                            --idempotency-key KEY --actor NAME [--description TEXT]
 olor stage claim           <STAGE> --idempotency-key KEY --actor NAME [--lease-ms MS]
+                           [--resume-blocked] [--resume-deferred]
 olor stage renew           <STAGE> --claim-id CLAIM_ID --generation G --idempotency-key KEY --actor NAME
                            [--lease-ms MS]
 olor stage release         <STAGE> --claim-id CLAIM_ID --generation G --idempotency-key KEY --actor NAME
@@ -553,11 +569,15 @@ olor finding update        <FINDING> --expected-version N --idempotency-key KEY 
                            [--disposition open|resolved|dismissed|deferred]
                            [--reason TEXT | --clear-reason]
 olor finding list          [--repository REPO_ID] [--disposition D | --unresolved-only]
+                           [--work WORK_ID] [--task TASK_ID] [--stage STAGE_ID]
+                           [--limit N] [--cursor CURSOR]
 olor finding show          <FINDING>
-olor evidence add          (--attempt ATTEMPT_ID | --finding FINDING_ID) --kind KIND
-                           --idempotency-key KEY --actor NAME
-                           [--ref TEXT] [--inline TEXT] [--description TEXT] [--source TEXT]
+olor evidence add          (--attempt ATTEMPT_ID | --finding FINDING_ID)
+                           (--kind KIND --idempotency-key KEY --actor NAME
+                            [--ref TEXT] [--inline TEXT] [--description TEXT] [--source TEXT]
+                            | --batch-file PATH | --batch-json JSON)
 olor evidence list         (--attempt ATTEMPT_ID | --finding FINDING_ID)
+                           [--limit N] [--cursor CURSOR]
 olor ref add               (--work ID | --task ID | --stage ID | --attempt ID | --finding ID)
                            --system SYSTEM --idempotency-key KEY --actor NAME
                            [--external-id ID] [--url URL] [--title TEXT]

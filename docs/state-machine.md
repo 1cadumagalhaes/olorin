@@ -34,6 +34,8 @@ explicit, idempotency-keyed write by an actor.
 | Attempt | `att_` | one-way lifecycle: `active` → `submitted` or `interrupted`; a `succeeded` submission may then be reviewed once | `attempt_number` |
 | Claim | `claim_` | written once when acquired, terminated once; never reopened | `generation` |
 | Stage assignment | — | replaced or deleted, never versioned on its own (it advances `stages.version`) | none |
+| Stage deferral | — | replaced or deleted on `stage defer` / `stage resume` / `stage claim --resume-deferred` (`defer` / `resume` advance `stages.version`) | none |
+| Task deferral | — | replaced or deleted on `task defer` / `task resume` (advances `tasks.version`) | none |
 | Stage dependency | — | row exists or does not | none |
 | Finding | `find_` | title, description, disposition | `version` |
 | Evidence | `ev_` | append-only | none |
@@ -44,10 +46,12 @@ explicit, idempotency-keyed write by an actor.
 Two independent counters exist on a stage and they mean different things:
 
 * `stages.version` advances on **every** surviving stage-local write:
-  `stage edit`, `stage assign`, `stage approver set`, and `stage supersede`
-  (the superseded side). `stage remove` validates `--expected-stage-version`
-  and deletes the row. It is the optimistic-concurrency token for
-  `--expected-stage-version`.
+  `stage edit`, `stage assign`, `stage approver set`, `stage defer`,
+  `stage resume`, and `stage supersede` (the superseded side). `stage remove`
+  validates `--expected-stage-version` and deletes the row. It is the
+  optimistic-concurrency token for `--expected-stage-version`. (`stage claim
+  --resume-deferred` deletes any `stage_deferrals` row when acquiring a claim,
+  without advancing `stages.version`.)
 * `stages.definition_revision` advances only on `stage edit` when the
   *definition* changes (`title`, `description`, or `required`). `stage
   supersede` creates the replacement stage at `definition_revision = 1` and
@@ -56,15 +60,18 @@ Two independent counters exist on a stage and they mean different things:
   it was executed against.
 
 `tasks.version` advances on every task-level and task-graph write — `task
-editors set`, `task approver set`, `stage add`, `stage depends add`,
-`stage depends remove`, `stage remove`, `stage supersede`, `stage submit
---complete-task`, and the three closure verbs (`task complete`, `task fail`,
-`task cancel`). `task editors set`, `task approver set`, and the three closure
-verbs take `--expected-version`; `stage add` and `stage depends add|remove`
-take `--expected-task-version`; `stage remove` and `stage supersede` take both
-`--expected-task-version` and `--expected-stage-version`; `stage edit`,
-`stage assign` and `stage approver set` take `--expected-stage-version` only and
-never touch the task version.
+editors set`, `task approver set`, `task defer`, `task resume`, `stage add`,
+`stage graph apply`, `stage depends add`, `stage depends remove`,
+`stage remove`, `stage supersede`, `stage submit --complete-task`, and the three
+closure verbs (`task complete`, `task fail`, `task cancel`). `task editors set`,
+`task approver set`, `task defer`, `task resume`, and the three closure verbs
+take `--expected-version`; `stage add`, `stage graph apply`, and `stage depends
+add|remove` take `--expected-task-version`; `stage remove` and `stage supersede`
+take both `--expected-task-version` and `--expected-stage-version`; `stage edit`,
+`stage assign`, `stage approver set`, `stage defer`, and `stage resume` take
+`--expected-stage-version` only and never touch the task version. `task create`
+(including `--graph-file` / `--graph-json`) initializes `tasks.version = 1` and
+all created `stages.version = 1`.
 
 A stale expected version is always `conflict` / exit 4 with
 `details.reason = "stale_version"`, reporting `current_version`,
@@ -136,26 +143,54 @@ applies these rules in order, and the first match wins:
 | 4a | an open claim is `active` | `claimed` | `false` |
 | 4b | an open claim is `stale` | `stale` | `false` |
 | 5 | an attempt waits for review | `submitted` | `false` |
-| 6 | every explicit predecessor is accepted | `eligible` | `true` |
-| 7 | otherwise | `blocked_by_dependencies` | `false` |
+| 6 | an active task deferral or active stage deferral applies (`until_ms IS NULL OR now < until_ms`) | `deferred` | `false` |
+| 7 | any explicit predecessor is not accepted | `blocked_by_dependencies` | `false` |
+| 8 | the latest attempt (`max(attempt_number)`) was submitted with `outcome = blocked` | `externally_blocked` | `false` |
+| 9 | otherwise (all predecessors accepted, no active deferral, latest attempt not `blocked`) | `eligible` | `true` |
 
 The order carries meaning:
 
 * **Supersession outranks acceptance.** A replaced stage that had won its review
   still reports `superseded`, because history is preserved, not rewritten.
-* **Acceptance outranks closure.** A stage accepted before the task closed still
-  reports `accepted`; the closure does not retcon it.
-* **An open claim outranks pending review.** A stale claim keeps the stage
-  occupied until an authorized actor releases, recovers or transfers it — a
-  pending-review attempt behind it is invisible in the derived state.
-* **Eligibility is about explicit edges only.** Any stored edge whose
-  predecessor is not accepted blocks, regardless of the predecessor's
-  `required` flag. `required` governs `task complete`, never eligibility. A stage
-  with no incoming edge is eligible as soon as the task is open, however many
-  other stages are unfinished.
+* **Acceptance outranks closure and deferral.** A stage accepted before the task
+  closed or deferred still reports `accepted`; neither closure nor deferral
+  retcons completed work.
+* **An open claim outranks pending review and deferral.** A stale claim keeps
+  the stage occupied until an authorized actor releases, recovers or transfers
+  it — a pending-review attempt behind it is invisible in the derived state.
+* **Three distinct waiting states (`deferred`, `blocked_by_dependencies`,
+  `externally_blocked`).**
+  * `deferred` (rule 6): an active `task_deferrals` or `stage_deferrals` row
+    (`until_ms IS NULL` or `now < until_ms`). Expiry at `now >= until_ms` is
+    **clock-derived on read** without mutating storage — expired deferral rows
+    simply stop matching at read time and are cleaned up on the next explicit
+    `task resume`, `stage resume`, or `stage claim --resume-deferred` (an
+    expired `resume` returns `applied = false`).
+  * `blocked_by_dependencies` (rule 7): any stored edge whose predecessor is not
+    accepted blocks, regardless of the predecessor's `required` flag. `required`
+    governs `task complete`, never eligibility.
+  * `externally_blocked` (rule 8): a claim holder submitted the latest attempt
+    with `--outcome blocked`. Unlike `failed` or `rejected` (which leave the
+    stage `eligible` immediately), `blocked` keeps the stage non-eligible until
+    an actor explicitly claims it with `--resume-blocked`.
+* **Why `deferred` still blocks `task complete` if `required`.** `task complete`
+  (and `--complete-task`) checks every non-superseded stage with
+  `required = true` and requires each one to hold an `accepted` attempt
+  (`required_stages_incomplete`). Because a `deferred` stage has no accepted
+  attempt (acceptance outranks deferral at rule 2), deferring a required stage
+  never bypasses completion — to finish without it, mark it `--optional` or
+  `stage supersede` it.
+* **Resuming on claim (`--resume-blocked`, `--resume-deferred`).**
+  `stage claim --resume-blocked` bypasses rule 8 (`externally_blocked`), and
+  `stage claim --resume-deferred` bypasses a stage-level deferral at rule 6 and
+  atomically deletes the `stage_deferrals` row in the same transaction as
+  acquiring the claim and attempt. Neither flag overrides a task-level deferral
+  (`task_deferred`), unmet dependencies (`dependencies_unmet`), an open claim,
+  or a pending-review attempt.
 
-`task show` returns, per stage: `state`, `eligible`, `assignee`,
-`superseded_by`, `open_claim` and `latest_attempt` (highest `attempt_number`).
+`task show` returns `deferral` (when the task itself has an active deferral) and,
+per stage: `state`, `eligible`, `assignee`, `superseded_by`, `open_claim`,
+`latest_attempt` (with `evidence_count`), `deferral`, and `blocker_reason`.
 `eligible_stage_ids` is sorted by canonical stage id.
 
 ---
@@ -195,9 +230,10 @@ administrative verbs. In the meantime `stage claim` is refused with
 
 | Verb | Who | Preconditions | Effect |
 |---|---|---|---|
-| `stage claim` | any actor, or only the assignee when one is set | stage is `eligible`; no open claim | writes `claim` + `active` attempt |
+| `stage claim` | any actor, or only the assignee when one is set | stage is `eligible` (or `externally_blocked` with `--resume-blocked`, or stage-`deferred` with `--resume-deferred`); no open claim | clears any `stage_deferrals` row; writes `claim` + `active` attempt |
 | `stage renew` | the current claim holder | claim is the current `(id, generation)`, still open, and **not** stale | extends the lease from now |
 | `stage release` | holder, task owner or editor | claim is current and open (active **or** stale) | claim `ended`/`released`; attempt `interrupted`/`claim_released` |
+| `stage defer --claim-id --generation` | holder, task owner or editor | claim is current and open (active **or** stale); stage not superseded/accepted/pending review | atomically ends claim (`released`), interrupts attempt (`claim_released` with deferral reason), upserts `stage_deferrals`, and bumps `stages.version` |
 | `stage recover` | task owner or editor | claim is current and **stale** | claim `ended`/`recovered`; attempt `interrupted`/`claim_recovered` |
 | `stage transfer` | task owner or editor | claim is current and open | old claim `ended`/`transferred`, old attempt `interrupted`/`claim_transferred`, then a **new** claim at `generation + 1` and its `active` attempt for `--to` |
 | `stage submit` | the current claim holder | claim is the current `(id, generation)`, still open, and **not** stale | records the outcome, ends the claim with `submitted` |
@@ -246,7 +282,7 @@ A `submitted` attempt carries an execution outcome:
 |---|---|---|
 | `succeeded` | no | `review.state = "pending_review"` |
 | `failed` | yes | none — the stage becomes eligible again |
-| `blocked` | yes | none — the stage becomes eligible again |
+| `blocked` | yes | none — the stage becomes `externally_blocked` until claimed with `--resume-blocked` (or superseded) |
 
 Only `succeeded` is reviewable, so `failed + accepted` is unrepresentable. The
 review is a nested one-way state:
@@ -292,8 +328,12 @@ authority.
 | `task approver set` | ✔ | | | | | |
 | `stage approver set` | ✔ | | | | | |
 | `task complete` / `fail` / `cancel` | ✔ | | | | | |
+| `task defer` / `task resume` | ✔ | ✔ | | | | |
 | `stage add` / `edit` / `remove` | ✔ | ✔ | | | | |
-| `stage assign` / `supersede` | ✔ | ✔ | | | | |
+| `stage graph apply` | ✔ | ✔ (owner only when any node sets `approver`) | | | | |
+| `stage assign` / `supersede` / `resume` | ✔ | ✔ | | | | |
+| `stage defer` (without `--claim-id`) | ✔ | ✔ | | | | |
+| `stage defer --claim-id --generation` | ✔ | ✔ | | ✔ | | |
 | `stage depends add` / `remove` | ✔ | ✔ | | | | |
 | `stage claim` | | | ✔ (when an assignee is set) | | | ✔ (when unassigned) |
 | `stage renew` / `stage submit` | | | | ✔ | | |
@@ -389,6 +429,7 @@ produces no other exit codes.
 | `worktree_not_bound`, `dependency_not_found`, `stage_not_in_task`, `attempt_not_in_stage` | 3 | unbinding an unbound worktree, removing a missing edge, or cross-entity id mismatch |
 | `stale_version` | 4 | any `--expected-version` / `--expected-task-version` / `--expected-stage-version` write |
 | `claim_fenced` | 4 | `stage renew` / `submit` / `release` / `recover` / `transfer` with a superseded `(claim_id, generation)` |
+| `claim_not_open`, `attempt_not_active` | 4 | `conflict` in `src/storage/execution.rs` (and `src/storage/review.rs`) when a guarded write finds the claim already ended or the attempt no longer `active` |
 | `stage_already_claimed` | 4 | `stage claim` while a live open claim exists |
 | `stage_claim_stale` | 4 | `stage claim` while an expired claim still occupies the stage |
 | `stage_pending_review` | 4 | `stage edit`, `stage supersede`, `stage claim`, `stage depends add\|remove` while a stage awaits review |
@@ -399,7 +440,12 @@ produces no other exit codes.
 | `stage_has_active_attempt` | 5 | editing or superseding a stage with an open claim |
 | `stage_has_attempts` | 5 | `stage remove` on a stage that already has attempt history |
 | `dependencies_unmet` | 5 | claiming a stage whose predecessors are not accepted |
-| `dependency_cycle` | 5 | `stage depends add` that would close a cycle (includes `details.cycle`) |
+| `stage_externally_blocked` | 5 | `stage claim` without `--resume-blocked` when the latest attempt has `outcome = blocked` |
+| `stage_deferred` | 5 | `stage claim` without `--resume-deferred` while the stage has an active deferral |
+| `task_deferred` | 5 | `stage claim` while the parent task has an active deferral |
+| `task_has_open_claims` | 5 | `task defer` while any stage of the task has an open claim |
+| `defer_until_in_past` | 5 | `task defer` or `stage defer` with `--until` at or before `now` |
+| `dependency_cycle` | 5 | `stage depends add` or `stage graph apply` that would close a cycle (includes `details.cycle`) |
 | `claim_stale` | 5 | `stage renew` or `stage submit` on an expired lease |
 | `claim_not_stale` | 5 | `stage recover` on a live lease |
 | `actor_not_owner` | 5 | owner-only verbs |
@@ -416,6 +462,7 @@ produces no other exit codes.
 | `unsupported_version`, `schema_incomplete`, `partial_schema`, `foreign_schema`, `schema_collision`, `foreign_keys_unavailable`, `wal_unavailable` | 6 | schema or pragma incompatibility this binary cannot adopt |
 | `permission_denied`, `io`, `cwd_unavailable` | 6 | filesystem or working-directory errors |
 | `git_unavailable`, `unrecognized_repository`, `git_failed`, `missing_head`, `inconsistent_git_dirs`, `non_utf8_git_output`, `empty_git_path`, `unexpected_git_output`, `git_terminated`, `git_spawn_failed` | 6 | Git binary / broken-repository discovery failures |
+| `id_blob_length`, `unexpected_sqlite_type`, `empty_text`, `not_a_boolean`, `invalid_actor`, `invalid_version`, `invalid_generation`, `invalid_lease_ms`, `invalid_lease_window`, `invalid_timestamp`, `missing_timestamp`, `missing_reason`, `missing_payload`, `missing_disposition_reason`, `unexpected_disposition_reason`, `updated_before_created`, `target_id_mismatch`, `unknown_outcome`, `unknown_review_state`, `unknown_lifecycle`, `unknown_interruption_reason`, `unknown_execution_outcome`, `unknown_end_reason`, `unknown_disposition`, `unknown_target_entity` | 6 | `invalid_persisted_data` row-decoding failures in `src/storage/codec.rs` (`details.table`, `details.column`, `details.reason`) |
 | `storage_not_initialized`, `not_a_git_repository` | 0 | reported `context.state = "unavailable"` reasons in `status` / `repo inspect`, **not** errors (`repo register` on a non-Git path returns `usage` / exit 2 with `details.path`) |
 
 Idempotency-key conflicts emit `error.code = "conflict"` (exit 4) with

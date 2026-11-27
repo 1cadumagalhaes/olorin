@@ -56,9 +56,30 @@ documentation ([`docs/state-machine.md`](docs/state-machine.md),
 [`docs/installation.md`](docs/installation.md)).
 
 All gates (`fmt`, `clippy` with warnings as errors, release build, and the full
-test suite covering all 15/15 MVP spec invariants) pass with **456 tests, 0
-failed, 0 ignored**. Licensed under `AGPL-3.0-or-later` (`Cargo.toml` keeps
-`publish = false`).
+test suite covering all 15/15 MVP spec invariants) pass on the Phases 1–5 MVP
+baseline (**456 tests, 0 failed, 0 ignored**).
+
+### v0.2 additions (schema v5)
+
+v0.2 extends the store with schema v5 (100% additive on v1–v4, preserving every
+prior row and idempotency receipt) and expands the CLI to 49 leaf subcommands:
+
+* **Deferrals and resume:** `task defer` / `task resume` and `stage defer` /
+  `stage resume` (with `--snooze-ms` or RFC3339 `--until`, clock-derived expiry
+  on read without mutating storage, and atomic claim release via `stage defer
+  --claim-id --generation`), plus `stage claim --resume-deferred`.
+* **Explicit blocked state:** `stage submit --outcome blocked` transitions the
+  stage to `externally_blocked` until resumed with `stage claim
+  --resume-blocked`.
+* **Atomic stage-graph authoring:** `task create --graph-file | --graph-json`
+  (and `--approver`) and `stage graph apply` (supporting `-` for stdin).
+* **Richer querying and batching:** `task list`, `status --work` / `--owner`
+  with enriched `stage_counts` and `active_tasks`, `tasks` summaries in `work
+  list` / `work show`, `finding list --work | --task | --stage`, batch `evidence
+  add --batch-file | --batch-json`, `evidence_count` on `task show` / `stage
+  show`, and uniform `--session` / `--harness` across every write verb.
+
+Licensed under `AGPL-3.0-or-later` (`Cargo.toml` keeps `publish = false`).
 
 ## Requirements
 
@@ -81,7 +102,7 @@ make install    # cargo install --path . --locked
 ## Commands
 
 ```text
-olor status            [--path PATH] [--db-path PATH]
+olor status            [--path PATH] [--work WORK_ID] [--owner ACTOR] [--db-path PATH]
 olor repo register     --idempotency-key KEY --actor NAME
                        [--path PATH] [--db-path PATH] [--session ID] [--harness ID]
 olor repo list         [--db-path PATH]
@@ -97,19 +118,33 @@ olor worktree unbind   <WORKTREE_ID>
 olor work create       --idempotency-key KEY --actor NAME --title TITLE
                        [--description TEXT] [--repository REPOSITORY_ID]...
                        [--session ID] [--harness ID] [--db-path PATH]
-olor work list         [--repository REPOSITORY_ID] [--db-path PATH]
+olor work list         [--repository REPOSITORY_ID] [--limit N] [--cursor CURSOR] [--db-path PATH]
 olor work show         <WORK_ITEM_ID> [--db-path PATH]
 olor task create       --idempotency-key KEY --actor NAME --work WORK_ITEM_ID
                        --title TITLE [--description TEXT]
-                       [--simple [--claim [--lease-ms MS]]]
+                       [--simple [--claim [--lease-ms MS]]] [--approver ACTOR]
+                       [--graph-file PATH | --graph-json JSON]
                        [--session ID] [--harness ID] [--db-path PATH]
+olor task list         [--work WORK_ID] [--repository REPO_ID]
+                       [--status <all|open|completed|failed|cancelled>]
+                       [--owner ACTOR] [--deferred-only]
+                       [--limit N] [--cursor CURSOR] [--db-path PATH]
+olor task defer        <TASK_ID> --reason TEXT [--snooze-ms MS | --until RFC3339]
+                       --expected-version N
+                       --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                       [--db-path PATH]
+olor task resume       <TASK_ID> --expected-version N
+                       --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                       [--db-path PATH]
 olor task show         <TASK_ID> [--db-path PATH]
 olor task editors set  <TASK_ID> --expected-version N
                        [--add ACTOR]... [--remove ACTOR]...
-                       --idempotency-key KEY --actor NAME [--db-path PATH]
+                       --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                       [--db-path PATH]
 olor task approver set <TASK_ID> --expected-version N
                        [--approver ACTOR | --clear-approver]
-                       --idempotency-key KEY --actor NAME [--db-path PATH]
+                       --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                       [--db-path PATH]
 olor task complete     <TASK_ID> --expected-version N [--reason TEXT]
                        --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
                        [--db-path PATH]
@@ -121,15 +156,29 @@ olor task cancel       <TASK_ID> --expected-version N --reason TEXT
                        [--db-path PATH]
 olor stage add   --task TASK_ID --title TITLE [--description TEXT]
                  [--required | --optional] --expected-task-version N
-                 --idempotency-key KEY --actor NAME [--db-path PATH]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage graph apply --task TASK_ID --expected-task-version N
+                 (--file PATH | --json JSON)
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage defer <STAGE_ID> --reason TEXT [--snooze-ms MS | --until RFC3339]
+                 --expected-stage-version N [--claim-id CLAIM_ID --generation G]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage resume <STAGE_ID> --expected-stage-version N
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
 olor stage show  <STAGE_ID> [--db-path PATH]
 olor stage edit  <STAGE_ID> --expected-stage-version N
                  [--title TITLE] [--description TEXT | --clear-description]
                  [--required | --optional]
-                 --idempotency-key KEY --actor NAME [--db-path PATH]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
 olor stage approver set <STAGE_ID> --expected-stage-version N
                  [--approver ACTOR | --clear-approver]
-                 --idempotency-key KEY --actor NAME [--db-path PATH]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
 olor stage assign <STAGE_ID> --expected-stage-version N
                  [--assignee ACTOR | --clear-assignee]
                  --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
@@ -141,14 +190,17 @@ olor stage supersede <STAGE_ID> --title TITLE [--description TEXT]
                  [--db-path PATH]
 olor stage remove <STAGE_ID> --expected-task-version N
                  --expected-stage-version M
-                 --idempotency-key KEY --actor NAME [--db-path PATH]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
 olor stage depends add    <STAGE_ID> --on PREDECESSOR_STAGE_ID
                  --expected-task-version N
-                 --idempotency-key KEY --actor NAME [--db-path PATH]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
 olor stage depends remove <STAGE_ID> --on PREDECESSOR_STAGE_ID
                  --expected-task-version N
-                 --idempotency-key KEY --actor NAME [--db-path PATH]
-olor stage claim    <STAGE_ID> [--lease-ms MS]
+                 --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
+                 [--db-path PATH]
+olor stage claim    <STAGE_ID> [--lease-ms MS] [--resume-blocked] [--resume-deferred]
                  --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
                  [--db-path PATH]
 olor stage renew    <STAGE_ID> --claim-id CLAIM_ID --generation G [--lease-ms MS]
@@ -188,13 +240,16 @@ olor finding update <FINDING_ID> --expected-version N
                     [--db-path PATH]
 olor finding list   [--repository REPOSITORY_ID]
                     [--disposition <open|resolved|dismissed|deferred> | --unresolved-only]
-                    [--db-path PATH]
+                    [--work WORK_ID] [--task TASK_ID] [--stage STAGE_ID]
+                    [--limit N] [--cursor CURSOR] [--db-path PATH]
 olor finding show   <FINDING_ID> [--db-path PATH]
-olor evidence add   (--attempt ATTEMPT_ID | --finding FINDING_ID) --kind KIND
-                    [--ref TEXT] [--inline TEXT] [--description TEXT] [--source TEXT]
+olor evidence add   (--attempt ATTEMPT_ID | --finding FINDING_ID)
+                    (--kind KIND [--ref TEXT] [--inline TEXT] [--description TEXT] [--source TEXT]
+                    | --batch-file PATH | --batch-json JSON)
                     --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
                     [--db-path PATH]
-olor evidence list  (--attempt ATTEMPT_ID | --finding FINDING_ID) [--db-path PATH]
+olor evidence list  (--attempt ATTEMPT_ID | --finding FINDING_ID)
+                    [--limit N] [--cursor CURSOR] [--db-path PATH]
 olor ref add        (--work WORK_ITEM_ID | --task TASK_ID | --stage STAGE_ID
                     | --attempt ATTEMPT_ID | --finding FINDING_ID)
                     --system SYSTEM [--external-id ID] [--url URL] [--title TITLE]
@@ -265,7 +320,7 @@ $ olor work create --idempotency-key w-1 --actor me --title "Ship the work model
 # created or bound. The same key with the same request replays byte for byte.
 $ olor work list --repository repo_01a1eca4-6d97-723b-9de1-32280a55933d \
     --db-path /tmp/state/olorin.sqlite3
-{"schema_version":1,"ok":true,"command":"work.list","result":{"work_items":[{…}]}}
+{"schema_version":1,"ok":true,"command":"work.list","result":{"work_items":[{"work_item":{…},"repositories":[{…}],"bound_worktree_ids":[],"tasks":[],"tasks_total":0,"tasks_has_more":false}],"next_cursor":null,"has_more":false,"limit":50}}
 
 $ olor work show work_01a1ecb2-4a55-7c3e-9a10-6b3f8c2d1e47 \
     --db-path /tmp/state/olorin.sqlite3
@@ -283,7 +338,7 @@ $ olor task create --idempotency-key t-1 --actor me \
 # rows, empty lists mean there are none. One snapshot backs the whole answer.
 $ olor task show task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
     --db-path /tmp/state/olorin.sqlite3
-{"schema_version":1,"ok":true,"command":"task.show","result":{"task":{…},"stages":[],"dependencies":[]}}
+{"schema_version":1,"ok":true,"command":"task.show","result":{"task":{…},"deferral":null,"stages":[],"dependencies":[],"status":{"state":"open"},"eligible_stage_ids":[],"stage_states":[]}}
 
 # `--simple` creates the task and exactly one required stage, derived from the
 # task title and description, in one transaction and under one receipt.
@@ -293,6 +348,15 @@ $ olor task create --idempotency-key t-2 --actor me \
 {"schema_version":1,"ok":true,"command":"task.create","result":{"task":{…,"version":1},"stages":[{"id":"stage_01a1ed10-3f6e-7b1c-9a20-7c4d9e1f0a11","task_id":"task_01a1ed10-1c2f-7d3a-8b90-5e6f7a8b9c01","title":"Simple task","description":null,"required":true,"approver":null,"definition_revision":1,"version":1,"created_at_ms":1794975000000}]}}
 # Repeating the command returns the same document; repeating it without
 # `--simple` is a conflict (exit 4), because the request bytes differ.
+
+# `--graph-json` (or `--graph-file`) creates stages and dependency edges in one
+# atomic transaction and returns `dependencies` plus `key_to_stage_id`.
+$ olor task create --idempotency-key t-3 --actor me \
+    --work work_01a1ecb2-4a55-7c3e-9a10-6b3f8c2d1e47 \
+    --title "Graph task" \
+    --graph-json '{"stages":[{"key":"plan","title":"Plan","required":true},{"key":"impl","title":"Impl","required":true,"depends_on":["plan"]}]}' \
+    --db-path /tmp/state/olorin.sqlite3
+{"schema_version":1,"ok":true,"command":"task.create","result":{"task":{…,"version":1},"stages":[{…},{…}],"dependencies":[{"stage_id":"stage_…","depends_on_stage_id":"stage_…","created_at_ms":1794975050000}],"key_to_stage_id":{"impl":"stage_…","plan":"stage_…"}}}
 
 # A stage is a local definition with its own version and definition revision.
 # `stage add` is a graph edit: it advances the task version (1 -> 2).
@@ -317,7 +381,7 @@ $ olor stage approver set stage_01a1ed20-5a7c-7c2b-9d10-8f2a3b4c5d01 \
 # the effective approver right now (stage override, then task default, owner).
 $ olor stage show stage_01a1ed20-5a7c-7c2b-9d10-8f2a3b4c5d01 \
     --db-path /tmp/state/olorin.sqlite3
-{"schema_version":1,"ok":true,"command":"stage.show","result":{"stage":{…,"approver":"reviewer"},"dependencies":[],"effective_approver":"reviewer"}}
+{"schema_version":1,"ok":true,"command":"stage.show","result":{"stage":{…,"approver":"reviewer"},"dependencies":[],"effective_approver":"reviewer","task_status":{"state":"open"},"state":"eligible","eligible":true,"assignee":null,"superseded_by":null,"open_claim":null,"attempts":[],"deferral":null,"blocker_reason":null}}
 
 # Removing a stage needs both versions and zero incident edges; it never edits
 # another stage's dependencies for you.
@@ -371,16 +435,20 @@ $ olor task editors set task_01a1ecd4-ebbf-724a-bb0a-589be7584c77 \
 # exit 5
 ```
 
-`work list` orders by `created_at_ms` then id; a work item's repositories are
-ordered by `canonical_git_common_dir`. A task's editors are sorted, its stages
+`work list` orders by `created_at_ms` then id; each work item's nested `tasks`
+contains at most 200 entries ordered by `(created_at_ms, id)`, with exact
+`tasks_total` and `tasks_has_more` fields (there is no nested cursor). Totals
+are SQL-aggregated rather than counted by loading every task. A work item's
+repositories are ordered by `canonical_git_common_dir`. A task's editors are
+sorted, its stages
 are ordered by `created_at_ms` then id, and its dependency edges by both stage
 ids (`stage show` lists every edge incident to the stage in that same order).
 The pure graph validator orders ready stages by canonical stage id, so a
 `dependency_cycle` witness is the same loop for the same stored graph. An
-existing v1, v2 or v3 database is migrated to v4 by the first write command,
+existing v1, v2, v3 or v4 database is migrated to v5 by the first write command,
 additively and inside one `BEGIN IMMEDIATE` transaction: every prior row and
 idempotency receipt stays intact and replays byte for byte. Reads never migrate:
-a v0–v3 database is `migration_required` and a v5+ database is `schema_too_new`
+a v0–v4 database is `migration_required` and a v6+ database is `schema_too_new`
 (both exit 6).
 
 A linked worktree (`git worktree add`) is a separate worktree row with
