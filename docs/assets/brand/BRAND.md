@@ -39,6 +39,18 @@ All assets live under `docs/assets/brand/`, use pure self-contained SVG (no `<te
 
 ---
 
+## GitHub settings
+
+Two PNGs, because GitHub accepts neither SVG nor a URL for these fields:
+
+| file | where it goes | size |
+|---|---|---|
+| [`github/olorin-avatar.png`](./github/olorin-avatar.png) | repository → Settings → avatar | 1024 × 1024 |
+| [`github/olorin-social-preview.png`](./github/olorin-social-preview.png) | Settings → Social preview | 1280 × 640 |
+
+Open the file on GitHub and use **Raw → save**, then upload it in the settings
+page; there is no way to point GitHub at the file in the repository.
+
 ## README Usage
 
 ### Standard centered `<img>` snippet
