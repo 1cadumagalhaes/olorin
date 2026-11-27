@@ -827,11 +827,17 @@ fn list_deferred_task_page(
             break;
         }
         let batch_len = candidates.len();
+        // Hydrate the whole candidate batch in one call: one statement per
+        // relation for up to MAX_PAGE_LIMIT rows, instead of one full hydration
+        // per candidate. Rows past a full page are simply re-read next time.
+        let summaries = load_task_summaries_for_records(conn, db_path, candidates, now)?;
+        if summaries.len() != batch_len {
+            return Err(OlorError::internal(
+                "deferred task batch was not hydrated completely",
+            ));
+        }
         let mut consumed = 0usize;
-        for candidate in candidates {
-            let summary = load_task_summaries_for_records(conn, db_path, vec![candidate], now)?
-                .pop()
-                .ok_or_else(|| OlorError::internal("deferred task summary was not hydrated"))?;
+        for summary in summaries {
             let mut key = summary
                 .task
                 .created_at_ms
