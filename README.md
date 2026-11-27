@@ -73,6 +73,12 @@ prior row and idempotency receipt) and expands the CLI to 49 leaf subcommands:
   --resume-blocked`.
 * **Atomic stage-graph authoring:** `task create --graph-file | --graph-json`
   (and `--approver`) and `stage graph apply` (supporting `-` for stdin).
+* **Bounded reads:** every list verb (`work`, `task`, `finding`, `evidence`)
+  takes `--limit` (default 50, cap 200) and an opaque `--cursor`, and returns
+  `next_cursor` / `has_more`. `status` keeps complete aggregate counters while
+  paging `active_tasks` (`active_tasks_total`, `active_tasks_has_more`), and
+  `work list` reports `tasks_total` / `tasks_has_more` instead of silently
+  truncating nested tasks.
 * **Richer querying and batching:** `task list`, `status --work` / `--owner`
   with enriched `stage_counts` and `active_tasks`, `tasks` summaries in `work
   list` / `work show`, `finding list --work | --task | --stage`, batch `evidence
