@@ -30,6 +30,16 @@ olor work create --title "<objective>" --repository <REPO> --idempotency-key <KE
 
 Use the `repository.id` from status or register as `<REPO>`, and the returned work item id as `<WORK>`. Review history with `olor task list --work <WORK>` and `olor work show <WORK>`. They show completed and open work. Never lose track of done or remaining.
 
+### Reading state: scope and pages
+
+List verbs resolve the same repository `status` does, from `--path` (default `.`): `work list`, `task list` and `finding list` return only that repository's rows and report `scope: "repository"` plus `repository_id`. Widen with `--all-repositories` (`scope: "global"`), or target another project with `--repository <ID>`, which wins over both. An explicit entity filter (`--work`, `--task`, `--stage`) is never narrowed by the implicit scope — it answers with `scope: "global"` so a work item of another repository is not silently reported as empty.
+
+Reads are paged. `--limit` defaults to 50 and accepts 1–200; `next_cursor` continues a listing and `has_more` says whether one exists. Cursors are opaque and bound to the scope they were minted in: replaying one under another repository is a `usage` error, not a silent jump.
+
+`olor status` keeps the aggregate counters complete (`stage_counts`, `unresolved_findings`) while `active_tasks` is a single page — `active_tasks_total` gives the real count and `active_tasks_has_more` says whether the page was cut, so never conclude "nothing remains" from the array alone.
+
+After upgrading the binary, `olor migrate` upgrades an existing state file in place and reports `{applied, from, to}`. `make install` runs it; a read never migrates. On a fresh machine it answers `storage_not_initialized` and creates nothing.
+
 ## 2. Orchestrator and coordinator playbook
 
 The coordinator owns the graph, claims, evidence, submissions, and task closure by default. The Graph Engineering loop is plan the DAG, execute stages, attach evidence, review, reconcile new work, and check status. Repeat it until the pre-stop gate passes.

@@ -28,12 +28,12 @@ All assets live under `docs/assets/brand/`, use pure self-contained SVG (no `<te
 | [`olorin-mark-accent.svg`](./olorin-mark-accent.svg) | Accent-led glyph (Starlight frame, Mist step) | `0 0 24 24` | 541 B | Dark surfaces |
 | [`olorin-mark-mono.svg`](./olorin-mark-mono.svg) | Single-color glyph using `stroke="currentColor"` | `0 0 24 24` | 556 B | Any (inherits CSS `color`; black standalone) |
 | [`olorin-tile.svg`](./olorin-tile.svg) | Rounded-square icon tile (`#1E5B88` fill, `#F1F5F9` mark) | `0 0 24 24` | 644 B | Favicons, repo/org avatars, app tiles |
-| [`olorin-lockup-gsf.svg`](./olorin-lockup-gsf.svg) | **Primary lockup**: mark on top, `Olorin` in Google Sans Flex 600 + rule + Tengwar below | `~157 × 76` | 6.2 KB | Light surfaces |
-| [`olorin-lockup-gsf-inverse.svg`](./olorin-lockup-gsf-inverse.svg) | Same, inverse | `~157 × 76` | 6.2 KB | Dark surfaces |
-| [`olorin-lockup-jbm.svg`](./olorin-lockup-jbm.svg) | Alternative wordmark in JetBrains Mono 500, same layout | `~156 × 73` | 6.0 KB | Light surfaces |
-| [`olorin-lockup-jbm-inverse.svg`](./olorin-lockup-jbm-inverse.svg) | Same, inverse | `~156 × 73` | 6.0 KB | Dark surfaces |
-| [`olorin-lockup.svg`](./olorin-lockup.svg) | Compact single-line lockup (Inter 600), for side-by-side use | `0 0 174 38` | 6.4 KB | Light surfaces |
-| [`olorin-lockup-inverse.svg`](./olorin-lockup-inverse.svg) | Compact single-line lockup, inverse | `0 0 174 38` | 6.4 KB | Dark surfaces |
+| [`olorin-lockup-gsf.svg`](./olorin-lockup-gsf.svg) | **Primary lockup**: mark on top, `Olorin` in Google Sans Flex 600 + rule + Tengwar below | `~158 × 99` | 7.0 KB | Light surfaces — README lockup |
+| [`olorin-lockup-gsf-inverse.svg`](./olorin-lockup-gsf-inverse.svg) | Same, inverse | `~158 × 99` | 7.0 KB | Dark surfaces |
+| [`olorin-lockup-jbm.svg`](./olorin-lockup-jbm.svg) | Alternative wordmark in JetBrains Mono 500, same layout | `~157 × 99` | 6.9 KB | Light surfaces |
+| [`olorin-lockup-jbm-inverse.svg`](./olorin-lockup-jbm-inverse.svg) | Same, inverse | `~157 × 99` | 6.9 KB | Dark surfaces |
+| [`olorin-lockup.svg`](./olorin-lockup.svg) | Compact single-line lockup (Inter 600), for side-by-side use | `0 0 190 52` | 6.5 KB | Light surfaces — use at small sizes |
+| [`olorin-lockup-inverse.svg`](./olorin-lockup-inverse.svg) | Compact single-line lockup, inverse | `0 0 190 52` | 6.5 KB | Dark surfaces |
 
 ---
 
@@ -73,7 +73,9 @@ Automatically swaps between light and dark lockups on GitHub:
 | Tile (`olorin-tile.svg`) | `16 × 16 px` | `32 × 32 px` / `64 × 64 px` | `0.25 ×` tile width on all sides |
 | Horizontal lockup (`olorin-lockup*.svg`) | `24 px` height (`~156 px` wide) | `32 px` – `44 px` height | `0.5 ×` lockup height on all sides |
 
-Keep the horizontal lockup at or above `24 px` height so the Tengwar *tehtar* (curls and dot) remain sharp. There is no stacked lockup: the name and the Tengwar always sit side by side, separated by the hairline rule. Do not distort aspect ratios, add drop shadows, apply gradients, or recolor individual Tengwar glyphs differently from the accent role.
+Both lockup layouts exist: **stacked** (mark on top, `Olorin | Olórin` below) is the README hero, and **inline** (one line) is for narrow or small placements.
+
+Size rules, measured by rendering rather than guessed: below `48 px` the calligraphic Tengwar loses its *tehtar* and hairlines, so the stacked lockup is for `≥ 64 px` display (the README uses `120`). For `32–44 px` use the inline lockup, which spends its height on the text instead of on the mark. The mark itself stays legible at `16 px`. Do not distort aspect ratios, add drop shadows, apply gradients, or recolor individual Tengwar glyphs differently from the accent role.
 
 ---
 
