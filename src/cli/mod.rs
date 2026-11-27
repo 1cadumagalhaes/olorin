@@ -149,6 +149,7 @@
 //! exit code carries the error class.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -164,25 +165,28 @@ use crate::ids::{
     AttemptId, ClaimId, FindingId, RepositoryId, StageId, TaskId, WorkItemId, WorktreeId,
 };
 use crate::models::{
-    AcceptAttemptRequest, ActorMetadata, AddEvidenceRequest, AddExternalRefRequest,
-    AddFindingRequest, AddStageDependencyRequest, AddStageRequest, AssignStageRequest,
-    BindWorktreeRequest, ClaimStageRequest, CloseTaskRequest, CreateSimpleClaimedTaskRequest,
-    CreateTaskRequest, CreateWorkItemRequest, EditStageRequest, EvidenceList, EvidenceTarget,
-    ExternalRefList, ExternalRefTarget, FindingDisposition, FindingList, FindingOrigin,
-    ListFindingsFilter, RecoverClaimRequest, RegisterRepositoryRequest, RejectAttemptRequest,
-    ReleaseClaimRequest, RemoveStageDependencyRequest, RemoveStageRequest, RenewClaimRequest,
-    RepositoryList, SetTaskApproverRequest, SetTaskEditorsRequest, StageApproverRequest,
-    SubmitAttemptRequest, SubmitOutcomeKind, SupersedeStageRequest, TaskClosureOutcomeKind,
-    TransferClaimRequest, UnbindWorktreeRequest, UpdateFindingRequest, WorkItemList,
-    validate_actor, validate_description, validate_evidence_kind, validate_external_id,
-    validate_external_system, validate_inline_evidence, validate_optional_reason, validate_reason,
-    validate_reference, validate_source, validate_title,
+    AcceptAttemptRequest, ActorMetadata, AddEvidenceBatchRequest, AddEvidenceRequest,
+    AddExternalRefRequest, AddFindingRequest, AddStageDependencyRequest, AddStageRequest,
+    ApplyStageGraphRequest, AssignStageRequest, BindWorktreeRequest, ClaimStageRequest,
+    CloseTaskRequest, CreateGraphTaskRequest, CreateSimpleClaimedTaskRequest, CreateTaskRequest,
+    CreateWorkItemRequest, DeferStageRequest, DeferTaskRequest, EditStageRequest, EvidenceItemSpec,
+    EvidenceList, EvidenceTarget, ExternalRefList, ExternalRefTarget, FindingDisposition,
+    FindingList, FindingOrigin, ListFindingsFilter, ListTasksFilter, RecoverClaimRequest,
+    RegisterRepositoryRequest, RejectAttemptRequest, ReleaseClaimRequest,
+    RemoveStageDependencyRequest, RemoveStageRequest, RenewClaimRequest, RepositoryList,
+    ResumeStageRequest, ResumeTaskRequest, SetTaskApproverRequest, SetTaskEditorsRequest,
+    StageApproverRequest, StageGraphSpec, SubmitAttemptRequest, SubmitOutcomeKind,
+    SupersedeStageRequest, TaskClosureOutcomeKind, TaskStatusFilter, TransferClaimRequest,
+    UnbindWorktreeRequest, UpdateFindingRequest, WorkItemList, validate_actor,
+    validate_description, validate_evidence_kind, validate_external_id, validate_external_system,
+    validate_inline_evidence, validate_optional_reason, validate_reason, validate_reference,
+    validate_source, validate_title,
 };
 use crate::output::{ErrorDocument, SuccessDocument, render};
 use crate::status;
 use crate::storage::Database;
 use crate::telemetry::{self, TelemetryEvent, TelemetryKind};
-use crate::time::LeaseDuration;
+use crate::time::{LeaseDuration, SnoozeDuration, Timestamp};
 use crate::version::{Generation, Version};
 
 /// Frozen `command` ids used in the JSON envelope.
@@ -197,10 +201,16 @@ pub const COMMAND_WORK_LIST: &str = "work.list";
 pub const COMMAND_WORK_SHOW: &str = "work.show";
 pub const COMMAND_TASK_CREATE: &str = "task.create";
 pub const COMMAND_TASK_SHOW: &str = "task.show";
+pub const COMMAND_TASK_LIST: &str = "task.list";
+pub const COMMAND_TASK_DEFER: &str = "task.defer";
+pub const COMMAND_TASK_RESUME: &str = "task.resume";
 pub const COMMAND_TASK_EDITORS_SET: &str = "task.editors.set";
 pub const COMMAND_TASK_APPROVER_SET: &str = "task.approver.set";
 pub const COMMAND_STAGE_ADD: &str = "stage.add";
 pub const COMMAND_STAGE_SHOW: &str = "stage.show";
+pub const COMMAND_STAGE_GRAPH_APPLY: &str = "stage.graph.apply";
+pub const COMMAND_STAGE_DEFER: &str = "stage.defer";
+pub const COMMAND_STAGE_RESUME: &str = "stage.resume";
 pub const COMMAND_STAGE_EDIT: &str = "stage.edit";
 pub const COMMAND_STAGE_APPROVER_SET: &str = "stage.approver.set";
 pub const COMMAND_STAGE_REMOVE: &str = "stage.remove";
@@ -257,6 +267,12 @@ pub enum Command {
         /// Path to inspect; defaults to the current directory.
         #[arg(long, value_name = "PATH")]
         path: Option<PathBuf>,
+        /// Restrict workflow status to a work item.
+        #[arg(long, value_name = "WORK_ID")]
+        work: Option<String>,
+        /// Restrict workflow status to tasks owned by this actor.
+        #[arg(long, value_name = "ACTOR")]
+        owner: Option<String>,
     },
     /// Explicit repository registry operations.
     Repo {
@@ -393,6 +409,21 @@ pub enum FindingCommand {
         /// Only findings still `open`.
         #[arg(long = "unresolved-only")]
         unresolved_only: bool,
+        /// Restrict findings to this work item.
+        #[arg(long)]
+        work: Option<String>,
+        /// Restrict findings to this task.
+        #[arg(long)]
+        task: Option<String>,
+        /// Restrict findings to this stage.
+        #[arg(long)]
+        stage: Option<String>,
+        /// Maximum rows to return (1–200).
+        #[arg(long, default_value_t = 50, allow_hyphen_values = true)]
+        limit: i64,
+        /// Continue after this opaque pagination cursor.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Show one finding with its evidence and external references (read-only).
     Show {
@@ -437,8 +468,14 @@ pub enum EvidenceCommand {
         #[arg(long, value_name = "FINDING_ID")]
         finding: Option<String>,
         /// Evidence kind token, e.g. `log`, `snippet`, `screenshot`.
-        #[arg(long, value_name = "KIND")]
-        kind: String,
+        #[arg(long, value_name = "KIND", conflicts_with_all = ["batch_file", "batch_json"])]
+        kind: Option<String>,
+        /// Read multiple evidence records from a JSON file.
+        #[arg(long, value_name = "PATH", conflicts_with = "batch_json", conflicts_with_all = ["kind", "reference", "inline", "description", "source"])]
+        batch_file: Option<PathBuf>,
+        /// Provide multiple evidence records as JSON text.
+        #[arg(long, value_name = "JSON", conflicts_with = "batch_file", conflicts_with_all = ["kind", "reference", "inline", "description", "source"])]
+        batch_json: Option<String>,
         /// Outside reference (path, URL, id); at least one of `--ref`/`--inline`.
         #[arg(long = "ref", value_name = "TEXT")]
         reference: Option<String>,
@@ -472,6 +509,12 @@ pub enum EvidenceCommand {
         /// Finding whose evidence is listed.
         #[arg(long, value_name = "FINDING_ID")]
         finding: Option<String>,
+        /// Maximum rows to return (1–200).
+        #[arg(long, default_value_t = 50, allow_hyphen_values = true)]
+        limit: i64,
+        /// Continue after this opaque pagination cursor.
+        #[arg(long)]
+        cursor: Option<String>,
     },
 }
 
@@ -608,6 +651,12 @@ pub enum WorkCommand {
         /// Restrict to work items associated with this registered repository.
         #[arg(long = "repository", value_name = "REPOSITORY_ID")]
         repository: Option<String>,
+        /// Maximum rows to return (1–200).
+        #[arg(long, default_value_t = 50, allow_hyphen_values = true)]
+        limit: i64,
+        /// Continue after this opaque pagination cursor.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Show one work item (read-only).
     Show {
@@ -656,6 +705,88 @@ pub enum TaskCommand {
         /// Lease for the `--claim` claim, in milliseconds; requires `--claim`.
         #[arg(long, value_name = "MS")]
         lease_ms: Option<i64>,
+        /// Default actor allowed to approve stages.
+        #[arg(long, value_name = "ACTOR")]
+        approver: Option<String>,
+        /// Read the stage graph specification from a JSON file.
+        #[arg(long, value_name = "PATH", conflicts_with = "graph_json", conflicts_with_all = ["simple", "claim", "lease_ms"])]
+        graph_file: Option<PathBuf>,
+        /// Provide the stage graph specification as JSON text.
+        #[arg(long, value_name = "JSON", conflicts_with = "graph_file", conflicts_with_all = ["simple", "claim", "lease_ms"])]
+        graph_json: Option<String>,
+    },
+    /// List tasks with optional status and ownership filters.
+    List {
+        /// Restrict to a work item.
+        #[arg(long, value_name = "WORK_ID")]
+        work: Option<String>,
+        /// Restrict to a repository.
+        #[arg(long, value_name = "REPO_ID")]
+        repository: Option<String>,
+        /// Select tasks with this closure status.
+        #[arg(long, value_enum, default_value = "all")]
+        status: TaskStatusFilterArg,
+        /// Restrict to tasks owned by this actor.
+        #[arg(long, value_name = "ACTOR")]
+        owner: Option<String>,
+        /// Return only tasks with an active task or stage deferral.
+        #[arg(long)]
+        deferred_only: bool,
+        /// Maximum rows to return (1–200).
+        #[arg(long, default_value_t = 50, allow_hyphen_values = true)]
+        limit: i64,
+        /// Continue after this opaque pagination cursor.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Defer an open task until resumed or its deadline passes.
+    Defer {
+        /// Task id in canonical text form.
+        task: String,
+        /// Why the task is deferred.
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Defer for this many milliseconds; excludes `--until`.
+        #[arg(long, value_name = "MS", conflicts_with = "until")]
+        snooze_ms: Option<i64>,
+        /// Defer until this RFC3339 timestamp.
+        #[arg(long, value_name = "RFC3339")]
+        until: Option<String>,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_version: i64,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must own or edit the task.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the deferral.
+        #[arg(long)]
+        session: Option<String>,
+        /// Advisory harness recorded with the deferral.
+        #[arg(long)]
+        harness: Option<String>,
+    },
+    /// Resume an open task by clearing its deferral.
+    Resume {
+        /// Task id in canonical text form.
+        task: String,
+        /// Version the caller believes is current.
+        #[arg(long, value_name = "N")]
+        expected_version: i64,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        /// Advisory actor; must own or edit the task.
+        #[arg(long, value_name = "NAME")]
+        actor: String,
+        /// Advisory session recorded with the resume.
+        #[arg(long)]
+        session: Option<String>,
+        /// Advisory harness recorded with the resume.
+        #[arg(long)]
+        harness: Option<String>,
     },
     /// Show one task with its stages and dependency edges (read-only).
     Show {
@@ -747,6 +878,27 @@ pub enum TaskCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TaskStatusFilterArg {
+    All,
+    Open,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStatusFilterArg {
+    const fn filter(self) -> TaskStatusFilter {
+        match self {
+            Self::All => TaskStatusFilter::All,
+            Self::Open => TaskStatusFilter::Open,
+            Self::Completed => TaskStatusFilter::Completed,
+            Self::Failed => TaskStatusFilter::Failed,
+            Self::Cancelled => TaskStatusFilter::Cancelled,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum TaskEditorsCommand {
     /// Add or remove editors (owner only).
@@ -772,6 +924,10 @@ pub enum TaskEditorsCommand {
         /// Advisory actor; must be the recorded owner.
         #[arg(long, value_name = "NAME")]
         actor: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
     },
 }
 
@@ -799,6 +955,10 @@ pub enum TaskApproverCommand {
         /// Advisory actor; must be the recorded owner.
         #[arg(long, value_name = "NAME")]
         actor: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
     },
 }
 
@@ -833,6 +993,69 @@ pub enum StageCommand {
         /// Advisory actor; must be the owner or an editor.
         #[arg(long, value_name = "NAME")]
         actor: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
+    },
+    Graph {
+        #[command(subcommand)]
+        command: StageGraphCommand,
+    },
+    /// Defer a stage, optionally releasing the caller's claim.
+    Defer {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Why the stage is deferred.
+        #[arg(long)]
+        reason: String,
+        /// Defer for this many milliseconds; excludes `--until`.
+        #[arg(long, conflicts_with = "until")]
+        snooze_ms: Option<i64>,
+        /// Defer until this RFC3339 timestamp.
+        #[arg(long)]
+        until: Option<String>,
+        /// Version the caller believes is current.
+        #[arg(long)]
+        expected_stage_version: i64,
+        /// Release this claim as part of deferring.
+        #[arg(long)]
+        claim_id: Option<String>,
+        /// Fencing generation paired with `--claim-id`.
+        #[arg(long)]
+        generation: Option<i64>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long)]
+        idempotency_key: String,
+        /// Advisory actor; must own or edit the task.
+        #[arg(long)]
+        actor: String,
+        /// Advisory session recorded with the deferral.
+        #[arg(long)]
+        session: Option<String>,
+        /// Advisory harness recorded with the deferral.
+        #[arg(long)]
+        harness: Option<String>,
+    },
+    /// Resume a stage by clearing its deferral.
+    Resume {
+        /// Stage id in canonical text form.
+        stage: String,
+        /// Version the caller believes is current.
+        #[arg(long)]
+        expected_stage_version: i64,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long)]
+        idempotency_key: String,
+        /// Advisory actor; must own or edit the task.
+        #[arg(long)]
+        actor: String,
+        /// Advisory session recorded with the resume.
+        #[arg(long)]
+        session: Option<String>,
+        /// Advisory harness recorded with the resume.
+        #[arg(long)]
+        harness: Option<String>,
     },
     /// Show one stage with its incident dependency edges (read-only).
     Show {
@@ -870,6 +1093,10 @@ pub enum StageCommand {
         /// Advisory actor; must be the owner or an editor.
         #[arg(long, value_name = "NAME")]
         actor: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
     },
     /// The explicit approver override of a stage.
     Approver {
@@ -897,6 +1124,10 @@ pub enum StageCommand {
         /// Advisory actor; must be the owner or an editor.
         #[arg(long, value_name = "NAME")]
         actor: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
     },
     /// Set or clear the explicit assignee of one stage (owner or editor).
     ///
@@ -991,6 +1222,12 @@ pub enum StageCommand {
         /// Advisory harness recorded with the claim.
         #[arg(long, value_name = "ID")]
         harness: Option<String>,
+        /// Allow a new attempt after the latest blocked attempt.
+        #[arg(long)]
+        resume_blocked: bool,
+        /// Clear an active stage deferral while claiming.
+        #[arg(long)]
+        resume_deferred: bool,
     },
     /// Extend the lease of the caller's own claim.
     ///
@@ -1222,6 +1459,37 @@ impl SubmitOutcomeArg {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum StageGraphCommand {
+    /// Apply a batch of stage definitions and dependency edges.
+    Apply {
+        /// Task id in canonical text form.
+        #[arg(long)]
+        task: String,
+        /// Task version the caller believes is current.
+        #[arg(long)]
+        expected_task_version: i64,
+        /// Read the graph specification from a JSON file.
+        #[arg(long, conflicts_with = "json", required_unless_present = "json")]
+        file: Option<PathBuf>,
+        /// Provide the graph specification as JSON text.
+        #[arg(long, conflicts_with = "file", required_unless_present = "file")]
+        json: Option<String>,
+        /// Caller-supplied idempotency key for this exact request.
+        #[arg(long)]
+        idempotency_key: String,
+        /// Advisory actor; must own or edit the task.
+        #[arg(long)]
+        actor: String,
+        /// Advisory session recorded with the graph edit.
+        #[arg(long)]
+        session: Option<String>,
+        /// Advisory harness recorded with the graph edit.
+        #[arg(long)]
+        harness: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum StageApproverCommand {
     /// Set or clear a stage's approver override (owner only).
     ///
@@ -1245,6 +1513,10 @@ pub enum StageApproverCommand {
         /// Advisory actor; must be the recorded owner.
         #[arg(long, value_name = "NAME")]
         actor: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
     },
 }
 
@@ -1270,6 +1542,10 @@ pub enum StageDependsCommand {
         /// Advisory actor; must be the owner or an editor.
         #[arg(long, value_name = "NAME")]
         actor: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
     },
     /// Remove `STAGE depends on PREDECESSOR` from the task's graph.
     ///
@@ -1290,6 +1566,10 @@ pub enum StageDependsCommand {
         /// Advisory actor; must be the owner or an editor.
         #[arg(long, value_name = "NAME")]
         actor: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        harness: Option<String>,
     },
 }
 
@@ -1484,6 +1764,18 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 harness,
                 ..
             }
+            | TaskCommand::Defer {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | TaskCommand::Resume {
+                actor,
+                session,
+                harness,
+                ..
+            }
             | TaskCommand::Complete {
                 actor,
                 session,
@@ -1503,25 +1795,90 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 ..
             } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
             TaskCommand::Editors {
-                command: TaskEditorsCommand::Set { actor, .. },
+                command:
+                    TaskEditorsCommand::Set {
+                        actor,
+                        session,
+                        harness,
+                        ..
+                    },
             }
             | TaskCommand::Approver {
-                command: TaskApproverCommand::Set { actor, .. },
-            } => (Some(actor.as_str()), None, None),
-            TaskCommand::Show { .. } => (None, None, None),
+                command:
+                    TaskApproverCommand::Set {
+                        actor,
+                        session,
+                        harness,
+                        ..
+                    },
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            TaskCommand::Show { .. } | TaskCommand::List { .. } => (None, None, None),
         },
         Command::Stage { command } => match command {
             StageCommand::Show { .. } => (None, None, None),
-            StageCommand::Add { actor, .. }
-            | StageCommand::Edit { actor, .. }
-            | StageCommand::Remove { actor, .. }
-            | StageCommand::Approver {
-                command: StageApproverCommand::Set { actor, .. },
+            StageCommand::Add {
+                actor,
+                session,
+                harness,
+                ..
             }
-            | StageCommand::Depends {
+            | StageCommand::Edit {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Remove {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Approver {
                 command:
-                    StageDependsCommand::Add { actor, .. } | StageDependsCommand::Remove { actor, .. },
-            } => (Some(actor.as_str()), None, None),
+                    StageApproverCommand::Set {
+                        actor,
+                        session,
+                        harness,
+                        ..
+                    },
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            StageCommand::Depends {
+                command:
+                    StageDependsCommand::Add {
+                        actor,
+                        session,
+                        harness,
+                        ..
+                    }
+                    | StageDependsCommand::Remove {
+                        actor,
+                        session,
+                        harness,
+                        ..
+                    },
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            StageCommand::Graph {
+                command:
+                    StageGraphCommand::Apply {
+                        actor,
+                        session,
+                        harness,
+                        ..
+                    },
+            }
+            | StageCommand::Defer {
+                actor,
+                session,
+                harness,
+                ..
+            }
+            | StageCommand::Resume {
+                actor,
+                session,
+                harness,
+                ..
+            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
             StageCommand::Assign {
                 actor,
                 session,
@@ -1636,6 +1993,9 @@ fn command_id(command: &Command) -> &'static str {
         Command::Task { command } => match command {
             TaskCommand::Create { .. } => COMMAND_TASK_CREATE,
             TaskCommand::Show { .. } => COMMAND_TASK_SHOW,
+            TaskCommand::List { .. } => COMMAND_TASK_LIST,
+            TaskCommand::Defer { .. } => COMMAND_TASK_DEFER,
+            TaskCommand::Resume { .. } => COMMAND_TASK_RESUME,
             TaskCommand::Editors {
                 command: TaskEditorsCommand::Set { .. },
             } => COMMAND_TASK_EDITORS_SET,
@@ -1649,6 +2009,9 @@ fn command_id(command: &Command) -> &'static str {
         Command::Stage { command } => match command {
             StageCommand::Add { .. } => COMMAND_STAGE_ADD,
             StageCommand::Show { .. } => COMMAND_STAGE_SHOW,
+            StageCommand::Graph { .. } => COMMAND_STAGE_GRAPH_APPLY,
+            StageCommand::Defer { .. } => COMMAND_STAGE_DEFER,
+            StageCommand::Resume { .. } => COMMAND_STAGE_RESUME,
             StageCommand::Edit { .. } => COMMAND_STAGE_EDIT,
             StageCommand::Approver {
                 command: StageApproverCommand::Set { .. },
@@ -1696,10 +2059,19 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
     let Cli { db_path, command } = cli;
 
     match command {
-        Command::Status { path } => {
+        Command::Status { path, work, owner } => {
+            let work_item_id = work.as_deref().map(parse_work_item_id).transpose()?;
+            let owner = owner.map(|value| validate_actor(&value)).transpose()?;
             let db_path = resolve_db_path(db_path.as_deref())?;
             let target = resolve_path(path)?;
-            let report = status::report(&db_path, &target)?;
+            let report = status::report_filtered(
+                &db_path,
+                &target,
+                &crate::models::StatusWorkflowFilter {
+                    work_item_id,
+                    owner,
+                },
+            )?;
             Ok(emit_success(COMMAND_STATUS, &report))
         }
         Command::Repo { command } => match command {
@@ -1802,7 +2174,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let outcome = database.create_work_item(&request)?;
                 Ok(emit_success(COMMAND_WORK_CREATE, &outcome))
             }
-            WorkCommand::List { repository } => {
+            WorkCommand::List {
+                repository,
+                limit,
+                cursor,
+            } => {
                 let repository = repository
                     .as_deref()
                     .map(|text| {
@@ -1812,12 +2188,19 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                         })
                     })
                     .transpose()?;
+                validate_page_args(limit, cursor.as_deref(), b'w')?;
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let database = status::open_read_only_current(&db_path)?;
-                let work_items = database.list_work_items(repository)?;
+                let (work_items, next_cursor, has_more) =
+                    database.list_work_items_page(repository, limit, cursor.as_deref())?;
                 Ok(emit_success(
                     COMMAND_WORK_LIST,
-                    &WorkItemList { work_items },
+                    &WorkItemList {
+                        work_items,
+                        next_cursor,
+                        has_more,
+                        limit,
+                    },
                 ))
             }
             WorkCommand::Show { work_item } => {
@@ -1843,6 +2226,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 simple,
                 claim,
                 lease_ms,
+                approver,
+                graph_file,
+                graph_json,
             } => {
                 // `--claim` needs the one stage `--simple` creates, and a lease
                 // only exists once there is a claim to bound. Both are refused
@@ -1864,12 +2250,38 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let title = validate_title(&title)?;
                 let description = validate_description(description.as_deref())?;
                 let lease_ms = parse_lease_ms(lease_ms)?;
+                let approver = approver.map(|value| validate_actor(&value)).transpose()?;
+                if claim && approver.is_some() {
+                    return Err(
+                        OlorError::usage("--approver cannot be combined with --claim")
+                            .with_detail("field", json!("approver")),
+                    );
+                }
+                let graph = match (graph_file, graph_json) {
+                    (Some(path), None) => Some(parse_json_payload(&path, "graph")?),
+                    (None, Some(text)) => Some(parse_json_text(&text, "graph")?),
+                    (None, None) => None,
+                    (Some(_), Some(_)) => unreachable!("clap enforces graph source exclusivity"),
+                };
 
+                if let Some(graph) = &graph {
+                    crate::storage::validate_stage_graph_spec(graph)?;
+                }
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let mut database = Database::open_read_write(&db_path)?;
                 // Both shortcuts keep the plain `task.create` receipt and
                 // return the same outcome type, so the envelope is identical.
-                let outcome = if claim {
+                let outcome = if let Some(graph) = graph {
+                    database.create_graph_task(&CreateGraphTaskRequest {
+                        idempotency_key,
+                        actor,
+                        work_item_id,
+                        title,
+                        description,
+                        default_approver: approver,
+                        graph,
+                    })?
+                } else if claim {
                     database.create_simple_claimed_task(&CreateSimpleClaimedTaskRequest {
                         idempotency_key,
                         actor,
@@ -1886,9 +2298,38 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                         title,
                         description,
                         simple,
+                        default_approver: approver,
                     })?
                 };
                 Ok(emit_success(COMMAND_TASK_CREATE, &outcome))
+            }
+            TaskCommand::List {
+                work,
+                repository,
+                status: status_filter,
+                owner,
+                deferred_only,
+                limit,
+                cursor,
+            } => {
+                let work_item_id = work.as_deref().map(parse_work_item_id).transpose()?;
+                let repository_id = repository.as_deref().map(parse_repository_id).transpose()?;
+                let owner = owner.map(|value| validate_actor(&value)).transpose()?;
+                let filter = ListTasksFilter {
+                    work_item_id,
+                    repository_id,
+                    status: status_filter.filter(),
+                    owner,
+                    deferred_only,
+                    limit,
+                    cursor,
+                };
+                validate_page_args(limit, filter.cursor.as_deref(), b't')?;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let database = status::open_read_only_current(&db_path)?;
+                let now = Timestamp::now()?;
+                let outcome = database.list_tasks(&filter, now)?;
+                Ok(emit_success(COMMAND_TASK_LIST, &outcome))
             }
             TaskCommand::Show { task } => {
                 let task = TaskId::parse(&task).map_err(|error| {
@@ -1909,6 +2350,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                         remove,
                         idempotency_key,
                         actor,
+                        session,
+                        harness,
                     },
             } => {
                 let task_id = TaskId::parse(&task).map_err(|error| {
@@ -1919,7 +2362,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
                     OlorError::usage(format!("invalid --idempotency-key: {error}"))
                 })?;
-                let actor = ActorMetadata::parse(actor, None, None)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
                 for candidate in &add {
                     validate_actor(candidate)?;
                 }
@@ -1949,6 +2392,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                         clear_approver,
                         idempotency_key,
                         actor,
+                        session,
+                        harness,
                     },
             } => {
                 let task_id = TaskId::parse(&task).map_err(|error| {
@@ -1959,7 +2404,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
                     OlorError::usage(format!("invalid --idempotency-key: {error}"))
                 })?;
-                let actor = ActorMetadata::parse(actor, None, None)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
 
                 // The verb sets an approver; silence is not a request.
                 let approver = match (approver, clear_approver) {
@@ -1988,6 +2433,64 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 };
                 let outcome = database.set_task_approver(&request)?;
                 Ok(emit_success(COMMAND_TASK_APPROVER_SET, &outcome))
+            }
+            TaskCommand::Defer {
+                task,
+                reason,
+                snooze_ms,
+                until,
+                expected_version,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let task_id = parse_task_id(&task)?;
+                let expected_version = parse_expected_version(expected_version)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+                let reason = validate_reason(&reason)?;
+                let snooze_ms = snooze_ms.map(SnoozeDuration::from_millis).transpose()?;
+                let until_ms = until.as_deref().map(Timestamp::parse_rfc3339).transpose()?;
+                if snooze_ms.is_some() && until_ms.is_some() {
+                    return Err(OlorError::usage(
+                        "--snooze-ms and --until are mutually exclusive",
+                    ));
+                }
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let outcome = database.defer_task(&DeferTaskRequest {
+                    idempotency_key,
+                    actor,
+                    task_id,
+                    reason,
+                    until_ms,
+                    snooze_ms,
+                    expected_version,
+                })?;
+                Ok(emit_success(COMMAND_TASK_DEFER, &outcome))
+            }
+            TaskCommand::Resume {
+                task,
+                expected_version,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let task_id = parse_task_id(&task)?;
+                let expected_version = parse_expected_version(expected_version)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let outcome = database.resume_task(&ResumeTaskRequest {
+                    idempotency_key,
+                    actor,
+                    task_id,
+                    expected_version,
+                })?;
+                Ok(emit_success(COMMAND_TASK_RESUME, &outcome))
             }
             TaskCommand::Complete {
                 task,
@@ -2054,6 +2557,114 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
             ),
         },
         Command::Stage { command } => match command {
+            StageCommand::Graph {
+                command:
+                    StageGraphCommand::Apply {
+                        task,
+                        expected_task_version,
+                        file,
+                        json: graph_json,
+                        idempotency_key,
+                        actor,
+                        session,
+                        harness,
+                    },
+            } => {
+                let task_id = parse_task_id(&task)?;
+                let expected_task_version = parse_expected_version(expected_task_version)?;
+                let graph: StageGraphSpec = match (file, graph_json) {
+                    (Some(path), None) => parse_json_payload(&path, "graph")?,
+                    (None, Some(text)) => parse_json_text(&text, "graph")?,
+                    _ => {
+                        return Err(OlorError::usage(
+                            "exactly one of --file or --json is required",
+                        )
+                        .with_detail("field", json!("graph")));
+                    }
+                };
+                crate::storage::validate_stage_graph_spec(&graph)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let outcome = database.apply_stage_graph(&ApplyStageGraphRequest {
+                    idempotency_key,
+                    actor,
+                    task_id,
+                    expected_task_version,
+                    graph,
+                })?;
+                Ok(emit_success(COMMAND_STAGE_GRAPH_APPLY, &outcome))
+            }
+            StageCommand::Defer {
+                stage,
+                reason,
+                snooze_ms,
+                until,
+                expected_stage_version,
+                claim_id,
+                generation,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let stage_id = parse_stage_id(&stage)?;
+                let expected_stage_version = parse_expected_version(expected_stage_version)?;
+                if claim_id.is_some() != generation.is_some() {
+                    return Err(OlorError::usage(
+                        "--claim-id and --generation must be provided together",
+                    ));
+                }
+                let claim_id = claim_id.as_deref().map(parse_claim_id).transpose()?;
+                let generation = generation.map(parse_generation).transpose()?;
+                let reason = validate_reason(&reason)?;
+                let snooze_ms = snooze_ms.map(SnoozeDuration::from_millis).transpose()?;
+                let until_ms = until.as_deref().map(Timestamp::parse_rfc3339).transpose()?;
+                if snooze_ms.is_some() && until_ms.is_some() {
+                    return Err(OlorError::usage(
+                        "--snooze-ms and --until are mutually exclusive",
+                    ));
+                }
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let outcome = database.defer_stage(&DeferStageRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    reason,
+                    until_ms,
+                    snooze_ms,
+                    expected_stage_version,
+                    claim_id,
+                    generation,
+                })?;
+                Ok(emit_success(COMMAND_STAGE_DEFER, &outcome))
+            }
+            StageCommand::Resume {
+                stage,
+                expected_stage_version,
+                idempotency_key,
+                actor,
+                session,
+                harness,
+            } => {
+                let stage_id = parse_stage_id(&stage)?;
+                let expected_stage_version = parse_expected_version(expected_stage_version)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let outcome = database.resume_stage(&ResumeStageRequest {
+                    idempotency_key,
+                    actor,
+                    stage_id,
+                    expected_stage_version,
+                })?;
+                Ok(emit_success(COMMAND_STAGE_RESUME, &outcome))
+            }
             StageCommand::Add {
                 task,
                 title,
@@ -2063,6 +2674,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 expected_task_version,
                 idempotency_key,
                 actor,
+                session,
+                harness,
             } => {
                 let task_id = parse_task_id(&task)?;
                 let required = match resolve_required_flag(required, optional)? {
@@ -2077,7 +2690,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
                     OlorError::usage(format!("invalid --idempotency-key: {error}"))
                 })?;
-                let actor = ActorMetadata::parse(actor, None, None)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
                 let title = validate_title(&title)?;
                 let description = validate_description(description.as_deref())?;
 
@@ -2115,6 +2728,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 optional,
                 idempotency_key,
                 actor,
+                session,
+                harness,
             } => {
                 let stage_id = parse_stage_id(&stage)?;
                 let required = resolve_required_flag(required, optional)?;
@@ -2122,7 +2737,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
                     OlorError::usage(format!("invalid --idempotency-key: {error}"))
                 })?;
-                let actor = ActorMetadata::parse(actor, None, None)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
                 if description.is_some() && clear_description {
                     return Err(OlorError::usage(
                         "--description and --clear-description are mutually exclusive",
@@ -2160,6 +2775,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                         clear_approver,
                         idempotency_key,
                         actor,
+                        session,
+                        harness,
                     },
             } => {
                 let stage_id = parse_stage_id(&stage)?;
@@ -2167,7 +2784,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
                     OlorError::usage(format!("invalid --idempotency-key: {error}"))
                 })?;
-                let actor = ActorMetadata::parse(actor, None, None)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
 
                 // The verb sets an approver; silence is not a request.
                 let approver = match (approver, clear_approver) {
@@ -2204,6 +2821,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                     expected_task_version,
                     idempotency_key,
                     actor,
+                    session,
+                    harness,
                 } => {
                     let (
                         stage_id,
@@ -2217,6 +2836,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                         expected_task_version,
                         idempotency_key,
                         actor,
+                        session,
+                        harness,
                     )?;
                     let db_path = resolve_db_path(db_path.as_deref())?;
                     let mut database = Database::open_read_write(&db_path)?;
@@ -2236,6 +2857,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                     expected_task_version,
                     idempotency_key,
                     actor,
+                    session,
+                    harness,
                 } => {
                     let (
                         stage_id,
@@ -2249,6 +2872,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                         expected_task_version,
                         idempotency_key,
                         actor,
+                        session,
+                        harness,
                     )?;
                     let db_path = resolve_db_path(db_path.as_deref())?;
                     let mut database = Database::open_read_write(&db_path)?;
@@ -2269,6 +2894,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 expected_stage_version,
                 idempotency_key,
                 actor,
+                session,
+                harness,
             } => {
                 let stage_id = parse_stage_id(&stage)?;
                 let expected_task_version = parse_expected_version(expected_task_version)?;
@@ -2276,7 +2903,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let idempotency_key = IdempotencyKey::parse(&idempotency_key).map_err(|error| {
                     OlorError::usage(format!("invalid --idempotency-key: {error}"))
                 })?;
-                let actor = ActorMetadata::parse(actor, None, None)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
 
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let mut database = Database::open_read_write(&db_path)?;
@@ -2384,6 +3011,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 actor,
                 session,
                 harness,
+                resume_blocked,
+                resume_deferred,
             } => {
                 let stage_id = parse_stage_id(&stage)?;
                 let lease_ms = parse_lease_ms(lease_ms)?;
@@ -2397,6 +3026,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                     actor,
                     stage_id,
                     lease_ms,
+                    resume_blocked,
+                    resume_deferred,
                 };
                 let outcome = database.claim_stage(&request)?;
                 Ok(emit_success(COMMAND_STAGE_CLAIM, &outcome))
@@ -2793,18 +3424,34 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 repository,
                 disposition,
                 unresolved_only,
+                work,
+                task,
+                stage,
+                limit,
+                cursor,
             } => {
                 let filter = ListFindingsFilter {
                     repository_id: repository.as_deref().map(parse_repository_id).transpose()?,
                     disposition: disposition.map(FindingDispositionArg::disposition),
                     unresolved_only,
+                    work_item_id: work.as_deref().map(parse_work_item_id).transpose()?,
+                    task_id: task.as_deref().map(parse_task_id).transpose()?,
+                    stage_id: stage.as_deref().map(parse_stage_id).transpose()?,
+                    limit,
+                    cursor,
                 };
+                validate_page_args(filter.limit, filter.cursor.as_deref(), b'f')?;
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let database = status::open_read_only_current(&db_path)?;
-                let findings = database.list_findings(&filter)?;
+                let (findings, next_cursor, has_more) = database.list_findings_page(&filter)?;
                 Ok(emit_success(
                     COMMAND_FINDING_LIST,
-                    &FindingList { findings },
+                    &FindingList {
+                        findings,
+                        next_cursor,
+                        has_more,
+                        limit,
+                    },
                 ))
             }
             FindingCommand::Show { finding } => {
@@ -2820,6 +3467,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 attempt,
                 finding,
                 kind,
+                batch_file,
+                batch_json,
                 reference,
                 inline,
                 description,
@@ -2830,7 +3479,39 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 harness,
             } => {
                 let target = resolve_evidence_target(attempt, finding)?;
-                let kind = validate_evidence_kind(&kind)?;
+                if let Some(payload) = batch_file
+                    .as_ref()
+                    .map(|path| parse_json_payload(path, "evidence"))
+                    .transpose()?
+                    .or(batch_json
+                        .as_ref()
+                        .map(|text| parse_json_text(text, "evidence"))
+                        .transpose()?)
+                {
+                    let items: Vec<EvidenceItemSpec> = payload;
+                    if items.is_empty() {
+                        return Err(OlorError::usage("evidence batch must not be empty")
+                            .with_detail("field", json!("evidence")));
+                    }
+                    validate_evidence_items(&items)?;
+                    let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                    let actor = ActorMetadata::parse(actor, session, harness)?;
+                    let db_path = resolve_db_path(db_path.as_deref())?;
+                    let mut database = Database::open_read_write(&db_path)?;
+                    let outcome = database.add_evidence_batch(&AddEvidenceBatchRequest {
+                        idempotency_key,
+                        actor,
+                        target,
+                        items,
+                    })?;
+                    return Ok(emit_success(COMMAND_EVIDENCE_ADD, &outcome));
+                }
+                let kind = validate_evidence_kind(kind.as_deref().ok_or_else(|| {
+                    OlorError::usage(
+                        "--kind is required unless --batch-file or --batch-json is provided",
+                    )
+                    .with_detail("field", json!("kind"))
+                })?)?;
                 let reference = reference
                     .as_deref()
                     .map(|text| validate_reference("reference", text))
@@ -2865,14 +3546,27 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let outcome = database.add_evidence(&request)?;
                 Ok(emit_success(COMMAND_EVIDENCE_ADD, &outcome))
             }
-            EvidenceCommand::List { attempt, finding } => {
+            EvidenceCommand::List {
+                attempt,
+                finding,
+                limit,
+                cursor,
+            } => {
                 let target = resolve_evidence_target(attempt, finding)?;
+                validate_page_args(limit, cursor.as_deref(), b'e')?;
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let database = status::open_read_only_current(&db_path)?;
-                let evidence = database.list_evidence(target)?;
+                let (evidence, next_cursor, has_more) =
+                    database.list_evidence_page(target, limit, cursor.as_deref())?;
                 Ok(emit_success(
                     COMMAND_EVIDENCE_LIST,
-                    &EvidenceList { target, evidence },
+                    &EvidenceList {
+                        target,
+                        evidence,
+                        next_cursor,
+                        has_more,
+                        limit,
+                    },
                 ))
             }
         },
@@ -3077,6 +3771,18 @@ fn resolve_external_ref_target(
 }
 
 /// A caller-supplied receipt key; the same text used by every write verb.
+/// Validate `--limit`/`--cursor` before any storage is opened.
+///
+/// A bad page argument is a caller mistake, so it must never be reported as a
+/// missing or unreadable database: storage errors belong to a valid request.
+fn validate_page_args(limit: i64, cursor: Option<&str>, kind: u8) -> Result<(), OlorError> {
+    crate::storage::validate_page_limit(limit)?;
+    if let Some(value) = cursor {
+        crate::storage::decode_page_cursor(value, kind, 24)?;
+    }
+    Ok(())
+}
+
 fn parse_idempotency_key(key: &str) -> Result<IdempotencyKey, OlorError> {
     IdempotencyKey::parse(key)
         .map_err(|error| OlorError::usage(format!("invalid --idempotency-key: {error}")))
@@ -3183,6 +3889,8 @@ fn parse_edge_mutation(
     expected_task_version: i64,
     idempotency_key: String,
     actor: String,
+    session: Option<String>,
+    harness: Option<String>,
 ) -> Result<(StageId, StageId, Version, IdempotencyKey, ActorMetadata), OlorError> {
     let stage_id = parse_stage_id(stage)?;
     let depends_on_stage_id = StageId::parse(on).map_err(|error| {
@@ -3192,7 +3900,7 @@ fn parse_edge_mutation(
     let expected_task_version = parse_expected_version(expected_task_version)?;
     let idempotency_key = IdempotencyKey::parse(&idempotency_key)
         .map_err(|error| OlorError::usage(format!("invalid --idempotency-key: {error}")))?;
-    let actor = ActorMetadata::parse(actor, None, None)?;
+    let actor = ActorMetadata::parse(actor, session, harness)?;
     Ok((
         stage_id,
         depends_on_stage_id,
@@ -3232,6 +3940,70 @@ fn resolve_path(path: Option<PathBuf>) -> Result<PathBuf, OlorError> {
 }
 
 /// `--db-path`, else the platform-default Olorin SQLite database path.
+fn parse_json_text<T: serde::de::DeserializeOwned>(
+    text: &str,
+    field: &str,
+) -> Result<T, OlorError> {
+    serde_json::from_str(text).map_err(|error| {
+        OlorError::usage(format!("invalid {field} JSON: {error}"))
+            .with_detail("field", json!(field))
+    })
+}
+
+fn parse_json_payload<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    field: &str,
+) -> Result<T, OlorError> {
+    let text = if path == Path::new("-") {
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|error| {
+                OlorError::usage(format!("cannot read {field} from stdin: {error}"))
+                    .with_detail("field", json!(field))
+            })?;
+        input
+    } else {
+        std::fs::read_to_string(path).map_err(|error| {
+            OlorError::usage(format!("cannot read {field} file: {error}"))
+                .with_detail("field", json!(field))
+        })?
+    };
+    parse_json_text(&text, field)
+}
+
+fn validate_evidence_items(items: &[EvidenceItemSpec]) -> Result<(), OlorError> {
+    for item in items {
+        validate_evidence_kind(&item.kind)?;
+        item.reference
+            .as_deref()
+            .map(|value| validate_reference("reference", value))
+            .transpose()?;
+        item.inline_text
+            .as_deref()
+            .map(validate_inline_evidence)
+            .transpose()?;
+        item.description
+            .as_deref()
+            .map(|value| validate_description(Some(value)))
+            .transpose()?;
+        item.source.as_deref().map(validate_source).transpose()?;
+        if item.reference.is_none() && item.inline_text.is_none() {
+            return Err(
+                OlorError::usage("each evidence item requires ref or inline")
+                    .with_detail("field", json!("evidence")),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_claim_id(text: &str) -> Result<ClaimId, OlorError> {
+    ClaimId::parse(text).map_err(|error| {
+        OlorError::usage(format!("invalid claim id: {error}")).with_detail("id", json!(text))
+    })
+}
+
 fn resolve_db_path(explicit: Option<&Path>) -> Result<PathBuf, OlorError> {
     crate::paths::resolve_db_path(explicit)
 }

@@ -65,8 +65,8 @@ pub(crate) const V3_TABLES: [&str; 15] = [
     "claims",
 ];
 
-/// Every table this binary owns, in creation order.
-pub(crate) const OWNED_TABLES: [&str; 19] = [
+/// Every table of v1 + v2 + v3 + v4, in creation order.
+pub(crate) const V4_TABLES: [&str; 19] = [
     "repositories",
     "repository_remotes",
     "worktrees",
@@ -86,6 +86,31 @@ pub(crate) const OWNED_TABLES: [&str; 19] = [
     "evidence",
     "external_refs",
     "worktree_work_item_bindings",
+];
+
+/// Every table this binary owns, in creation order.
+pub(crate) const OWNED_TABLES: [&str; 21] = [
+    "repositories",
+    "repository_remotes",
+    "worktrees",
+    "idempotency_keys",
+    "work_items",
+    "work_item_repositories",
+    "tasks",
+    "task_editors",
+    "stages",
+    "stage_dependencies",
+    "task_closures",
+    "stage_assignments",
+    "stage_supersessions",
+    "attempts",
+    "claims",
+    "findings",
+    "evidence",
+    "external_refs",
+    "worktree_work_item_bindings",
+    "stage_deferrals",
+    "task_deferrals",
 ];
 
 /// Every v2 object name (tables and indexes) that a v1 database must not use.
@@ -136,6 +161,9 @@ const V4_OBJECT_NAMES: [&str; 14] = [
     "worktree_work_item_bindings",
     "worktree_bindings_work_item",
 ];
+
+/// Every v5 object name (tables and index) that a v1..v4 database must not use.
+const V5_OBJECT_NAMES: [&str; 3] = ["stage_deferrals", "stage_deferrals_task", "task_deferrals"];
 
 /// Schema v1, verbatim from `docs/implementation-contract.md` §10.3.
 ///
@@ -635,6 +663,33 @@ CREATE INDEX worktree_bindings_work_item
     ON worktree_work_item_bindings (work_item_id, worktree_id);
 "#;
 
+/// Schema v5 adds deferral state without altering any existing table.
+pub(crate) const V5_DDL: &str = r#"
+CREATE TABLE stage_deferrals (
+    stage_id BLOB NOT NULL PRIMARY KEY CHECK (typeof(stage_id) = 'blob' AND length(stage_id) = 16),
+    task_id BLOB NOT NULL CHECK (typeof(task_id) = 'blob' AND length(task_id) = 16),
+    reason TEXT NOT NULL CHECK (length(reason) > 0),
+    until_ms INTEGER CHECK (until_ms IS NULL OR until_ms > 0),
+    deferred_at_ms INTEGER NOT NULL,
+    deferred_by_actor TEXT NOT NULL CHECK (length(deferred_by_actor) > 0),
+    deferred_by_session TEXT,
+    deferred_by_harness TEXT,
+    FOREIGN KEY (task_id, stage_id) REFERENCES stages (task_id, id) ON DELETE RESTRICT
+) STRICT;
+
+CREATE INDEX stage_deferrals_task ON stage_deferrals (task_id, stage_id);
+
+CREATE TABLE task_deferrals (
+    task_id BLOB NOT NULL PRIMARY KEY REFERENCES tasks(id) ON DELETE RESTRICT CHECK (typeof(task_id) = 'blob' AND length(task_id) = 16),
+    reason TEXT NOT NULL CHECK (length(reason) > 0),
+    until_ms INTEGER CHECK (until_ms IS NULL OR until_ms > 0),
+    deferred_at_ms INTEGER NOT NULL,
+    deferred_by_actor TEXT NOT NULL CHECK (length(deferred_by_actor) > 0),
+    deferred_by_session TEXT,
+    deferred_by_harness TEXT
+) STRICT;
+"#;
+
 /// Read `PRAGMA user_version`; `0` means no schema has ever been applied.
 pub(crate) fn user_version(conn: &Connection, db_path: &Path) -> Result<i64, OlorError> {
     conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -690,27 +745,39 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<(),
             apply_ddl(&tx, db_path, V2_DDL, "apply schema v2")?;
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
+            apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
         }
         1 => {
             ensure_tables_present(&tx, db_path, &V1_TABLES)?;
             refuse_collision(&tx, db_path, &V2_OBJECT_NAMES, 2)?;
             refuse_collision(&tx, db_path, &V3_OBJECT_NAMES, 3)?;
             refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
+            refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
             apply_ddl(&tx, db_path, V2_DDL, "apply schema v2")?;
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
+            apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
         }
         2 => {
             ensure_tables_present(&tx, db_path, &V2_TABLES)?;
             refuse_collision(&tx, db_path, &V3_OBJECT_NAMES, 3)?;
             refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
+            refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
+            apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
         }
         3 => {
             ensure_tables_present(&tx, db_path, &V3_TABLES)?;
             refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
+            refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
+            apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
+        }
+        4 => {
+            ensure_tables_present(&tx, db_path, &V4_TABLES)?;
+            refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
+            apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
         }
         other => return Err(unsupported_version(db_path, other)),
     }
@@ -777,9 +844,11 @@ fn refuse_collision(
     target_version: i64,
 ) -> Result<(), OlorError> {
     let existing = existing_objects(conn, db_path)?;
-    let collided = existing
-        .iter()
-        .find(|(kind, name)| kind == "table" && names.contains(&name.as_str()));
+    // SQLite compares identifiers case-insensitively for ASCII, so `STAGE_DEFERRALS`
+    // collides with `stage_deferrals` even though the bytes differ.
+    let collided = existing.iter().find(|(kind, name)| {
+        kind == "table" && names.iter().any(|needed| name.eq_ignore_ascii_case(needed))
+    });
     match collided {
         None => Ok(()),
         Some((kind, name)) => Err(OlorError::storage(format!(
@@ -973,12 +1042,11 @@ mod tests {
             apply_ddl(&conn, Path::new(":memory:"), ddl, context).expect(context);
         }
 
-        let mut expected: Vec<String> =
-            OWNED_TABLES.iter().map(|name| (*name).to_owned()).collect();
+        let mut expected: Vec<String> = V4_TABLES.iter().map(|name| (*name).to_owned()).collect();
         expected.sort();
         let tables = table_names(&conn);
         assert_eq!(tables, expected, "v4 adds no table we do not own");
-        assert_eq!(OWNED_TABLES.len(), 19);
+        assert_eq!(V4_TABLES.len(), 19);
 
         // Every v3 table survives the additive v4 DDL untouched.
         for table in V3_TABLES {
@@ -1007,6 +1075,48 @@ mod tests {
                     || indexes.iter().any(|index| index == name)),
             "every reserved v4 name must exist after the v4 DDL"
         );
+    }
+
+    #[test]
+    fn the_v5_ddl_is_additive_and_creates_the_deferral_tables() {
+        let conn = in_memory();
+        for (ddl, context) in [
+            (V1_DDL, "v1"),
+            (V2_DDL, "v2"),
+            (V3_DDL, "v3"),
+            (V4_DDL, "v4"),
+            (V5_DDL, "v5"),
+        ] {
+            apply_ddl(&conn, Path::new(":memory:"), ddl, context).expect(context);
+        }
+        let tables = table_names(&conn);
+        assert_eq!(tables.len(), 21);
+        assert!(tables.contains(&"stage_deferrals".to_owned()));
+        assert!(tables.contains(&"task_deferrals".to_owned()));
+        assert_eq!(V4_TABLES.len(), 19);
+        assert!(index_names(&conn).contains(&"stage_deferrals_task".to_owned()));
+        assert!(!V5_DDL.to_ascii_uppercase().contains("ALTER TABLE"));
+        assert!(
+            V5_OBJECT_NAMES
+                .iter()
+                .all(|name| tables.iter().any(|t| t == name)
+                    || index_names(&conn).iter().any(|i| i == name))
+        );
+    }
+
+    #[test]
+    fn the_v5_check_constraints_reject_contradictory_deferral_rows() {
+        let conn = in_memory();
+        for ddl in [V1_DDL, V2_DDL, V3_DDL, V4_DDL, V5_DDL] {
+            apply_ddl(&conn, Path::new(":memory:"), ddl, "apply schema").expect("schema applies");
+        }
+        for sql in [
+            "INSERT INTO task_deferrals(task_id,reason,deferred_at_ms,deferred_by_actor) VALUES (x'00','',0,'actor')",
+            "INSERT INTO task_deferrals(task_id,reason,until_ms,deferred_at_ms,deferred_by_actor) VALUES (x'00','reason',0,0,'actor')",
+            "INSERT INTO stage_deferrals(stage_id,task_id,reason,deferred_at_ms,deferred_by_actor) VALUES (x'00',x'00','reason',0,'actor')",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "constraint accepted: {sql}");
+        }
     }
 
     #[test]

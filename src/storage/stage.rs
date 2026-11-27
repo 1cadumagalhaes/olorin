@@ -243,7 +243,14 @@ impl Database {
             let superseded_by = helpers::load_stage_supersession(&db.conn, &db.db_path, record.id)?;
             let open_claim =
                 helpers::load_open_claim_for_stage(&db.conn, &db.db_path, record.id, now)?;
-            let attempts = helpers::load_stage_attempts(&db.conn, &db.db_path, record.id)?;
+            let mut attempts = helpers::load_stage_attempts(&db.conn, &db.db_path, record.id)?;
+            let stage_deferral = helpers::load_stage_deferral(&db.conn, &db.db_path, record.id)?;
+            let evidence_counts =
+                helpers::load_attempt_evidence_counts_for_stage(&db.conn, &db.db_path, record.id)?;
+            for attempt in &mut attempts {
+                attempt.evidence_count = Some(*evidence_counts.get(&attempt.id).unwrap_or(&0));
+            }
+            let task_deferral = helpers::load_task_deferral(&db.conn, &db.db_path, record.task_id)?;
             let attempts_by_stage =
                 helpers::load_task_attempts(&db.conn, &db.db_path, record.task_id)?;
             let accepted_stages = accepted_stage_ids(&attempts_by_stage);
@@ -256,8 +263,38 @@ impl Database {
                 &attempts,
                 &predecessor_ids,
                 &accepted_stages,
+                task_deferral.as_ref(),
+                stage_deferral.as_ref(),
+                now,
             );
 
+            let visible_deferral = if state == crate::models::StageExecutionState::Deferred {
+                stage_deferral
+                    .as_ref()
+                    .filter(|d| d.is_active_at(now))
+                    .cloned()
+                    .or_else(|| {
+                        task_deferral
+                            .as_ref()
+                            .filter(|d| d.is_active_at(now))
+                            .cloned()
+                    })
+            } else {
+                None
+            };
+            let blocker_reason = if state == crate::models::StageExecutionState::ExternallyBlocked {
+                attempts
+                    .iter()
+                    .max_by_key(|a| a.attempt_number)
+                    .and_then(|a| match &a.state {
+                        crate::models::AttemptLifecycle::Submitted {
+                            submission: crate::models::AttemptSubmission::Blocked { reason, .. },
+                        } => Some(reason.clone()),
+                        _ => None,
+                    })
+            } else {
+                None
+            };
             Ok(StageDetail {
                 stage: record,
                 dependencies,
@@ -268,6 +305,8 @@ impl Database {
                 assignee,
                 superseded_by,
                 open_claim,
+                deferral: visible_deferral,
+                blocker_reason,
                 attempts,
             })
         })
@@ -868,6 +907,14 @@ fn update_stage_approver(
 }
 
 fn delete_stage(conn: &Connection, db_path: &Path, stage: StageId) -> Result<(), OlorError> {
+    for (table, action) in [
+        ("stage_deferrals", "delete stage deferrals"),
+        ("stage_assignments", "delete stage assignments"),
+    ] {
+        let sql = format!("DELETE FROM {table} WHERE stage_id = ?1");
+        conn.execute(&sql, params![stage.to_blob().to_vec()])
+            .map_err(|error| super::conn::sql_failure(db_path, action, error))?;
+    }
     conn.execute(SQL_DELETE_STAGE, params![stage.to_blob().to_vec()])
         .map(|_| ())
         .map_err(|error| super::conn::sql_failure(db_path, "delete a stage", error))

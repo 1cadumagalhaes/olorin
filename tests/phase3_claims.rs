@@ -452,6 +452,7 @@ fn create_task(db: &mut Database, idempotency_key: &str, work_item: WorkItemId) 
         work_item_id: work_item,
         title: "Task title".to_owned(),
         description: Some("Task description".to_owned()),
+        default_approver: None,
         simple: false,
     })
     .expect("task is created")
@@ -502,6 +503,8 @@ fn claim_request(
         actor: actor(actor_name),
         stage_id: stage,
         lease_ms,
+        resume_blocked: false,
+        resume_deferred: false,
     }
 }
 
@@ -2624,6 +2627,7 @@ fn a_key_shared_with_another_task_create_flavour_conflicts() {
         work_item_id: work_item,
         title: "Plain simple".to_owned(),
         description: None,
+        default_approver: None,
         simple: true,
     })
     .expect("plain simple task is created");
@@ -2656,6 +2660,7 @@ fn a_key_shared_with_another_task_create_flavour_conflicts() {
             work_item_id: work_item,
             title: "Claimed simple".to_owned(),
             description: Some("Simple task description".to_owned()),
+            default_approver: None,
             simple: true,
         }),
         "task.create",

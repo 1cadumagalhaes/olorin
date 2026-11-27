@@ -49,14 +49,6 @@ const SQL_INSERT_ASSOCIATION: &str =
 const SQL_WORK_ITEM_BY_ID: &str =
     "SELECT id, title, description, version, created_at_ms FROM work_items WHERE id = ?1";
 
-const SQL_ALL_WORK_ITEMS: &str = "SELECT id, title, description, version, created_at_ms \
-     FROM work_items ORDER BY created_at_ms, id";
-
-const SQL_WORK_ITEMS_BY_REPOSITORY: &str = "SELECT w.id, w.title, w.description, w.version, \
-     w.created_at_ms FROM work_item_repositories f \
-     JOIN work_items w ON w.id = f.work_item_id \
-     WHERE f.repository_id = ?1 ORDER BY w.created_at_ms, w.id";
-
 const SQL_ALL_ASSOCIATIONS: &str = "SELECT m.work_item_id, r.id, r.canonical_git_common_dir, \
      r.created_at_ms FROM work_item_repositories m \
      JOIN repositories r ON r.id = m.repository_id \
@@ -185,37 +177,100 @@ impl Database {
     /// All work items, optionally only those associated with one repository.
     ///
     /// Ordered by `created_at_ms`, then id. Two statements inside one read
-    /// snapshot: no per-work-item query.
+    /// snapshot: no per-work-item query. The result is capped at
+    /// [`super::MAX_PAGE_LIMIT`] records.
     pub fn list_work_items(
         &self,
         repository: Option<RepositoryId>,
     ) -> Result<Vec<WorkItemDetail>, OlorError> {
+        Ok(self
+            .list_work_items_page(repository, super::MAX_PAGE_LIMIT, None)?
+            .0)
+    }
+
+    pub fn list_work_items_page(
+        &self,
+        repository: Option<RepositoryId>,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<WorkItemDetail>, Option<String>, bool), OlorError> {
+        let limit = super::validate_page_limit(limit)?;
         self.read_snapshot(|db| {
-            let records = work_items(&db.conn, &db.db_path, repository)?;
+            let now = crate::time::Timestamp::now()?;
+            let cursor_key = cursor
+                .map(|value| super::decode_page_cursor(value, b'w', 24))
+                .transpose()?;
+            let mut records = work_items(
+                &db.conn,
+                &db.db_path,
+                repository,
+                cursor_key.as_deref(),
+                limit + 1,
+            )?;
+            let has_more = records.len() > limit as usize;
+            if has_more {
+                records.pop();
+            }
+            let next_cursor = if has_more {
+                records.last().map(|record| {
+                    let mut key = record.created_at_ms.unix_millis().to_be_bytes().to_vec();
+                    key.extend_from_slice(&record.id.to_blob());
+                    super::encode_page_cursor(b'w', &key)
+                })
+            } else {
+                None
+            };
+            let work_item_ids = records.iter().map(|record| record.id).collect::<Vec<_>>();
+            let mut tasks = super::task::load_task_summaries_by_work_items(
+                &db.conn,
+                &db.db_path,
+                Some(&work_item_ids),
+                now,
+            )?;
             let mut grouped = associations(&db.conn, &db.db_path, repository)?;
             let mut bindings = bound_worktrees(&db.conn, &db.db_path, repository)?;
-            Ok(records
+            let details = records
                 .into_iter()
-                .map(|work_item| WorkItemDetail {
-                    repositories: grouped.remove(&work_item.id).unwrap_or_default(),
-                    bound_worktree_ids: bindings.remove(&work_item.id).unwrap_or_default(),
-                    work_item,
+                .map(|work_item| {
+                    let (tasks, tasks_total) = tasks
+                        .remove(&work_item.id)
+                        .unwrap_or_else(|| (Vec::new(), 0));
+                    WorkItemDetail {
+                        repositories: grouped.remove(&work_item.id).unwrap_or_default(),
+                        bound_worktree_ids: bindings.remove(&work_item.id).unwrap_or_default(),
+                        tasks_has_more: tasks_total > tasks.len() as i64,
+                        tasks,
+                        tasks_total,
+                        work_item,
+                    }
                 })
-                .collect())
+                .collect();
+            Ok((details, next_cursor, has_more))
         })
     }
 
     /// One work item plus its associated repositories. `not_found` when unknown.
     pub fn describe_work_item(&self, work_item: WorkItemId) -> Result<WorkItemDetail, OlorError> {
         self.read_snapshot(|db| {
+            let now = crate::time::Timestamp::now()?;
             let record = work_item_by_id(&db.conn, &db.db_path, work_item)?
                 .ok_or_else(|| OlorError::not_found(WorkItemId::ENTITY, work_item))?;
             let repositories = repositories_of(&db.conn, &db.db_path, work_item)?;
             let bound_worktree_ids = bound_worktrees_of(&db.conn, &db.db_path, work_item)?;
+            let mut tasks = super::task::load_task_summaries_by_work_items(
+                &db.conn,
+                &db.db_path,
+                Some(&[work_item]),
+                now,
+            )?;
+            let (tasks, tasks_total) = tasks.remove(&work_item).unwrap_or_else(|| (Vec::new(), 0));
             Ok(WorkItemDetail {
                 work_item: record,
                 repositories,
                 bound_worktree_ids,
+                tasks_has_more: tasks_total > tasks.len() as i64,
+                tasks,
+                tasks_total,
             })
         })
     }
@@ -262,39 +317,48 @@ fn work_items(
     conn: &Connection,
     db_path: &Path,
     repository: Option<RepositoryId>,
+    cursor: Option<&[u8]>,
+    limit: i64,
 ) -> Result<Vec<WorkItemRecord>, OlorError> {
-    let (sql, parameter) = match repository {
-        Some(repository) => (SQL_WORK_ITEMS_BY_REPOSITORY, Some(repository)),
-        None => (SQL_ALL_WORK_ITEMS, None),
+    let mut values = Vec::new();
+    let (from, mut conditions) = match repository {
+        Some(repo) => {
+            values.push(rusqlite::types::Value::Blob(repo.to_blob().to_vec()));
+            (
+                "work_item_repositories f JOIN work_items w ON w.id=f.work_item_id",
+                vec!["f.repository_id = ?".to_owned()],
+            )
+        }
+        None => ("work_items w", Vec::new()),
     };
+    if let Some(key) = cursor {
+        conditions.push("(w.created_at_ms, w.id) > (?, ?)".to_owned());
+        values.push(rusqlite::types::Value::Integer(i64::from_be_bytes(
+            key[..8].try_into().expect("cursor timestamp"),
+        )));
+        values.push(rusqlite::types::Value::Blob(key[8..].to_vec()));
+    }
+    values.push(rusqlite::types::Value::Integer(limit));
+    let where_clause = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", conditions.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT w.id, w.title, w.description, w.version, w.created_at_ms FROM {from} {where_clause} ORDER BY w.created_at_ms, w.id LIMIT ?"
+    );
     let mut statement = conn
-        .prepare(sql)
+        .prepare(&sql)
         .map_err(|error| super::conn::sql_failure(db_path, "prepare a work item listing", error))?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(values))
+        .map_err(|error| super::conn::sql_failure(db_path, "read work item listing", error))?;
     let mut records = Vec::new();
-    match parameter {
-        Some(repository) => {
-            let mut rows = statement
-                .query(params![repository.to_blob().to_vec()])
-                .map_err(|error| {
-                    super::conn::sql_failure(db_path, "list work items by repository", error)
-                })?;
-            while let Some(row) = rows.next().map_err(|error| {
-                super::conn::sql_failure(db_path, "list work items by repository", error)
-            })? {
-                records.push(codec::work_item_record(row)?);
-            }
-        }
-        None => {
-            let mut rows = statement
-                .query([])
-                .map_err(|error| super::conn::sql_failure(db_path, "list work items", error))?;
-            while let Some(row) = rows
-                .next()
-                .map_err(|error| super::conn::sql_failure(db_path, "list work items", error))?
-            {
-                records.push(codec::work_item_record(row)?);
-            }
-        }
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| super::conn::sql_failure(db_path, "read work item listing", error))?
+    {
+        records.push(codec::work_item_record(row)?);
     }
     Ok(records)
 }
@@ -586,26 +650,10 @@ mod tests {
             details
         };
 
-        let filtered = plan(SQL_WORK_ITEMS_BY_REPOSITORY, Some(hot)).join("\n");
-        assert!(
-            filtered.contains("work_item_repositories_repository"),
-            "the filtered list must search the reverse association index: {filtered}"
-        );
-        assert!(
-            !filtered.contains("SCAN work_item_repositories"),
-            "the filtered list must not scan the association table: {filtered}"
-        );
-
         let associations = plan(SQL_ASSOCIATIONS_BY_REPOSITORY, Some(hot)).join("\n");
         assert!(
             associations.contains("work_item_repositories_repository"),
             "association loading must use the same reverse index: {associations}"
-        );
-
-        let ordered = plan(SQL_ALL_WORK_ITEMS, None).join("\n");
-        assert!(
-            ordered.contains("work_items_created"),
-            "the unfiltered list must read work_items in its ordering index: {ordered}"
         );
 
         let _ = fs::remove_dir_all(&dir);

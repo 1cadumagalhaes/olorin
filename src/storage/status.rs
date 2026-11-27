@@ -8,10 +8,10 @@ use rusqlite::{Connection, params};
 use super::{Database, codec};
 use crate::error::OlorError;
 use crate::execution::evaluate_task_eligibility;
-use crate::ids::{RepositoryId, TaskId, WorkItemId, WorktreeId};
+use crate::ids::{RepositoryId, WorkItemId, WorktreeId};
 use crate::models::{
-    ActiveTaskSummary, RepositoryWorkflowSummary, StageExecutionState, TaskStatus,
-    WorkflowStageCounts,
+    ActiveTaskSummary, RepositoryWorkflowSummary, StageExecutionState, StatusStageItem,
+    StatusWorkflowFilter, TaskRecord, TaskStatus, WorkflowStageCounts,
 };
 use crate::time::Timestamp;
 
@@ -21,9 +21,10 @@ const SQL_REPOSITORY_WORK_ITEMS: &str =
     "SELECT work_item_id FROM work_item_repositories WHERE repository_id = ?1";
 const SQL_OPEN_FINDINGS_COUNT: &str =
     "SELECT COUNT(*) FROM findings WHERE repository_id = ?1 AND disposition = 'open'";
-const SQL_OPEN_TASKS_FOR_WORK_ITEM: &str = "SELECT t.id, t.work_item_id, t.title, t.created_at_ms \
+const SQL_OPEN_TASKS_FOR_WORK_ITEMS: &str = "SELECT t.id, t.work_item_id, t.title, t.description, \
+     t.owner_actor, t.default_approver_actor, t.version, t.created_at_ms \
      FROM tasks t LEFT JOIN task_closures tc ON tc.task_id = t.id \
-     WHERE t.work_item_id = ?1 AND tc.task_id IS NULL ORDER BY t.created_at_ms, t.id";
+     WHERE t.work_item_id IN ({marks}) AND tc.task_id IS NULL ORDER BY t.created_at_ms, t.id";
 
 impl Database {
     /// Summarize open workflow tasks associated with a repository without
@@ -32,6 +33,24 @@ impl Database {
         &self,
         repository_id: RepositoryId,
         worktree_id: Option<WorktreeId>,
+        now: Timestamp,
+    ) -> Result<RepositoryWorkflowSummary, OlorError> {
+        self.repository_workflow_summary_filtered(
+            repository_id,
+            worktree_id,
+            &StatusWorkflowFilter::default(),
+            now,
+        )
+    }
+
+    /// Summarize open workflow tasks associated with a repository matching
+    /// `filter`, without changing storage. The caller's read snapshot is reused
+    /// when present.
+    pub fn repository_workflow_summary_filtered(
+        &self,
+        repository_id: RepositoryId,
+        worktree_id: Option<WorktreeId>,
+        filter: &StatusWorkflowFilter,
         now: Timestamp,
     ) -> Result<RepositoryWorkflowSummary, OlorError> {
         self.read_snapshot(|database| {
@@ -60,6 +79,14 @@ impl Database {
             if let Some(work_item_id) = bound_work_item_id {
                 relevant_work_items.insert(work_item_id);
             }
+            if let Some(work_id) = filter.work_item_id {
+                if relevant_work_items.contains(&work_id) {
+                    relevant_work_items.clear();
+                    relevant_work_items.insert(work_id);
+                } else {
+                    relevant_work_items.clear();
+                }
+            }
 
             let unresolved_findings: i64 = database
                 .conn
@@ -76,99 +103,164 @@ impl Database {
                     )
                 })?;
 
-            let mut tasks = Vec::new();
-            for work_item_id in relevant_work_items {
-                tasks.extend(load_open_tasks(
-                    &database.conn,
-                    &database.db_path,
-                    work_item_id,
-                )?);
-            }
+            let active_tasks_total = count_open_tasks(
+                &database.conn,
+                &database.db_path,
+                &relevant_work_items,
+                filter.owner.as_deref(),
+            )?;
+            let mut tasks =
+                load_open_tasks(&database.conn, &database.db_path, &relevant_work_items)?;
             tasks.sort_by_key(|task| (task.created_at_ms, task.id));
-
-            let mut active_tasks = Vec::with_capacity(tasks.len());
+            if let Some(owner) = filter.owner.as_deref() {
+                tasks.retain(|task| task.owner == owner);
+            }
+            let mut active_tasks =
+                Vec::with_capacity(tasks.len().min(super::MAX_PAGE_LIMIT as usize));
             let mut stage_counts = WorkflowStageCounts::default();
-            for task in tasks {
-                let stages = super::task::stages_of(&database.conn, &database.db_path, task.id)?;
-                let dependencies =
-                    super::task::dependencies_of(&database.conn, &database.db_path, task.id)?;
-                let assignments = super::execution::load_task_assignments(
+            // Fan-out loaders use batches no larger than the 200-row page cap,
+            // keeping every task-id IN list below SQLite's variable limit.
+            for task_batch in tasks.chunks(super::MAX_PAGE_LIMIT as usize) {
+                let batch = super::task::load_task_summary_data(
                     &database.conn,
                     &database.db_path,
-                    task.id,
-                )?;
-                let supersessions = super::execution::load_task_supersessions(
-                    &database.conn,
-                    &database.db_path,
-                    task.id,
-                )?;
-                let open_claims = super::execution::load_open_claims_for_task(
-                    &database.conn,
-                    &database.db_path,
-                    task.id,
+                    task_batch,
                     now,
                 )?;
-                let attempts = super::execution::load_task_attempts(
-                    &database.conn,
-                    &database.db_path,
-                    task.id,
-                )?;
-                let (_, stage_states) = evaluate_task_eligibility(
-                    &TaskStatus::Open,
-                    &stages,
-                    &dependencies,
-                    &assignments,
-                    &supersessions,
-                    &open_claims,
-                    &attempts,
-                );
+                for task in task_batch.iter().cloned() {
+                    let stages = batch.stages.get(&task.id).cloned().unwrap_or_default();
+                    let dependencies = batch
+                        .dependencies
+                        .get(&task.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let assignments = batch.assignments.get(&task.id).cloned().unwrap_or_default();
+                    let supersessions = batch
+                        .supersessions
+                        .get(&task.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let open_claims = batch.open_claims.get(&task.id).cloned().unwrap_or_default();
+                    let attempts = batch.attempts.get(&task.id).cloned().unwrap_or_default();
+                    let task_deferral = batch.task_deferrals.get(&task.id).cloned();
+                    let stage_deferrals = batch
+                        .stage_deferrals
+                        .get(&task.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let (_, stage_states) = evaluate_task_eligibility(
+                        &TaskStatus::Open,
+                        &stages,
+                        &dependencies,
+                        &assignments,
+                        &supersessions,
+                        &open_claims,
+                        &attempts,
+                        task_deferral.as_ref(),
+                        &stage_deferrals,
+                        now,
+                    );
 
-                let mut summary = ActiveTaskSummary {
-                    task_id: task.id,
-                    work_item_id: task.work_item_id,
-                    title: task.title,
-                    eligible_stage_ids: Vec::new(),
-                    claimed_stage_ids: Vec::new(),
-                    stale_stage_ids: Vec::new(),
-                    submitted_stage_ids: Vec::new(),
-                };
-                for state in stage_states {
-                    match state.state {
-                        StageExecutionState::Eligible => {
-                            summary.eligible_stage_ids.push(state.stage_id);
-                            stage_counts.eligible += 1;
+                    let mut summary = ActiveTaskSummary {
+                        task_id: task.id,
+                        owner: task.owner,
+                        default_approver: task.default_approver,
+                        deferred: task_deferral.filter(|d| d.is_active_at(now)),
+                        required_accepted: 0,
+                        required_total: 0,
+                        externally_blocked_stage_ids: Vec::new(),
+                        deferred_stage_ids: Vec::new(),
+                        stages: Vec::new(),
+                        work_item_id: task.work_item_id,
+                        title: task.title,
+                        eligible_stage_ids: Vec::new(),
+                        claimed_stage_ids: Vec::new(),
+                        stale_stage_ids: Vec::new(),
+                        submitted_stage_ids: Vec::new(),
+                    };
+                    for (stage, state) in stages.iter().zip(stage_states) {
+                        if stage.required && state.state != StageExecutionState::Superseded {
+                            summary.required_total += 1;
+                            if state.state == StageExecutionState::Accepted {
+                                summary.required_accepted += 1;
+                            }
                         }
-                        StageExecutionState::Claimed => {
-                            summary.claimed_stage_ids.push(state.stage_id);
-                            stage_counts.claimed += 1;
+                        match state.state {
+                            StageExecutionState::Eligible => {
+                                summary.eligible_stage_ids.push(state.stage_id);
+                                stage_counts.eligible += 1;
+                            }
+                            StageExecutionState::Claimed => {
+                                summary.claimed_stage_ids.push(state.stage_id);
+                                stage_counts.claimed += 1;
+                            }
+                            StageExecutionState::Stale => {
+                                summary.stale_stage_ids.push(state.stage_id);
+                                stage_counts.stale += 1;
+                            }
+                            StageExecutionState::Submitted => {
+                                summary.submitted_stage_ids.push(state.stage_id);
+                                stage_counts.submitted += 1;
+                            }
+                            StageExecutionState::ExternallyBlocked => {
+                                summary.externally_blocked_stage_ids.push(state.stage_id);
+                                stage_counts.externally_blocked += 1;
+                            }
+                            StageExecutionState::Deferred => {
+                                summary.deferred_stage_ids.push(state.stage_id);
+                                stage_counts.deferred += 1;
+                            }
+                            StageExecutionState::BlockedByDependencies => {
+                                stage_counts.blocked_by_dependencies += 1;
+                            }
+                            StageExecutionState::Accepted => {
+                                stage_counts.accepted += 1;
+                            }
+                            StageExecutionState::Superseded | StageExecutionState::TaskClosed => {}
                         }
-                        StageExecutionState::Stale => {
-                            summary.stale_stage_ids.push(state.stage_id);
-                            stage_counts.stale += 1;
+                        if !matches!(
+                            state.state,
+                            StageExecutionState::Accepted
+                                | StageExecutionState::Superseded
+                                | StageExecutionState::TaskClosed
+                        ) {
+                            summary.stages.push(StatusStageItem {
+                                stage_id: stage.id,
+                                title: stage.title.clone(),
+                                required: stage.required,
+                                state: state.state,
+                                assignee: state.assignee,
+                                effective_approver: crate::roles::effective_approver(
+                                    stage.approver.as_deref(),
+                                    summary.default_approver.as_deref(),
+                                    &summary.owner,
+                                )
+                                .to_owned(),
+                                blocker_reason: state.blocker_reason,
+                                deferral: state.deferral,
+                            });
                         }
-                        StageExecutionState::Submitted => {
-                            summary.submitted_stage_ids.push(state.stage_id);
-                            stage_counts.submitted += 1;
-                        }
-                        StageExecutionState::BlockedByDependencies => {
-                            stage_counts.blocked_by_dependencies += 1;
-                        }
-                        StageExecutionState::Accepted
-                        | StageExecutionState::Superseded
-                        | StageExecutionState::TaskClosed => {}
+                    }
+                    summary.eligible_stage_ids.sort();
+                    summary.claimed_stage_ids.sort();
+                    summary.stale_stage_ids.sort();
+                    summary.submitted_stage_ids.sort();
+                    summary.externally_blocked_stage_ids.sort();
+                    summary.deferred_stage_ids.sort();
+                    if active_tasks.len() < super::DEFAULT_PAGE_LIMIT as usize {
+                        active_tasks.push(summary);
                     }
                 }
-                summary.eligible_stage_ids.sort();
-                summary.claimed_stage_ids.sort();
-                summary.stale_stage_ids.sort();
-                summary.submitted_stage_ids.sort();
-                active_tasks.push(summary);
             }
 
+            let active_tasks_has_more = active_tasks_total > super::DEFAULT_PAGE_LIMIT;
+            active_tasks.truncate(super::DEFAULT_PAGE_LIMIT as usize);
             Ok(RepositoryWorkflowSummary {
                 repository_id,
                 bound_work_item_id,
                 active_tasks,
+                active_tasks_total,
+                active_tasks_has_more,
                 stage_counts,
                 unresolved_findings,
             })
@@ -176,40 +268,86 @@ impl Database {
     }
 }
 
-#[derive(Debug)]
-struct OpenTask {
-    id: TaskId,
-    work_item_id: WorkItemId,
-    title: String,
-    created_at_ms: Timestamp,
+fn count_open_tasks(
+    conn: &Connection,
+    db_path: &Path,
+    work_item_ids: &BTreeSet<WorkItemId>,
+    owner: Option<&str>,
+) -> Result<i64, OlorError> {
+    let mut count = 0;
+    for chunk in work_item_ids
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+        .chunks(super::MAX_PAGE_LIMIT as usize)
+    {
+        let marks = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut sql = format!(
+            "SELECT COUNT(*) FROM tasks t LEFT JOIN task_closures tc ON tc.task_id=t.id WHERE t.work_item_id IN ({marks}) AND tc.task_id IS NULL"
+        );
+        let mut values = chunk
+            .iter()
+            .map(|id| rusqlite::types::Value::Blob(id.to_blob().to_vec()))
+            .collect::<Vec<_>>();
+        if let Some(owner) = owner {
+            values.push(rusqlite::types::Value::Text(owner.to_owned()));
+            sql.push_str(&format!(" AND t.owner_actor = ?{}", values.len()));
+        }
+        count += conn
+            .query_row(&sql, rusqlite::params_from_iter(values.iter()), |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|error| {
+                super::conn::sql_failure(db_path, "count active workflow tasks", error)
+            })?;
+    }
+    Ok(count)
 }
 
 fn load_open_tasks(
     conn: &Connection,
     db_path: &Path,
-    work_item_id: WorkItemId,
-) -> Result<Vec<OpenTask>, OlorError> {
+    work_item_ids: &BTreeSet<WorkItemId>,
+) -> Result<Vec<TaskRecord>, OlorError> {
+    if work_item_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Keep the work-item filter's variable list bounded independently of task pages.
+    if work_item_ids.len() > super::MAX_PAGE_LIMIT as usize {
+        let mut tasks = Vec::new();
+        for chunk in work_item_ids
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+            .chunks(super::MAX_PAGE_LIMIT as usize)
+        {
+            let bounded = chunk.iter().copied().collect::<BTreeSet<_>>();
+            tasks.extend(load_open_tasks(conn, db_path, &bounded)?);
+        }
+        return Ok(tasks);
+    }
+    let marks = std::iter::repeat_n("?", work_item_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = SQL_OPEN_TASKS_FOR_WORK_ITEMS.replace("{marks}", &marks);
+    let values = work_item_ids
+        .iter()
+        .map(|id| rusqlite::types::Value::Blob(id.to_blob().to_vec()))
+        .collect::<Vec<_>>();
     let mut statement = conn
-        .prepare(SQL_OPEN_TASKS_FOR_WORK_ITEM)
+        .prepare(&sql)
         .map_err(|error| super::conn::sql_failure(db_path, "prepare open task listing", error))?;
     let mut rows = statement
-        .query(params![work_item_id.to_blob().to_vec()])
+        .query(rusqlite::params_from_iter(values.iter()))
         .map_err(|error| super::conn::sql_failure(db_path, "read open tasks", error))?;
     let mut tasks = Vec::new();
     while let Some(row) = rows
         .next()
         .map_err(|error| super::conn::sql_failure(db_path, "read open tasks", error))?
     {
-        tasks.push(OpenTask {
-            id: codec::task_id(row, "tasks", "id")?,
-            work_item_id: codec::work_item_id(row, "tasks", "work_item_id")?,
-            title: codec::required_text(row, "tasks", "title")?,
-            created_at_ms: Timestamp::from_unix_millis(codec::integer(
-                row,
-                "tasks",
-                "created_at_ms",
-            )?),
-        });
+        tasks.push(codec::task_record(row, Vec::new())?);
     }
     Ok(tasks)
 }
@@ -265,7 +403,369 @@ fn query_optional_id<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use rusqlite::Connection;
+
+    use crate::idempotency::IdempotencyKey;
+    use crate::ids::WorkItemId;
+    use crate::models::{
+        AcceptAttemptRequest, ActorMetadata, AddStageRequest, AssignStageRequest,
+        ClaimStageRequest, CreateTaskRequest, CreateWorkItemRequest, DeferStageRequest,
+        DeferTaskRequest, GitLocation, PhysicalGitContext, RegisterRepositoryRequest,
+        StageApproverRequest, StageExecutionState, StatusWorkflowFilter, SubmitAttemptRequest,
+        SubmitOutcomeKind,
+    };
+    use crate::storage::Database;
+    use crate::time::Timestamp;
+    use crate::version::Version;
+
+    struct Scratch {
+        path: PathBuf,
+    }
+
+    impl Scratch {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("olorin-status-unit-{}-{unique}", process::id()));
+            fs::create_dir_all(&path).expect("scratch directory");
+            Self { path }
+        }
+
+        fn db_path(&self) -> PathBuf {
+            self.path.join("olorin.sqlite3")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn actor(name: &str) -> ActorMetadata {
+        ActorMetadata::parse(name, None, None).expect("actor")
+    }
+
+    fn key(name: &str) -> IdempotencyKey {
+        IdempotencyKey::parse(name).expect("idempotency key")
+    }
+
+    #[test]
+    fn repository_workflow_summary_filtered_enriches_stages_deferrals_and_filters() {
+        let scratch = Scratch::new();
+        let mut db = Database::open_read_write(&scratch.db_path()).expect("open db");
+
+        let repo = db
+            .register_repository(&RegisterRepositoryRequest {
+                idempotency_key: key("status-reg"),
+                actor: actor("alice"),
+                context: PhysicalGitContext {
+                    input_path: "/tmp/olorin-status-repo".to_owned(),
+                    location: GitLocation::Bare {
+                        git_dir: "/tmp/olorin-status-repo.git".to_owned(),
+                        head_commit: None,
+                    },
+                    remotes: Vec::new(),
+                },
+            })
+            .expect("register repo")
+            .repository;
+
+        let work_1 = db
+            .create_work_item(&CreateWorkItemRequest {
+                idempotency_key: key("status-w1"),
+                actor: actor("alice"),
+                title: "Work 1".to_owned(),
+                description: None,
+                repository_ids: vec![repo.id],
+            })
+            .expect("work 1")
+            .work_item;
+        let work_2 = db
+            .create_work_item(&CreateWorkItemRequest {
+                idempotency_key: key("status-w2"),
+                actor: actor("bob"),
+                title: "Work 2".to_owned(),
+                description: None,
+                repository_ids: vec![repo.id],
+            })
+            .expect("work 2")
+            .work_item;
+
+        let task_1 = db
+            .create_task(&CreateTaskRequest {
+                idempotency_key: key("status-t1"),
+                actor: actor("alice"),
+                work_item_id: work_1.id,
+                title: "Task 1".to_owned(),
+                description: None,
+                simple: false,
+                default_approver: Some("reviewer".to_owned()),
+            })
+            .expect("task 1")
+            .task;
+        let s1 = db
+            .add_stage(&AddStageRequest {
+                idempotency_key: key("status-s1"),
+                actor: actor("alice"),
+                task_id: task_1.id,
+                title: "S1 accepted".to_owned(),
+                description: None,
+                required: true,
+                expected_task_version: Version::new(1).expect("v1"),
+            })
+            .expect("s1")
+            .stage
+            .expect("stage");
+        let s2 = db
+            .add_stage(&AddStageRequest {
+                idempotency_key: key("status-s2"),
+                actor: actor("alice"),
+                task_id: task_1.id,
+                title: "S2 blocked".to_owned(),
+                description: None,
+                required: true,
+                expected_task_version: Version::new(2).expect("v2"),
+            })
+            .expect("s2")
+            .stage
+            .expect("stage");
+        let s3 = db
+            .add_stage(&AddStageRequest {
+                idempotency_key: key("status-s3"),
+                actor: actor("alice"),
+                task_id: task_1.id,
+                title: "S3 deferred".to_owned(),
+                description: None,
+                required: false,
+                expected_task_version: Version::new(3).expect("v3"),
+            })
+            .expect("s3")
+            .stage
+            .expect("stage");
+        let s4 = db
+            .add_stage(&AddStageRequest {
+                idempotency_key: key("status-s4"),
+                actor: actor("alice"),
+                task_id: task_1.id,
+                title: "S4 eligible".to_owned(),
+                description: None,
+                required: true,
+                expected_task_version: Version::new(4).expect("v4"),
+            })
+            .expect("s4")
+            .stage
+            .expect("stage");
+
+        // Accept s1
+        let c1 = db
+            .claim_stage(&ClaimStageRequest {
+                idempotency_key: key("status-c1"),
+                actor: actor("worker"),
+                stage_id: s1.id,
+                lease_ms: None,
+                resume_blocked: false,
+                resume_deferred: false,
+            })
+            .expect("claim s1");
+        let sub1 = db
+            .submit_attempt(&SubmitAttemptRequest {
+                idempotency_key: key("status-sub1"),
+                actor: actor("worker"),
+                stage_id: s1.id,
+                claim_id: c1.claim.id,
+                generation: c1.claim.generation,
+                outcome: SubmitOutcomeKind::Succeeded,
+                reason: None,
+                self_accept: false,
+                complete_task: false,
+            })
+            .expect("submit s1");
+        db.accept_attempt(&AcceptAttemptRequest {
+            idempotency_key: key("status-acc1"),
+            actor: actor("reviewer"),
+            stage_id: s1.id,
+            attempt_id: sub1.attempt.id,
+            reason: None,
+        })
+        .expect("accept s1");
+
+        // Block s2 and set stage approver override
+        let s2 = db
+            .set_stage_approver(&StageApproverRequest {
+                idempotency_key: key("status-app2"),
+                actor: actor("alice"),
+                stage_id: s2.id,
+                approver: Some("stage-approver".to_owned()),
+                expected_stage_version: s2.version,
+            })
+            .expect("approver s2")
+            .stage
+            .expect("stage");
+        db.assign_stage(&AssignStageRequest {
+            idempotency_key: key("status-asn2"),
+            actor: actor("alice"),
+            stage_id: s2.id,
+            assignee: Some("worker-2".to_owned()),
+            expected_stage_version: s2.version,
+        })
+        .expect("assign s2");
+        let c2 = db
+            .claim_stage(&ClaimStageRequest {
+                idempotency_key: key("status-c2"),
+                actor: actor("worker-2"),
+                stage_id: s2.id,
+                lease_ms: None,
+                resume_blocked: false,
+                resume_deferred: false,
+            })
+            .expect("claim s2");
+        db.submit_attempt(&SubmitAttemptRequest {
+            idempotency_key: key("status-sub2"),
+            actor: actor("worker-2"),
+            stage_id: s2.id,
+            claim_id: c2.claim.id,
+            generation: c2.claim.generation,
+            outcome: SubmitOutcomeKind::Blocked,
+            reason: Some("waiting on CI".to_owned()),
+            self_accept: false,
+            complete_task: false,
+        })
+        .expect("block s2");
+
+        // Defer s3
+        db.defer_stage(&DeferStageRequest {
+            idempotency_key: key("status-def3"),
+            actor: actor("alice"),
+            stage_id: s3.id,
+            reason: "later".to_owned(),
+            until_ms: None,
+            snooze_ms: None,
+            expected_stage_version: s3.version,
+            claim_id: None,
+            generation: None,
+        })
+        .expect("defer s3");
+
+        // Task 2 under work_2 owned by bob, deferred at task level
+        let task_2_out = db
+            .create_task(&CreateTaskRequest {
+                idempotency_key: key("status-t2"),
+                actor: actor("bob"),
+                work_item_id: work_2.id,
+                title: "Task 2".to_owned(),
+                description: None,
+                simple: true,
+                default_approver: None,
+            })
+            .expect("task 2");
+        db.defer_task(&DeferTaskRequest {
+            idempotency_key: key("status-deft2"),
+            actor: actor("bob"),
+            task_id: task_2_out.task.id,
+            reason: "paused".to_owned(),
+            until_ms: None,
+            snooze_ms: None,
+            expected_version: task_2_out.task.version,
+        })
+        .expect("defer task 2");
+
+        let now = Timestamp::now().expect("now");
+        let full = db
+            .repository_workflow_summary(repo.id, None, now)
+            .expect("full summary");
+        assert_eq!(full.active_tasks.len(), 2);
+        assert_eq!(full.stage_counts.accepted, 1);
+        assert_eq!(full.stage_counts.externally_blocked, 1);
+        assert_eq!(full.stage_counts.deferred, 2);
+        assert_eq!(full.stage_counts.eligible, 1);
+
+        let t1 = &full.active_tasks[0];
+        assert_eq!(t1.owner, "alice");
+        assert_eq!(t1.default_approver.as_deref(), Some("reviewer"));
+        assert!(t1.deferred.is_none());
+        assert_eq!(t1.required_total, 3);
+        assert_eq!(t1.required_accepted, 1);
+        assert_eq!(t1.eligible_stage_ids, vec![s4.id]);
+        assert_eq!(t1.externally_blocked_stage_ids, vec![s2.id]);
+        assert_eq!(t1.deferred_stage_ids, vec![s3.id]);
+        // Accepted s1 is omitted from stages
+        assert_eq!(t1.stages.len(), 3);
+        assert_eq!(t1.stages[0].stage_id, s2.id);
+        assert_eq!(t1.stages[0].state, StageExecutionState::ExternallyBlocked);
+        assert_eq!(t1.stages[0].assignee.as_deref(), Some("worker-2"));
+        assert_eq!(t1.stages[0].effective_approver, "stage-approver");
+        assert_eq!(
+            t1.stages[0].blocker_reason.as_deref(),
+            Some("waiting on CI")
+        );
+        assert_eq!(t1.stages[1].stage_id, s3.id);
+        assert_eq!(t1.stages[1].state, StageExecutionState::Deferred);
+        assert_eq!(t1.stages[1].effective_approver, "reviewer");
+        assert!(t1.stages[1].deferral.is_some());
+        assert_eq!(t1.stages[2].stage_id, s4.id);
+        assert_eq!(t1.stages[2].state, StageExecutionState::Eligible);
+
+        let t2 = &full.active_tasks[1];
+        assert_eq!(t2.owner, "bob");
+        assert!(t2.default_approver.is_none());
+        assert!(t2.deferred.is_some());
+        assert_eq!(t2.stages[0].effective_approver, "bob");
+
+        // Filter by work_item_id
+        let by_work = db
+            .repository_workflow_summary_filtered(
+                repo.id,
+                None,
+                &StatusWorkflowFilter {
+                    work_item_id: Some(work_1.id),
+                    owner: None,
+                },
+                now,
+            )
+            .expect("filter by work");
+        assert_eq!(by_work.active_tasks.len(), 1);
+        assert_eq!(by_work.active_tasks[0].task_id, task_1.id);
+        assert_eq!(by_work.stage_counts.deferred, 1);
+
+        // Filter by owner
+        let by_owner = db
+            .repository_workflow_summary_filtered(
+                repo.id,
+                None,
+                &StatusWorkflowFilter {
+                    work_item_id: None,
+                    owner: Some("bob".to_owned()),
+                },
+                now,
+            )
+            .expect("filter by owner");
+        assert_eq!(by_owner.active_tasks.len(), 1);
+        assert_eq!(by_owner.active_tasks[0].task_id, task_2_out.task.id);
+        assert_eq!(by_owner.stage_counts.accepted, 0);
+        assert_eq!(by_owner.stage_counts.deferred, 1);
+
+        // Filter by non-matching work_item_id yields empty
+        let empty = db
+            .repository_workflow_summary_filtered(
+                repo.id,
+                None,
+                &StatusWorkflowFilter {
+                    work_item_id: Some(WorkItemId::generate()),
+                    owner: None,
+                },
+                now,
+            )
+            .expect("filter empty");
+        assert!(empty.active_tasks.is_empty());
+        assert_eq!(empty.stage_counts.deferred, 0);
+    }
 
     #[test]
     fn indexed_summary_lookups_avoid_full_table_scans() {

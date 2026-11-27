@@ -1080,6 +1080,9 @@ fn worktree_binding_is_explicit_and_status_stays_read_only() {
             "stale": 1,
             "submitted": 1,
             "blocked_by_dependencies": 1,
+            "externally_blocked": 0,
+            "deferred": 0,
+            "accepted": 0,
         })
     );
     assert_eq!(

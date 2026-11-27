@@ -110,6 +110,7 @@ fn make_task(
         work_item_id,
         title: title.to_owned(),
         description: None,
+        default_approver: None,
         simple: false,
     })
     .expect("create task")
@@ -222,6 +223,8 @@ fn registered_repository_reports_only_its_open_tasks_findings_and_bindings() {
             actor: actor(),
             stage_id: claimed_stage.id,
             lease_ms: Some(LeaseDuration::from_millis(10_000).expect("lease")),
+            resume_blocked: false,
+            resume_deferred: false,
         })
         .expect("claim stage");
 
@@ -240,6 +243,8 @@ fn registered_repository_reports_only_its_open_tasks_findings_and_bindings() {
         actor: actor(),
         stage_id: stale_stage.id,
         lease_ms: Some(LeaseDuration::from_millis(1).expect("lease")),
+        resume_blocked: false,
+        resume_deferred: false,
     })
     .expect("claim short lease");
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -260,6 +265,8 @@ fn registered_repository_reports_only_its_open_tasks_findings_and_bindings() {
             actor: actor(),
             stage_id: submitted_stage.id,
             lease_ms: None,
+            resume_blocked: false,
+            resume_deferred: false,
         })
         .expect("claim submitted stage");
     db.submit_attempt(&SubmitAttemptRequest {
@@ -291,6 +298,8 @@ fn registered_repository_reports_only_its_open_tasks_findings_and_bindings() {
             actor: actor(),
             stage_id: accepted_stage.id,
             lease_ms: None,
+            resume_blocked: false,
+            resume_deferred: false,
         })
         .expect("claim accepted stage");
     let accepted_submission = db
@@ -486,6 +495,9 @@ fn registered_repository_reports_only_its_open_tasks_findings_and_bindings() {
             stale: 1,
             submitted: 1,
             blocked_by_dependencies: 1,
+            externally_blocked: 0,
+            deferred: 0,
+            accepted: 1,
         })
     );
 

@@ -12,6 +12,7 @@ use crate::models::*;
 use super::{Database, codec};
 
 pub(super) const ADD_EVIDENCE_OPERATION: &str = "evidence.add";
+pub(crate) const ADD_EVIDENCE_BATCH_OPERATION: &str = "evidence.add_batch";
 pub(super) const ADD_EXTERNAL_REF_OPERATION: &str = "ref.add";
 pub(super) const BIND_WORKTREE_OPERATION: &str = "worktree.bind";
 pub(super) const UNBIND_WORKTREE_OPERATION: &str = "worktree.unbind";
@@ -92,6 +93,103 @@ impl Database {
                 insert_evidence(conn, path, &record)?;
                 Ok(AddEvidenceOutcome {
                     evidence: record,
+                    replayed: false,
+                })
+            },
+        )?;
+        let mut value = result.value;
+        value.replayed = result.replayed;
+        Ok(value)
+    }
+
+    pub fn add_evidence_batch(
+        &mut self,
+        request: &AddEvidenceBatchRequest,
+    ) -> Result<AddEvidenceBatchOutcome, OlorError> {
+        let actor = actor(&request.actor)?;
+        let key = key(&request.idempotency_key)?;
+        if request.items.is_empty() {
+            return Err(
+                OlorError::usage("evidence batch must contain at least one item")
+                    .with_detail("field", json!("items")),
+            );
+        }
+        let mut items = Vec::with_capacity(request.items.len());
+        for item in &request.items {
+            let kind = validate_evidence_kind(&item.kind)?;
+            let reference = item
+                .reference
+                .as_deref()
+                .map(|value| validate_reference("reference", value))
+                .transpose()?;
+            let inline_text = item
+                .inline_text
+                .as_deref()
+                .map(validate_inline_evidence)
+                .transpose()?;
+            let description = validate_description(item.description.as_deref())?;
+            let source = item.source.as_deref().map(validate_source).transpose()?;
+            if reference.is_none() && inline_text.is_none() {
+                return Err(OlorError::usage(
+                    "evidence requires at least one of --ref or --inline",
+                )
+                .with_detail("field", json!("evidence")));
+            }
+            items.push(EvidenceItemSpec {
+                kind,
+                reference,
+                inline_text,
+                description,
+                source,
+            });
+        }
+        let bytes =
+            serde_json::to_vec(&(ADD_EVIDENCE_BATCH_OPERATION, &actor, request.target, &items))
+                .map_err(|e| OlorError::internal(e.to_string()))?;
+        let result = self.mutate_idempotent(
+            ADD_EVIDENCE_BATCH_OPERATION,
+            key.as_str(),
+            &bytes,
+            |conn, path, now| {
+                match request.target {
+                    EvidenceTarget::Attempt { attempt_id } => {
+                        let attempt = super::execution::load_attempt_by_id(conn, path, attempt_id)?
+                            .ok_or_else(|| unknown("attempt", attempt_id, "unknown_attempt"))?;
+                        let task = super::task::load_task(conn, path, attempt.task_id)?
+                            .ok_or_else(|| unknown("task", attempt.task_id, "unknown_task"))?;
+                        let status = super::execution::load_task_closure(conn, path, task.id)?;
+                        crate::execution::require_task_open(&task, &status)?;
+                    }
+                    EvidenceTarget::Finding { finding_id } => ensure_exists(
+                        conn,
+                        path,
+                        "findings",
+                        "id",
+                        finding_id.to_blob().as_slice(),
+                        "finding",
+                        finding_id,
+                        "unknown_finding",
+                    )?,
+                }
+                let evidence = items
+                    .iter()
+                    .map(|item| EvidenceRecord {
+                        id: EvidenceId::generate(),
+                        target: request.target,
+                        kind: item.kind.clone(),
+                        reference: item.reference.clone(),
+                        inline_text: item.inline_text.clone(),
+                        description: item.description.clone(),
+                        source: item.source.clone(),
+                        created_at_ms: now,
+                        created_by: actor.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                for record in &evidence {
+                    insert_evidence(conn, path, record)?;
+                }
+                Ok(AddEvidenceBatchOutcome {
+                    evidence,
                     replayed: false,
                 })
             },
@@ -484,6 +582,74 @@ fn binding_by_worktree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn evidence_batch_rejects_empty_batches_before_mutation() {
+        let path = std::env::temp_dir().join(format!(
+            "olorin-context-batch-{}.sqlite",
+            std::process::id()
+        ));
+        let mut db = Database::open_read_write(&path).expect("db");
+        let request = AddEvidenceBatchRequest {
+            idempotency_key: IdempotencyKey::parse("empty-evidence-batch").expect("key"),
+            actor: ActorMetadata::parse("evidence-owner", None, None).expect("actor"),
+            target: EvidenceTarget::Finding {
+                finding_id: crate::ids::FindingId::generate(),
+            },
+            items: Vec::new(),
+        };
+        let error = db
+            .add_evidence_batch(&request)
+            .expect_err("empty batch is invalid");
+        assert_eq!(error.details()["field"], json!("items"));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn evidence_batch_inserts_all_items_and_replays() {
+        let path = std::env::temp_dir().join(format!(
+            "olorin-context-batch-success-{}.sqlite",
+            std::process::id()
+        ));
+        let mut db = Database::open_read_write(&path).expect("db");
+        let repository = crate::ids::RepositoryId::generate();
+        let finding = crate::ids::FindingId::generate();
+        let now = crate::time::Timestamp::now().expect("time");
+        db.conn.execute("INSERT INTO repositories(id, canonical_git_common_dir, created_at_ms, registered_by_actor) VALUES (?1, ?2, ?3, ?4)", params![repository.to_blob().to_vec(), "/test/repository", now.unix_millis(), "evidence-owner"]).expect("repository fixture");
+        db.conn.execute("INSERT INTO findings(id, repository_id, title, disposition, version, created_at_ms, created_by_actor, updated_at_ms, updated_by_actor) VALUES (?1, ?2, ?3, 'open', 1, ?4, ?5, ?4, ?5)", params![finding.to_blob().to_vec(), repository.to_blob().to_vec(), "fixture finding", now.unix_millis(), "evidence-owner"]).expect("finding fixture");
+        let request = AddEvidenceBatchRequest {
+            idempotency_key: IdempotencyKey::parse("valid-evidence-batch").expect("key"),
+            actor: ActorMetadata::parse("evidence-owner", None, None).expect("actor"),
+            target: EvidenceTarget::Finding {
+                finding_id: finding,
+            },
+            items: vec![
+                EvidenceItemSpec {
+                    kind: "note".into(),
+                    reference: None,
+                    inline_text: Some("first".into()),
+                    description: None,
+                    source: None,
+                },
+                EvidenceItemSpec {
+                    kind: "note".into(),
+                    reference: None,
+                    inline_text: Some("second".into()),
+                    description: None,
+                    source: None,
+                },
+            ],
+        };
+        let added = db.add_evidence_batch(&request).expect("batch");
+        assert_eq!(added.evidence.len(), 2);
+        assert!(!added.replayed);
+        let replay = db.add_evidence_batch(&request).expect("replay");
+        assert!(replay.replayed);
+        assert_eq!(replay.evidence, added.evidence);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn query_plans_use_context_indexes() {
         let path =

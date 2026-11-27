@@ -30,6 +30,12 @@ use crate::models::{
 use crate::time::{LeaseDuration, Timestamp};
 use crate::version::{Generation, Version};
 
+const SQL_TASK_DEFERRAL: &str = "SELECT reason, until_ms, deferred_at_ms, deferred_by_actor, deferred_by_session, deferred_by_harness FROM task_deferrals WHERE task_id = ?1";
+const SQL_STAGE_DEFERRAL: &str = "SELECT reason, until_ms, deferred_at_ms, deferred_by_actor, deferred_by_session, deferred_by_harness FROM stage_deferrals WHERE stage_id = ?1";
+const SQL_TASK_STAGE_DEFERRALS: &str = "SELECT stage_id, reason, until_ms, deferred_at_ms, deferred_by_actor, deferred_by_session, deferred_by_harness FROM stage_deferrals WHERE task_id = ?1 ORDER BY stage_id";
+const SQL_STAGE_EVIDENCE_COUNTS: &str = "SELECT a.id, COUNT(e.id) FROM attempts a LEFT JOIN evidence e ON e.attempt_id = a.id WHERE a.stage_id = ?1 GROUP BY a.id";
+const SQL_TASK_EVIDENCE_COUNTS: &str = "SELECT a.id, COUNT(e.id) FROM attempts a LEFT JOIN evidence e ON e.attempt_id = a.id WHERE a.task_id = ?1 GROUP BY a.id";
+
 const SQL_TASK_CLOSURE: &str = "SELECT task_id, outcome, reason, closed_at_ms, closed_by_actor, \
      closed_by_session, closed_by_harness FROM task_closures WHERE task_id = ?1";
 
@@ -151,6 +157,110 @@ fn query_one<T>(
     Ok(query_rows(conn, db_path, sql, parameters, context, decode)?
         .into_iter()
         .next())
+}
+
+pub(super) fn load_task_deferral(
+    conn: &Connection,
+    db_path: &Path,
+    task_id: TaskId,
+) -> Result<Option<crate::models::DeferralRecord>, OlorError> {
+    query_one(
+        conn,
+        db_path,
+        SQL_TASK_DEFERRAL,
+        params![task_id.to_blob().to_vec()],
+        "read a task deferral",
+        |row| codec::deferral_record(row, "task_deferrals"),
+    )
+}
+
+pub(super) fn load_stage_deferral(
+    conn: &Connection,
+    db_path: &Path,
+    stage_id: StageId,
+) -> Result<Option<crate::models::DeferralRecord>, OlorError> {
+    query_one(
+        conn,
+        db_path,
+        SQL_STAGE_DEFERRAL,
+        params![stage_id.to_blob().to_vec()],
+        "read a stage deferral",
+        |row| codec::deferral_record(row, "stage_deferrals"),
+    )
+}
+
+pub(super) fn load_stage_deferrals_for_task(
+    conn: &Connection,
+    db_path: &Path,
+    task_id: TaskId,
+) -> Result<HashMap<StageId, crate::models::DeferralRecord>, OlorError> {
+    let mut result = HashMap::new();
+    for (id, record) in query_rows(
+        conn,
+        db_path,
+        SQL_TASK_STAGE_DEFERRALS,
+        &[&task_id.to_blob().to_vec()],
+        "read task stage deferrals",
+        |row| {
+            Ok((
+                codec::stage_id(row, "stage_deferrals", "stage_id")?,
+                codec::deferral_record(row, "stage_deferrals")?,
+            ))
+        },
+    )? {
+        result.insert(id, record);
+    }
+    Ok(result)
+}
+
+fn evidence_counts(
+    conn: &Connection,
+    db_path: &Path,
+    sql: &str,
+    id: Vec<u8>,
+) -> Result<HashMap<AttemptId, i64>, OlorError> {
+    let mut result = HashMap::new();
+    for (attempt, count) in query_rows(
+        conn,
+        db_path,
+        sql,
+        &[&id],
+        "count attempt evidence",
+        |row| {
+            Ok((
+                codec::attempt_id(row, "attempts", "id")?,
+                row.get::<_, i64>(1)
+                    .map_err(|e| super::conn::sql_failure(db_path, "count attempt evidence", e))?,
+            ))
+        },
+    )? {
+        result.insert(attempt, count);
+    }
+    Ok(result)
+}
+pub(super) fn load_attempt_evidence_counts_for_stage(
+    conn: &Connection,
+    db_path: &Path,
+    stage_id: StageId,
+) -> Result<HashMap<AttemptId, i64>, OlorError> {
+    evidence_counts(
+        conn,
+        db_path,
+        SQL_STAGE_EVIDENCE_COUNTS,
+        stage_id.to_blob().to_vec(),
+    )
+}
+pub(super) fn load_attempt_evidence_counts_for_task(
+    conn: &Connection,
+    db_path: &Path,
+    task_id: TaskId,
+) -> Result<HashMap<AttemptId, i64>, OlorError> {
+    evidence_counts(
+        conn,
+        db_path,
+        SQL_TASK_EVIDENCE_COUNTS,
+        task_id.to_blob().to_vec(),
+    )
 }
 
 /// Terminal status of a task: `Open` exactly when `task_closures` has no row.
@@ -461,6 +571,7 @@ pub(super) fn insert_attempt_and_claim(
         },
         started_at_ms: now,
         state: AttemptLifecycle::Active,
+        evidence_count: None,
     };
     let claim = ClaimRecord {
         id: claim_id,
@@ -595,7 +706,7 @@ pub(super) fn invalidate_open_claims_for_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::schema::{V1_DDL, V2_DDL, V3_DDL};
+    use crate::storage::schema::{V1_DDL, V2_DDL, V3_DDL, V4_DDL, V5_DDL};
 
     const VOID: [u8; 16] = [0_u8; 16];
     const WORK_ITEM: [u8; 16] = [1_u8; 16];
@@ -608,7 +719,7 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory database");
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .expect("foreign keys");
-        for ddl in [V1_DDL, V2_DDL, V3_DDL] {
+        for ddl in [V1_DDL, V2_DDL, V3_DDL, V4_DDL, V5_DDL] {
             conn.execute_batch(ddl).expect("schema");
         }
         conn.execute(
@@ -686,6 +797,7 @@ mod tests {
             (SQL_TASK_SUPERSESSIONS, "stage_supersessions_task"),
             (SQL_TASK_ATTEMPTS, "attempts_task_stage"),
             (SQL_OPEN_CLAIMS_FOR_TASK, "claims_open_by_task"),
+            (SQL_TASK_STAGE_DEFERRALS, "stage_deferrals_task"),
         ] {
             let details = plan(&conn, sql);
             let rendered = details.join(" | ");

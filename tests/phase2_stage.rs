@@ -191,6 +191,7 @@ fn create_task(db: &mut Database, key: &str, work_item: WorkItemId, simple: bool
         work_item_id: work_item,
         title: "Task title".to_owned(),
         description: Some("Task description".to_owned()),
+        default_approver: None,
         simple,
     })
     .expect("task is created")
@@ -919,6 +920,7 @@ fn a_simple_task_creates_exactly_one_required_stage_in_the_same_commit() {
             work_item_id: work_item,
             title: "Simple task".to_owned(),
             description: Some("one stage".to_owned()),
+            default_approver: None,
             simple: true,
         })
         .expect("simple task is created");
@@ -970,6 +972,7 @@ fn a_simple_task_creates_exactly_one_required_stage_in_the_same_commit() {
             work_item_id: work_item,
             title: "Simple task".to_owned(),
             description: Some("one stage".to_owned()),
+            default_approver: None,
             simple: true,
         })
         .expect("replay");
@@ -995,6 +998,7 @@ fn a_normal_task_keeps_its_shipped_receipt_bytes_and_json() {
             work_item_id: work_item,
             title: "Task title".to_owned(),
             description: None,
+            default_approver: None,
             simple: false,
         })
         .expect("normal task is created");
@@ -1078,6 +1082,7 @@ fn a_receipt_written_before_this_slice_replays_byte_for_byte() {
             work_item_id: work_item,
             title: "Old task".to_owned(),
             description: None,
+            default_approver: None,
             simple: false,
         })
         .expect("old receipt replays");
@@ -1107,6 +1112,7 @@ fn simple_and_normal_intents_never_share_an_idempotency_key() {
         work_item_id: work_item,
         title: "Task".to_owned(),
         description: None,
+        default_approver: None,
         simple: false,
     };
     db.create_task(&normal).expect("normal task");
@@ -1127,6 +1133,7 @@ fn simple_and_normal_intents_never_share_an_idempotency_key() {
         work_item_id: work_item,
         title: "Task two".to_owned(),
         description: None,
+        default_approver: None,
         simple: true,
     };
     db.create_task(&simple).expect("simple task");
@@ -1164,6 +1171,7 @@ fn a_failing_stage_insert_rolls_back_the_task_the_stage_and_the_receipt() {
         work_item_id: work_item,
         title: "Rolled back".to_owned(),
         description: None,
+        default_approver: None,
         simple: true,
     };
     let error = db

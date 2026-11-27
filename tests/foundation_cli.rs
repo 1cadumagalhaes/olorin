@@ -303,12 +303,17 @@ fn status_reports_the_current_schema_with_real_counts() {
             "repository_id": registered.json()["result"]["repository"]["id"],
             "bound_work_item_id": null,
             "active_tasks": [],
+            "active_tasks_total": 0,
+            "active_tasks_has_more": false,
             "stage_counts": {
                 "eligible": 0,
                 "claimed": 0,
                 "stale": 0,
                 "submitted": 0,
-                "blocked_by_dependencies": 0
+                "blocked_by_dependencies": 0,
+                "externally_blocked": 0,
+                "deferred": 0,
+                "accepted": 0
             },
             "unresolved_findings": 0
         })
@@ -1084,12 +1089,17 @@ fn work_create_list_and_show_use_the_frozen_envelope() {
                 "repository_id": alpha_id,
                 "bound_work_item_id": null,
                 "active_tasks": [],
+                "active_tasks_total": 0,
+                "active_tasks_has_more": false,
                 "stage_counts": {
                     "eligible": 0,
                     "claimed": 0,
                     "stale": 0,
                     "submitted": 0,
-                    "blocked_by_dependencies": 0
+                    "blocked_by_dependencies": 0,
+                    "externally_blocked": 0,
+                    "deferred": 0,
+                    "accepted": 0
                 },
                 "unresolved_findings": 0
             }

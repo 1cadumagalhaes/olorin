@@ -166,6 +166,7 @@ fn create_task(db: &mut Database, key: &str, work_item: WorkItemId, title: &str)
         work_item_id: work_item,
         title: title.to_owned(),
         description: None,
+        default_approver: None,
         simple: false,
     })
     .expect("task is created")

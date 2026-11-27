@@ -57,8 +57,11 @@ mod codec;
 mod conn;
 mod context;
 mod dag;
+mod defer;
 mod execution;
 mod finding;
+mod graph;
+pub(crate) use graph::validate_stage_graph_spec;
 mod review;
 mod schema;
 mod stage;
@@ -84,7 +87,54 @@ use crate::models::{
 use crate::time::Timestamp;
 
 /// Schema version this binary writes and requires.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
+
+pub(crate) const DEFAULT_PAGE_LIMIT: i64 = 50;
+pub(crate) const MAX_PAGE_LIMIT: i64 = 200;
+
+pub(crate) fn validate_page_limit(limit: i64) -> Result<i64, OlorError> {
+    if !(1..=MAX_PAGE_LIMIT).contains(&limit) {
+        return Err(OlorError::usage("limit must be between 1 and 200")
+            .with_detail("field", serde_json::json!("limit")));
+    }
+    Ok(limit)
+}
+
+/// Encode only the ordered key, tagged by list family so cursors cannot cross lists.
+pub(crate) fn encode_page_cursor(kind: u8, key: &[u8]) -> String {
+    let mut bytes = Vec::with_capacity(key.len() + 1);
+    bytes.push(kind);
+    bytes.extend_from_slice(key);
+    let encoded = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("ol1{encoded}")
+}
+
+/// Decode a tagged hexadecimal ordering key, rejecting malformed or foreign cursors.
+pub(crate) fn decode_page_cursor(
+    cursor: &str,
+    kind: u8,
+    key_len: usize,
+) -> Result<Vec<u8>, OlorError> {
+    let invalid = || {
+        OlorError::usage("invalid or incompatible pagination cursor")
+            .with_detail("field", serde_json::json!("cursor"))
+    };
+    let payload = cursor.strip_prefix("ol1").ok_or_else(invalid)?;
+    if payload.len() != (key_len + 1) * 2 || !payload.is_ascii() {
+        return Err(invalid());
+    }
+    let decoded = (0..payload.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&payload[index..index + 2], 16).map_err(|_| invalid()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if decoded.first() != Some(&kind) {
+        return Err(invalid());
+    }
+    Ok(decoded[1..].to_vec())
+}
 
 /// Frozen command id stored with every registration receipt. It is the
 /// standalone operation discriminator compared on replay.

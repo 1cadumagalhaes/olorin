@@ -365,6 +365,7 @@ fn findings_outlive_closed_tasks_and_remain_independently_editable() {
             work_item_id: work.id,
             title: "Task".into(),
             description: None,
+            default_approver: None,
             simple: false,
         })
         .expect("task")
@@ -452,6 +453,7 @@ fn finding_with_open_attempt_survives_task_cancellation() {
             work_item_id: work.id,
             title: "Task with an attempt".into(),
             description: None,
+            default_approver: None,
             simple: true,
         })
         .expect("task");
@@ -462,6 +464,8 @@ fn finding_with_open_attempt_survives_task_cancellation() {
             actor: actor(),
             stage_id: stage,
             lease_ms: None,
+            resume_blocked: false,
+            resume_deferred: false,
         })
         .expect("claim");
     let origin = FindingOrigin {
@@ -542,6 +546,7 @@ fn findings_remain_available_after_task_failure() {
             work_item_id: work.id,
             title: "Failed task".into(),
             description: None,
+            default_approver: None,
             simple: false,
         })
         .expect("task")
@@ -611,6 +616,7 @@ fn validates_full_origin_hierarchy_and_open_findings_do_not_block_claims() {
             work_item_id: work.id,
             title: "Task".into(),
             description: None,
+            default_approver: None,
             simple: true,
         })
         .expect("simple task");
@@ -634,6 +640,8 @@ fn validates_full_origin_hierarchy_and_open_findings_do_not_block_claims() {
             actor: actor(),
             stage_id: stage.id,
             lease_ms: None,
+            resume_blocked: false,
+            resume_deferred: false,
         })
         .expect("open finding does not block stage claim");
     let full = FindingOrigin {
@@ -656,6 +664,7 @@ fn validates_full_origin_hierarchy_and_open_findings_do_not_block_claims() {
             work_item_id: work.id,
             title: "Second task".into(),
             description: None,
+            default_approver: None,
             simple: true,
         })
         .expect("second simple task");

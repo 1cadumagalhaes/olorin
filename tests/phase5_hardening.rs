@@ -355,6 +355,7 @@ fn simple_task(db: &mut Database, key_text: &str, work_item: WorkItemId) -> (Tas
             work_item_id: work_item,
             title: format!("{key_text} task"),
             description: None,
+            default_approver: None,
             simple: true,
         })
         .unwrap_or_else(|error| panic!("task.create {key_text}: {}", error.message()));
@@ -376,6 +377,8 @@ fn claim_request(
         actor: actor(),
         stage_id: stage,
         lease_ms,
+        resume_blocked: false,
+        resume_deferred: false,
     }
 }
 
@@ -570,6 +573,7 @@ fn idempotency_matrix_covers_repository_work_and_task_writes() {
         work_item_id: create_work(&mut db, "p5-work-2", "Objective", repository),
         title: "Normal task".to_owned(),
         description: None,
+        default_approver: None,
         simple: false,
     };
     let mut modified = request.clone();
@@ -590,6 +594,7 @@ fn idempotency_matrix_covers_repository_work_and_task_writes() {
         work_item_id: normal.task.work_item_id,
         title: "Simple task".to_owned(),
         description: Some("one stage".to_owned()),
+        default_approver: None,
         simple: true,
     };
     let mut modified = request.clone();
@@ -1355,6 +1360,7 @@ fn idempotency_key_reuse_across_operations_conflicts() {
             work_item_id: work_item,
             title: "Cross operation".to_owned(),
             description: None,
+            default_approver: None,
             simple: true,
         }),
     );
@@ -1835,6 +1841,7 @@ fn injected_receipt_insert_rolls_back_the_domain_row() {
         work_item_id: work_item,
         title: "Rolled back by the receipt".to_owned(),
         description: None,
+        default_approver: None,
         simple: true,
     };
     let error = db
@@ -1884,6 +1891,8 @@ fn degrade_to_v3(db_path: &Path) {
     raw(db_path)
         .execute_batch(
             "PRAGMA foreign_keys = OFF;
+             DROP TABLE IF EXISTS task_deferrals;
+             DROP TABLE IF EXISTS stage_deferrals;
              DROP TABLE IF EXISTS worktree_work_item_bindings;
              DROP TABLE IF EXISTS external_refs;
              DROP TABLE IF EXISTS evidence;
@@ -2019,7 +2028,7 @@ fn migration_three_to_four_rolls_back_on_a_colliding_view() {
         reader.schema_state().expect("schema state"),
         olorin::storage::SchemaState::Older {
             found: 3,
-            required: 4,
+            required: 5,
         }
     );
     drop(reader);
@@ -2030,7 +2039,7 @@ fn migration_three_to_four_rolls_back_on_a_colliding_view() {
         .execute_batch("DROP VIEW worktree_work_item_bindings;")
         .expect("remove the colliding view");
     let migrated = Database::open_read_write(&db_path).expect("the clean migration succeeds");
-    assert_eq!(user_version(&db_path), 4);
+    assert_eq!(user_version(&db_path), 5);
     assert_eq!(
         migrated.describe_task(task).expect("task show").task.id,
         task,

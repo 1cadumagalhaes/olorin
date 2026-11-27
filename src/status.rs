@@ -30,7 +30,8 @@ use crate::discovery;
 use crate::error::OlorError;
 use crate::models::{
     ContextCandidate, ContextResolution, PhysicalGitContext, RepositoryInspection,
-    RepositoryRecord, StatusReport, StorageStatus, WorkflowStatus, path_to_text,
+    RepositoryRecord, StatusReport, StatusWorkflowFilter, StorageStatus, WorkflowStatus,
+    path_to_text,
 };
 use crate::storage::{Database, DatabasePresence, SCHEMA_VERSION, SchemaState, database_presence};
 use crate::time::Timestamp;
@@ -45,6 +46,18 @@ const REASON_STORAGE_NOT_INITIALIZED: &str = "storage_not_initialized";
 /// A missing database file is a reported state, not a failure; every other
 /// storage problem is a structured error.
 pub fn report(db_path: &Path, path: &Path) -> Result<StatusReport, OlorError> {
+    report_filtered(db_path, path, &StatusWorkflowFilter::default())
+}
+
+/// Read-only status with an optional workflow summary filter.
+///
+/// A missing database file is a reported state, not a failure; every other
+/// storage problem is a structured error.
+pub fn report_filtered(
+    db_path: &Path,
+    path: &Path,
+    filter: &StatusWorkflowFilter,
+) -> Result<StatusReport, OlorError> {
     // 1. Physical Git facts first: no database work happens before this.
     let git = discovery::inspect(path)?;
     let db_path_text = path_to_text(db_path)?;
@@ -78,9 +91,10 @@ pub fn report(db_path: &Path, path: &Path) -> Result<StatusReport, OlorError> {
                 repository,
                 worktree,
                 ..
-            } => Some(database.repository_workflow_summary(
+            } => Some(database.repository_workflow_summary_filtered(
                 repository.id,
                 worktree.as_ref().map(|worktree| worktree.id),
+                filter,
                 now,
             )?),
             ContextResolution::Unavailable { .. }

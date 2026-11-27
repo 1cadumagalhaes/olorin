@@ -7,6 +7,7 @@
 //! omitted from JSON (`Option` serializes as `null`) except internal-only
 //! metadata explicitly marked with `serde(skip)`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ use crate::ids::{
     AttemptId, ClaimId, EvidenceId, ExternalRefId, FindingId, RepositoryId, StageId, TaskId,
     WorkItemId, WorktreeId,
 };
-use crate::time::{LeaseDuration, Timestamp};
+use crate::time::{LeaseDuration, SnoozeDuration, Timestamp};
 use crate::version::{Generation, Version};
 
 /// Maximum accepted length for advisory identity fields (actor/session/harness).
@@ -56,6 +57,21 @@ pub struct ActorMetadata {
     pub actor: String,
     pub session: Option<String>,
     pub harness: Option<String>,
+}
+
+/// Persisted reason and actor metadata for an active or expired deferral.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferralRecord {
+    pub reason: String,
+    pub until_ms: Option<Timestamp>,
+    pub deferred_at_ms: Timestamp,
+    pub deferred_by: ActorMetadata,
+}
+
+impl DeferralRecord {
+    pub fn is_active_at(&self, now: Timestamp) -> bool {
+        self.until_ms.is_none_or(|until| now < until)
+    }
 }
 
 impl ActorMetadata {
@@ -273,13 +289,26 @@ pub struct WorkItemDetail {
     /// Explicitly bound worktree ids, sorted by canonical id.
     #[serde(default)]
     pub bound_worktree_ids: Vec<WorktreeId>,
+    /// First page of tasks ordered by `(created_at_ms, id)`; no nested cursor
+    /// is exposed, so this is always the first page.
+    #[serde(default)]
+    pub tasks: Vec<TaskSummary>,
+    /// Exact number of tasks in this work item, computed with SQL aggregation.
+    #[serde(default)]
+    pub tasks_total: i64,
+    /// Whether more tasks exist beyond the returned first page.
+    #[serde(default)]
+    pub tasks_has_more: bool,
 }
 
 /// Payload of `olor work list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItemList {
-    /// Ordered by `created_at_ms`, then by id.
+    /// Ordered by id.
     pub work_items: Vec<WorkItemDetail>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub limit: i64,
 }
 
 /// Validate a work item or task title.
@@ -502,6 +531,8 @@ pub struct CreateTaskRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub simple: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_approver: Option<String>,
 }
 
 /// Result of an explicit task creation.
@@ -517,6 +548,10 @@ pub struct CreateTaskOutcome {
     /// keep their exact wire bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_claim: Option<ClaimExecutionOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<StageDependency>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_to_stage_id: BTreeMap<String, StageId>,
     /// Internal marker, excluded from JSON so replay returns the same result.
     #[serde(skip)]
     pub replayed: bool,
@@ -683,12 +718,15 @@ pub struct StageDetail {
     pub open_claim: Option<ClaimRecord>,
     /// Ordered by `attempt_number` ascending.
     pub attempts: Vec<AttemptRecord>,
+    pub deferral: Option<DeferralRecord>,
+    pub blocker_reason: Option<String>,
 }
 
 /// One task with its graph and execution summary, read from one SQLite snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDetail {
     pub task: TaskRecord,
+    pub deferral: Option<DeferralRecord>,
     /// Ordered by `created_at_ms`, then id.
     pub stages: Vec<StageRecord>,
     /// Ordered by `stage_id`, then `depends_on_stage_id`.
@@ -1027,6 +1065,8 @@ pub struct AttemptRecord {
     pub definition: StageDefinitionSnapshot,
     pub started_at_ms: Timestamp,
     pub state: AttemptLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_count: Option<i64>,
 }
 
 impl AttemptRecord {
@@ -1124,6 +1164,8 @@ pub enum StageExecutionState {
     Accepted,
     Superseded,
     TaskClosed,
+    Deferred,
+    ExternallyBlocked,
 }
 
 /// Per-stage execution summary embedded in `TaskDetail`.
@@ -1136,6 +1178,8 @@ pub struct StageExecutionSummary {
     pub superseded_by: Option<StageId>,
     pub open_claim: Option<ClaimRecord>,
     pub latest_attempt: Option<AttemptRecord>,
+    pub deferral: Option<DeferralRecord>,
+    pub blocker_reason: Option<String>,
 }
 
 /// Execution outcome chosen when calling `stage submit`.
@@ -1218,6 +1262,10 @@ pub struct ClaimStageRequest {
     pub actor: ActorMetadata,
     pub stage_id: StageId,
     pub lease_ms: Option<LeaseDuration>,
+    #[serde(default)]
+    pub resume_blocked: bool,
+    #[serde(default)]
+    pub resume_deferred: bool,
 }
 
 /// Request for `olor stage renew`.
@@ -1457,17 +1505,40 @@ pub struct UpdateFindingOutcome {
 }
 
 /// Read-only filter for `olor finding list`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListFindingsFilter {
     pub repository_id: Option<RepositoryId>,
+    pub work_item_id: Option<WorkItemId>,
+    pub task_id: Option<TaskId>,
+    pub stage_id: Option<StageId>,
     pub disposition: Option<FindingDisposition>,
     pub unresolved_only: bool,
+    pub limit: i64,
+    pub cursor: Option<String>,
+}
+
+impl Default for ListFindingsFilter {
+    fn default() -> Self {
+        Self {
+            repository_id: None,
+            work_item_id: None,
+            task_id: None,
+            stage_id: None,
+            disposition: None,
+            unresolved_only: false,
+            limit: 50,
+            cursor: None,
+        }
+    }
 }
 
 /// Payload of `olor finding list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingList {
     pub findings: Vec<FindingRecord>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub limit: i64,
 }
 
 /// Payload of `olor finding show`, read in one snapshot.
@@ -1526,6 +1597,9 @@ pub struct AddEvidenceOutcome {
 pub struct EvidenceList {
     pub target: EvidenceTarget,
     pub evidence: Vec<EvidenceRecord>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub limit: i64,
 }
 
 /// Entity an external reference is attached to.
@@ -1627,6 +1701,9 @@ pub struct UnbindWorktreeOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowStageCounts {
     pub eligible: i64,
+    pub externally_blocked: i64,
+    pub deferred: i64,
+    pub accepted: i64,
     pub claimed: i64,
     pub stale: i64,
     pub submitted: i64,
@@ -1637,6 +1714,14 @@ pub struct WorkflowStageCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveTaskSummary {
     pub task_id: TaskId,
+    pub owner: String,
+    pub default_approver: Option<String>,
+    pub deferred: Option<DeferralRecord>,
+    pub required_accepted: i64,
+    pub required_total: i64,
+    pub externally_blocked_stage_ids: Vec<StageId>,
+    pub deferred_stage_ids: Vec<StageId>,
+    pub stages: Vec<StatusStageItem>,
     pub work_item_id: WorkItemId,
     pub title: String,
     pub eligible_stage_ids: Vec<StageId>,
@@ -1651,8 +1736,222 @@ pub struct RepositoryWorkflowSummary {
     pub repository_id: RepositoryId,
     pub bound_work_item_id: Option<WorkItemId>,
     pub active_tasks: Vec<ActiveTaskSummary>,
+    pub active_tasks_total: i64,
+    pub active_tasks_has_more: bool,
     pub stage_counts: WorkflowStageCounts,
     pub unresolved_findings: i64,
+}
+
+/// Request to defer one stage, optionally releasing its current claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferStageRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub reason: String,
+    pub until_ms: Option<Timestamp>,
+    pub snooze_ms: Option<SnoozeDuration>,
+    pub expected_stage_version: Version,
+    pub claim_id: Option<ClaimId>,
+    pub generation: Option<Generation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeStageRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub stage_id: StageId,
+    pub expected_stage_version: Version,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageDeferOutcome {
+    pub stage: StageRecord,
+    pub deferral: Option<DeferralRecord>,
+    pub released_claim: Option<ClaimExecutionOutcome>,
+    pub applied: bool,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferTaskRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub task_id: TaskId,
+    pub reason: String,
+    pub until_ms: Option<Timestamp>,
+    pub snooze_ms: Option<SnoozeDuration>,
+    pub expected_version: Version,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeTaskRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub task_id: TaskId,
+    pub expected_version: Version,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDeferOutcome {
+    pub task: TaskRecord,
+    pub deferral: Option<DeferralRecord>,
+    pub applied: bool,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Rejects unknown fields: a misspelt dependency key must fail loudly instead
+/// of silently producing a graph with no edges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageGraphNodeSpec {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub required: bool,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub approver: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageGraphEdgeSpec {
+    pub stage: String,
+    pub depends_on: String,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageGraphSpec {
+    pub stages: Vec<StageGraphNodeSpec>,
+    #[serde(default)]
+    pub dependencies: Vec<StageGraphEdgeSpec>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyStageGraphRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub task_id: TaskId,
+    pub expected_task_version: Version,
+    pub graph: StageGraphSpec,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyStageGraphOutcome {
+    pub task_version: Version,
+    pub key_to_stage_id: BTreeMap<String, StageId>,
+    pub stages: Vec<StageRecord>,
+    pub dependencies: Vec<StageDependency>,
+    pub applied: bool,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateGraphTaskRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub work_item_id: WorkItemId,
+    pub title: String,
+    pub description: Option<String>,
+    pub default_approver: Option<String>,
+    pub graph: StageGraphSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceItemSpec {
+    pub kind: String,
+    #[serde(default, alias = "ref")]
+    pub reference: Option<String>,
+    #[serde(default, alias = "inline")]
+    pub inline_text: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddEvidenceBatchRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub target: EvidenceTarget,
+    pub items: Vec<EvidenceItemSpec>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddEvidenceBatchOutcome {
+    pub evidence: Vec<EvidenceRecord>,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatusFilter {
+    #[default]
+    All,
+    Open,
+    Completed,
+    Failed,
+    Cancelled,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTasksFilter {
+    pub work_item_id: Option<WorkItemId>,
+    pub repository_id: Option<RepositoryId>,
+    pub status: TaskStatusFilter,
+    pub owner: Option<String>,
+    pub deferred_only: bool,
+    pub limit: i64,
+    pub cursor: Option<String>,
+}
+
+impl Default for ListTasksFilter {
+    fn default() -> Self {
+        Self {
+            work_item_id: None,
+            repository_id: None,
+            status: TaskStatusFilter::All,
+            owner: None,
+            deferred_only: false,
+            limit: 50,
+            cursor: None,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSummary {
+    pub task: TaskRecord,
+    pub status: TaskStatus,
+    pub deferral: Option<DeferralRecord>,
+    pub required_accepted: i64,
+    pub required_total: i64,
+    pub stage_counts: WorkflowStageCounts,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskList {
+    pub tasks: Vec<TaskSummary>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub limit: i64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusStageItem {
+    pub stage_id: StageId,
+    pub title: String,
+    pub required: bool,
+    pub state: StageExecutionState,
+    pub assignee: Option<String>,
+    pub effective_approver: String,
+    pub blocker_reason: Option<String>,
+    pub deferral: Option<DeferralRecord>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusWorkflowFilter {
+    pub work_item_id: Option<WorkItemId>,
+    pub owner: Option<String>,
 }
 
 #[cfg(test)]

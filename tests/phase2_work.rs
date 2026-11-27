@@ -414,10 +414,12 @@ fn a_v1_database_migrates_to_v2_and_still_replays_its_receipt_byte_for_byte() {
             "repositories".to_owned(),
             "repository_remotes".to_owned(),
             "stage_assignments".to_owned(),
+            "stage_deferrals".to_owned(),
             "stage_dependencies".to_owned(),
             "stage_supersessions".to_owned(),
             "stages".to_owned(),
             "task_closures".to_owned(),
+            "task_deferrals".to_owned(),
             "task_editors".to_owned(),
             "tasks".to_owned(),
             "work_item_repositories".to_owned(),
@@ -425,7 +427,7 @@ fn a_v1_database_migrates_to_v2_and_still_replays_its_receipt_byte_for_byte() {
             "worktree_work_item_bindings".to_owned(),
             "worktrees".to_owned(),
         ],
-        "the migration only adds the Phase 2, Phase 3 and Phase 4 tables"
+        "the migration adds all tables through schema v5"
     );
     for table in [
         "work_items",

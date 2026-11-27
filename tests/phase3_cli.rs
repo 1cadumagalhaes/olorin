@@ -2442,6 +2442,32 @@ fn failed_and_blocked_submissions_require_their_reason() {
     assert_eq!(shown["state"], json!("eligible"));
     assert_eq!(shown["attempts"].as_array().expect("attempts").len(), 1);
     let shown = show_stage(&sandbox, &blocked_stage);
-    assert_eq!(shown["state"], json!("eligible"));
+    assert_eq!(shown["state"], json!("externally_blocked"));
+    assert_eq!(shown["eligible"], json!(false));
+    assert_eq!(shown["blocker_reason"], json!("waiting on review"));
     assert_eq!(shown["attempts"].as_array().expect("attempts").len(), 1);
+    sandbox
+        .run(&[
+            "stage",
+            "claim",
+            &blocked_stage,
+            "--actor",
+            "worker-2",
+            "--idempotency-key",
+            "blocked-plain-claim",
+        ])
+        .failure_reason(5, "invalid_transition", "stage_externally_blocked");
+    let resumed = sandbox
+        .run(&[
+            "stage",
+            "claim",
+            &blocked_stage,
+            "--actor",
+            "worker-2",
+            "--idempotency-key",
+            "blocked-resume",
+            "--resume-blocked",
+        ])
+        .ok();
+    assert_eq!(resumed["attempt"]["attempt_number"], json!(2));
 }

@@ -527,6 +527,7 @@ mod tests {
                 title: "Plan".to_owned(),
                 description: None,
                 simple: false,
+                default_approver: None,
             })
             .expect("task")
             .task;

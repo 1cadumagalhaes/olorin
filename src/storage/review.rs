@@ -390,6 +390,7 @@ impl Database {
                         &actor,
                         now,
                     )?;
+                    clear_task_deferrals(conn, db_path, task.id)?;
                     let version = tasks::next_version(task.version)?;
                     tasks::set_task_version(conn, db_path, task.id, version)?;
                 }
@@ -619,6 +620,7 @@ impl Database {
                     &actor,
                     now,
                 )?;
+                clear_task_deferrals(conn, db_path, task.id)?;
                 let version = tasks::next_version(task.version)?;
                 tasks::set_task_version(conn, db_path, task.id, version)?;
                 task.version = version;
@@ -639,6 +641,24 @@ impl Database {
         value.replayed = replayed;
         Ok(value)
     }
+}
+
+fn clear_task_deferrals(
+    conn: &Connection,
+    db_path: &Path,
+    task_id: TaskId,
+) -> Result<(), OlorError> {
+    conn.execute(
+        "DELETE FROM task_deferrals WHERE task_id = ?1",
+        params![task_id.to_blob().to_vec()],
+    )
+    .map_err(|error| super::conn::sql_failure(db_path, "clear task deferrals", error))?;
+    conn.execute(
+        "DELETE FROM stage_deferrals WHERE task_id = ?1",
+        params![task_id.to_blob().to_vec()],
+    )
+    .map_err(|error| super::conn::sql_failure(db_path, "clear stage deferrals", error))?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -872,6 +892,8 @@ fn eligible_stage_ids(
     let supersessions = execution::load_task_supersessions(conn, db_path, task)?;
     let open_claims = execution::load_open_claims_for_task(conn, db_path, task, now)?;
     let attempts = execution::load_task_attempts(conn, db_path, task)?;
+    let task_deferral = execution::load_task_deferral(conn, db_path, task)?;
+    let stage_deferrals = execution::load_stage_deferrals_for_task(conn, db_path, task)?;
     let (eligible, _summaries) = crate::execution::evaluate_task_eligibility(
         task_status,
         &stages,
@@ -880,6 +902,9 @@ fn eligible_stage_ids(
         &supersessions,
         &open_claims,
         &attempts,
+        task_deferral.as_ref(),
+        &stage_deferrals,
+        now,
     );
     Ok(eligible)
 }
@@ -1444,7 +1469,13 @@ mod tests {
             ))
             .expect("submit blocked");
         assert_eq!(review_state(&outcome.attempt), "blocked");
-        assert!(outcome.eligible_stage_ids.contains(&stage_a()));
+        assert!(!outcome.eligible_stage_ids.contains(&stage_a()));
+        assert_eq!(
+            db.describe_stage(stage_a())
+                .expect("describe blocked stage")
+                .state,
+            crate::models::StageExecutionState::ExternallyBlocked
+        );
         // A reviewless attempt cannot be accepted or rejected afterwards.
         let error = db
             .accept_attempt(&accept_request(stage_a(), &outcome.attempt))
@@ -2339,6 +2370,7 @@ mod tests {
             },
             started_at_ms: Timestamp::from_unix_millis(0),
             state: AttemptLifecycle::Active,
+            evidence_count: None,
         }
     }
 

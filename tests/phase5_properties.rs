@@ -759,6 +759,7 @@ enum Action {
         stage: StageId,
         actor_name: String,
         lease_ms: Option<i64>,
+        resume_blocked: bool,
     },
     Renew {
         stage: StageId,
@@ -1242,6 +1243,7 @@ impl Machine {
                     work_item_id: *work_item,
                     title: format!("task-{}-{}", self.seed, self.step),
                     description: Some("fuzz task".to_owned()),
+                    default_approver: None,
                     simple: false,
                 };
                 match self.db.create_task(&request) {
@@ -1488,6 +1490,7 @@ impl Machine {
                 stage,
                 actor_name,
                 lease_ms,
+                resume_blocked,
             } => {
                 let request = ClaimStageRequest {
                     idempotency_key: self.key("stage-claim"),
@@ -1496,6 +1499,8 @@ impl Machine {
                     lease_ms: lease_ms.map(|millis| {
                         LeaseDuration::from_millis(millis).expect("fuzz leases are valid")
                     }),
+                    resume_blocked: *resume_blocked,
+                    resume_deferred: false,
                 };
                 match self.db.claim_stage(&request) {
                     Ok(outcome) => {
@@ -2140,9 +2145,12 @@ impl Machine {
             if self.shadow.closed.contains(task) {
                 continue;
             }
-            let detail = self.db.describe_task(*task).unwrap_or_else(|error| {
-                panic!("{context}: describe_task({task}) failed: {error:?}")
-            });
+            let detail = self
+                .db
+                .describe_task_at(*task, now)
+                .unwrap_or_else(|error| {
+                    panic!("{context}: describe_task_at({task}) failed: {error:?}")
+                });
             details.insert(*task, detail);
         }
         self.verify_versions(context, &details);
@@ -2576,6 +2584,24 @@ impl Machine {
                 task_id: detail.task.id,
                 work_item_id: detail.task.work_item_id,
                 title: detail.task.title.clone(),
+                owner: detail.task.owner.clone(),
+                default_approver: detail.task.default_approver.clone(),
+                deferred: detail.deferral.clone(),
+                required_accepted: 0,
+                required_total: detail
+                    .stages
+                    .iter()
+                    .filter(|stage| {
+                        stage.required
+                            && !detail.stage_states.iter().any(|state| {
+                                state.stage_id == stage.id
+                                    && state.state == StageExecutionState::Superseded
+                            })
+                    })
+                    .count() as i64,
+                externally_blocked_stage_ids: Vec::new(),
+                deferred_stage_ids: Vec::new(),
+                stages: Vec::new(),
                 eligible_stage_ids: Vec::new(),
                 claimed_stage_ids: Vec::new(),
                 stale_stage_ids: Vec::new(),
@@ -2603,9 +2629,18 @@ impl Machine {
                     &attempts,
                     stage_predecessors,
                     &accepted,
+                    detail.deferral.as_ref(),
+                    stage_state.deferral.as_ref(),
+                    now,
                 );
-                if state == StageExecutionState::Accepted
-                    || state == StageExecutionState::Superseded
+                if state == StageExecutionState::Accepted {
+                    stage_counts.accepted += 1;
+                    if stage.required {
+                        summary.required_accepted += 1;
+                    }
+                    continue;
+                }
+                if state == StageExecutionState::Superseded
                     || state == StageExecutionState::TaskClosed
                 {
                     continue;
@@ -2630,11 +2665,54 @@ impl Machine {
                     StageExecutionState::BlockedByDependencies => {
                         stage_counts.blocked_by_dependencies += 1;
                     }
+                    StageExecutionState::ExternallyBlocked => {
+                        summary.externally_blocked_stage_ids.push(stage.id);
+                        stage_counts.externally_blocked += 1;
+                    }
+                    StageExecutionState::Deferred => {
+                        summary.deferred_stage_ids.push(stage.id);
+                        stage_counts.deferred += 1;
+                    }
                     StageExecutionState::Accepted
                     | StageExecutionState::Superseded
                     | StageExecutionState::TaskClosed => {}
                 }
             }
+            summary.stages = detail
+                .stages
+                .iter()
+                .filter(|stage| {
+                    !detail.stage_states.iter().any(|state| {
+                        state.stage_id == stage.id
+                            && matches!(
+                                state.state,
+                                StageExecutionState::Accepted | StageExecutionState::Superseded
+                            )
+                    })
+                })
+                .map(|stage| {
+                    let state = detail
+                        .stage_states
+                        .iter()
+                        .find(|state| state.stage_id == stage.id)
+                        .expect("every stage has a state summary");
+                    olorin::models::StatusStageItem {
+                        stage_id: stage.id,
+                        title: stage.title.clone(),
+                        required: stage.required,
+                        state: state.state,
+                        assignee: state.assignee.clone(),
+                        effective_approver: olorin::roles::effective_approver(
+                            stage.approver.as_deref(),
+                            detail.task.default_approver.as_deref(),
+                            &detail.task.owner,
+                        )
+                        .to_owned(),
+                        blocker_reason: state.blocker_reason.clone(),
+                        deferral: state.deferral.clone(),
+                    }
+                })
+                .collect();
             summary.eligible_stage_ids.sort();
             summary.claimed_stage_ids.sort();
             summary.stale_stage_ids.sort();
@@ -2646,8 +2724,13 @@ impl Machine {
             .db
             .list_findings(&olorin::models::ListFindingsFilter {
                 repository_id: Some(repository),
+                work_item_id: None,
+                task_id: None,
+                stage_id: None,
                 disposition: None,
                 unresolved_only: true,
+                limit: 200,
+                cursor: None,
             })
             .expect("list unresolved repository findings")
             .len() as i64;
@@ -2655,6 +2738,8 @@ impl Machine {
         RepositoryWorkflowSummary {
             repository_id: repository,
             bound_work_item_id,
+            active_tasks_total: active_tasks.len() as i64,
+            active_tasks_has_more: active_tasks.len() > 50,
             active_tasks,
             stage_counts,
             unresolved_findings,
@@ -2735,6 +2820,7 @@ fn plan(rng: &mut SplitMix64, shadow: &Shadow, views: &[TaskView], step: usize) 
                 stage: stages[rng.pick_index(stages.len())],
                 actor_name: WORKER1.to_owned(),
                 lease_ms: None,
+                resume_blocked: false,
             },
             3 => Action::Close {
                 task,
@@ -2781,6 +2867,7 @@ fn plan(rng: &mut SplitMix64, shadow: &Shadow, views: &[TaskView], step: usize) 
     let mut editable: Vec<StageId> = Vec::new();
     let mut eligible: Vec<StageId> = Vec::new();
     let mut blocked: Vec<StageId> = Vec::new();
+    let mut externally_blocked: Vec<StageId> = Vec::new();
     let mut pending: Vec<(StageId, AttemptId)> = Vec::new();
     let mut claimed: Vec<(StageId, ClaimRecord)> = Vec::new();
     let mut deps: Vec<(StageId, StageId)> = Vec::new();
@@ -2795,6 +2882,7 @@ fn plan(rng: &mut SplitMix64, shadow: &Shadow, views: &[TaskView], step: usize) 
                 match summary.state {
                     StageExecutionState::Eligible => eligible.push(stage.id),
                     StageExecutionState::BlockedByDependencies => blocked.push(stage.id),
+                    StageExecutionState::ExternallyBlocked => externally_blocked.push(stage.id),
                     _ => {}
                 }
                 if let Some(attempt) = &summary.latest_attempt
@@ -2866,7 +2954,7 @@ fn plan(rng: &mut SplitMix64, shadow: &Shadow, views: &[TaskView], step: usize) 
             return add_stage_action(rng, &task_ids);
         }
         3 => {
-            if let Some(action) = claim_from(rng, step, &eligible, &blocked) {
+            if let Some(action) = claim_from(rng, step, &eligible, &blocked, &externally_blocked) {
                 return action;
             }
         }
@@ -3125,6 +3213,7 @@ fn plan(rng: &mut SplitMix64, shadow: &Shadow, views: &[TaskView], step: usize) 
                 stage: blocked[rng.pick_index(blocked.len())],
                 actor_name: WORKER1.to_owned(),
                 lease_ms: None,
+                resume_blocked: false,
             },
         ));
     }
@@ -3207,10 +3296,19 @@ fn claim_from(
     step: usize,
     eligible: &[StageId],
     blocked: &[StageId],
+    externally_blocked: &[StageId],
 ) -> Option<Action> {
     // A claim of a stage with an unmet predecessor must be refused; the fixed
     // cadence makes that ordering guard reachable even when other stages are
     // eligible.
+    if step % 20 == 14 && !externally_blocked.is_empty() {
+        let stage = externally_blocked[rng.pick_index(externally_blocked.len())];
+        let mut action = claim_action(rng, stage);
+        if let Action::Claim { resume_blocked, .. } = &mut action {
+            *resume_blocked = true;
+        }
+        return Some(action);
+    }
     if step % 20 == 13 && !blocked.is_empty() {
         let stage = blocked[rng.pick_index(blocked.len())];
         return Some(claim_action(rng, stage));
@@ -3612,6 +3710,7 @@ fn claim_action(rng: &mut SplitMix64, stage: StageId) -> Action {
         stage,
         actor_name,
         lease_ms: if rng.percent(25) { Some(1) } else { None },
+        resume_blocked: false,
     }
 }
 

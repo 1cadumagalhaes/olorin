@@ -11,9 +11,10 @@ use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
 use crate::ids::{AttemptId, FindingId, RepositoryId, StageId, TaskId, WorkItemId};
 use crate::models::{
-    ActorMetadata, AddFindingOutcome, AddFindingRequest, FindingDetail, FindingDisposition,
-    FindingOrigin, FindingRecord, ListFindingsFilter, UpdateFindingOutcome, UpdateFindingRequest,
-    validate_actor, validate_description, validate_optional_reason, validate_title,
+    ActorMetadata, AddFindingOutcome, AddFindingRequest, EvidenceRecord, EvidenceTarget,
+    FindingDetail, FindingDisposition, FindingOrigin, FindingRecord, ListFindingsFilter,
+    UpdateFindingOutcome, UpdateFindingRequest, validate_actor, validate_description,
+    validate_optional_reason, validate_title,
 };
 use crate::version::Version;
 
@@ -22,13 +23,6 @@ pub(crate) const UPDATE_FINDING_OPERATION: &str = "finding.update";
 
 const SQL_INSERT_FINDING: &str = "INSERT INTO findings (id, repository_id, title, description, disposition, disposition_reason, work_item_id, task_id, stage_id, attempt_id, version, created_at_ms, created_by_actor, created_by_session, created_by_harness, updated_at_ms, updated_by_actor, updated_by_session, updated_by_harness) VALUES (?1, ?2, ?3, ?4, 'open', NULL, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?9, ?10, ?11, ?12)";
 const SQL_FINDING_BY_ID: &str = "SELECT * FROM findings WHERE id = ?1";
-const SQL_FINDINGS_REPOSITORY: &str =
-    "SELECT * FROM findings WHERE repository_id = ?1 ORDER BY created_at_ms, id";
-const SQL_FINDINGS_REPOSITORY_DISPOSITION: &str = "SELECT * FROM findings WHERE repository_id = ?1 AND disposition = ?2 ORDER BY created_at_ms, id";
-const SQL_FINDINGS_REPOSITORY_UNRESOLVED: &str = "SELECT * FROM findings WHERE repository_id = ?1 AND disposition = 'open' ORDER BY created_at_ms, id";
-const SQL_FINDINGS_ALL: &str = "SELECT * FROM findings ORDER BY created_at_ms, id";
-const SQL_FINDINGS_DISPOSITION: &str =
-    "SELECT * FROM findings WHERE disposition = ?1 ORDER BY created_at_ms, id";
 const SQL_UPDATE_FINDING: &str = "UPDATE findings SET title = ?1, description = ?2, disposition = ?3, disposition_reason = ?4, version = ?5, updated_at_ms = ?6, updated_by_actor = ?7, updated_by_session = ?8, updated_by_harness = ?9 WHERE id = ?10";
 
 #[derive(Serialize)]
@@ -391,6 +385,21 @@ impl Database {
         &self,
         filter: &ListFindingsFilter,
     ) -> Result<Vec<FindingRecord>, OlorError> {
+        let mut page_filter = filter.clone();
+        page_filter.limit = super::MAX_PAGE_LIMIT;
+        Ok(self.list_findings_page(&page_filter)?.0)
+    }
+
+    pub fn list_findings_page(
+        &self,
+        filter: &ListFindingsFilter,
+    ) -> Result<(Vec<FindingRecord>, Option<String>, bool), OlorError> {
+        let limit = super::validate_page_limit(filter.limit)?;
+        let cursor = filter
+            .cursor
+            .as_deref()
+            .map(|value| super::decode_page_cursor(value, b'f', 24))
+            .transpose()?;
         if filter.unresolved_only && filter.disposition.is_some() {
             return Err(
                 OlorError::usage("unresolved-only cannot be combined with disposition")
@@ -398,34 +407,54 @@ impl Database {
             );
         }
         self.read_snapshot(|db| {
-            let sql = if filter.repository_id.is_some() {
-                if filter.unresolved_only {
-                    SQL_FINDINGS_REPOSITORY_UNRESOLVED
-                } else if filter.disposition.is_some() {
-                    SQL_FINDINGS_REPOSITORY_DISPOSITION
-                } else {
-                    SQL_FINDINGS_REPOSITORY
-                }
-            } else if filter.unresolved_only {
-                "SELECT * FROM findings WHERE disposition = 'open' ORDER BY created_at_ms, id"
-            } else if filter.disposition.is_some() {
-                SQL_FINDINGS_DISPOSITION
-            } else {
-                SQL_FINDINGS_ALL
+            let mut clauses: Vec<String> = Vec::new();
+            let mut bindings: Vec<rusqlite::types::Value> = Vec::new();
+            let mut push_blob = |column: &str, blob: Vec<u8>| {
+                bindings.push(rusqlite::types::Value::Blob(blob));
+                clauses.push(format!("{column} = ?{}", bindings.len()));
             };
+
+            if let Some(repository_id) = filter.repository_id {
+                push_blob("repository_id", repository_id.to_blob().to_vec());
+            }
+            if let Some(work_item_id) = filter.work_item_id {
+                push_blob("work_item_id", work_item_id.to_blob().to_vec());
+            }
+            if let Some(task_id) = filter.task_id {
+                push_blob("task_id", task_id.to_blob().to_vec());
+            }
+            if let Some(stage_id) = filter.stage_id {
+                push_blob("stage_id", stage_id.to_blob().to_vec());
+            }
+            if filter.unresolved_only {
+                clauses.push("disposition = 'open'".to_owned());
+            } else if let Some(disposition) = filter.disposition {
+                bindings.push(rusqlite::types::Value::Text(
+                    disposition.as_str().to_owned(),
+                ));
+                clauses.push(format!("disposition = ?{}", bindings.len()));
+            }
+
+            if let Some(key) = &cursor {
+                let timestamp = i64::from_be_bytes(key[..8].try_into().expect("cursor timestamp"));
+                bindings.push(rusqlite::types::Value::Integer(timestamp));
+                let time_index = bindings.len();
+                bindings.push(rusqlite::types::Value::Integer(timestamp));
+                let same_time_index = bindings.len();
+                bindings.push(rusqlite::types::Value::Blob(key[8..].to_vec()));
+                let id_index = bindings.len();
+                clauses.push(format!("(created_at_ms > ?{time_index} OR (created_at_ms = ?{same_time_index} AND id > ?{id_index}))"));
+            }
+            bindings.push(rusqlite::types::Value::Integer(limit + 1));
+            let limit_index = bindings.len();
+            let sql = format!("SELECT * FROM findings{} ORDER BY created_at_ms, id LIMIT ?{limit_index}", if clauses.is_empty() { String::new() } else { format!(" WHERE {}", clauses.join(" AND ")) });
             let mut stmt = db
                 .conn
-                .prepare(sql)
+                .prepare(&sql)
                 .map_err(|e| super::conn::sql_failure(&db.db_path, "prepare finding list", e))?;
-            let mut rows = match (filter.repository_id, filter.disposition) {
-                (Some(repository), Some(disposition)) => {
-                    stmt.query(params![repository.to_blob().to_vec(), disposition.as_str()])
-                }
-                (Some(repository), None) => stmt.query(params![repository.to_blob().to_vec()]),
-                (None, Some(disposition)) => stmt.query(params![disposition.as_str()]),
-                (None, None) => stmt.query([]),
-            }
-            .map_err(|e| super::conn::sql_failure(&db.db_path, "read finding list", e))?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(bindings))
+                .map_err(|e| super::conn::sql_failure(&db.db_path, "read finding list", e))?;
             let mut result = Vec::new();
             while let Some(row) = rows
                 .next()
@@ -433,7 +462,58 @@ impl Database {
             {
                 result.push(codec::finding_record(row)?);
             }
-            Ok(result)
+            let has_more = result.len() > limit as usize;
+            if has_more { result.pop(); }
+            let next_cursor = if has_more { result.last().map(|item| { let mut key = item.created_at_ms.unix_millis().to_be_bytes().to_vec(); key.extend_from_slice(&item.id.to_blob()); super::encode_page_cursor(b'f', &key) }) } else { None };
+            Ok((result, next_cursor, has_more))
+        })
+    }
+
+    pub fn list_evidence_page(
+        &self,
+        target: EvidenceTarget,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<EvidenceRecord>, Option<String>, bool), OlorError> {
+        let limit = super::validate_page_limit(limit)?;
+        let cursor = cursor
+            .map(|value| super::decode_page_cursor(value, b'e', 24))
+            .transpose()?;
+        self.read_snapshot(|db| {
+            let (column, id) = match target {
+                EvidenceTarget::Attempt { attempt_id } => {
+                    super::execution::load_attempt_by_id(&db.conn, &db.db_path, attempt_id)?
+                        .ok_or_else(|| OlorError::not_found("attempt", attempt_id).with_detail("reason", json!("unknown_attempt")))?;
+                    ("attempt_id", attempt_id.to_blob().to_vec())
+                }
+                EvidenceTarget::Finding { finding_id } => {
+                    load_finding(&db.conn, &db.db_path, finding_id)?.ok_or_else(|| finding_not_found(finding_id))?;
+                    ("finding_id", finding_id.to_blob().to_vec())
+                }
+            };
+            let mut sql = format!("SELECT id, target_entity, attempt_id, finding_id, kind, reference, inline_text, description, source, created_at_ms, created_by_actor, created_by_session, created_by_harness FROM evidence WHERE {column} = ?1");
+            let mut bindings = vec![rusqlite::types::Value::Blob(id)];
+            if let Some(key) = &cursor {
+                let timestamp = i64::from_be_bytes(key[..8].try_into().expect("cursor timestamp"));
+                bindings.push(rusqlite::types::Value::Integer(timestamp));
+                let first = bindings.len();
+                bindings.push(rusqlite::types::Value::Integer(timestamp));
+                let second = bindings.len();
+                bindings.push(rusqlite::types::Value::Blob(key[8..].to_vec()));
+                let third = bindings.len();
+                sql.push_str(&format!(" AND (created_at_ms > ?{first} OR (created_at_ms = ?{second} AND id > ?{third}))"));
+            }
+            bindings.push(rusqlite::types::Value::Integer(limit + 1));
+            let limit_index = bindings.len();
+            sql.push_str(&format!(" ORDER BY created_at_ms, id LIMIT ?{limit_index}"));
+            let mut stmt = db.conn.prepare(&sql).map_err(|e| super::conn::sql_failure(&db.db_path, "prepare evidence listing", e))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(bindings)).map_err(|e| super::conn::sql_failure(&db.db_path, "read evidence listing", e))?;
+            let mut evidence = Vec::new();
+            while let Some(row) = rows.next().map_err(|e| super::conn::sql_failure(&db.db_path, "read evidence listing", e))? { evidence.push(codec::evidence_record(row)?); }
+            let has_more = evidence.len() > limit as usize;
+            if has_more { evidence.pop(); }
+            let next_cursor = if has_more { evidence.last().map(|item| { let mut key = item.created_at_ms.unix_millis().to_be_bytes().to_vec(); key.extend_from_slice(&item.id.to_blob()); super::encode_page_cursor(b'e', &key) }) } else { None };
+            Ok((evidence, next_cursor, has_more))
         })
     }
 
@@ -493,6 +573,261 @@ fn query_related<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::models::{
+        AddStageRequest, CreateTaskRequest, CreateWorkItemRequest, GitLocation, PhysicalGitContext,
+        RegisterRepositoryRequest,
+    };
+    use crate::version::Version;
+
+    struct Scratch {
+        path: PathBuf,
+    }
+
+    impl Scratch {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("olorin-finding-unit-{}-{unique}", process::id()));
+            fs::create_dir_all(&path).expect("scratch directory");
+            Self { path }
+        }
+
+        fn db_path(&self) -> PathBuf {
+            self.path.join("olorin.sqlite3")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn actor(name: &str) -> ActorMetadata {
+        ActorMetadata::parse(name, None, None).expect("actor")
+    }
+
+    fn key(name: &str) -> IdempotencyKey {
+        IdempotencyKey::parse(name).expect("idempotency key")
+    }
+
+    #[test]
+    fn list_findings_filters_by_work_item_task_and_stage() {
+        let scratch = Scratch::new();
+        let mut db = Database::open_read_write(&scratch.db_path()).expect("open db");
+
+        let repo = db
+            .register_repository(&RegisterRepositoryRequest {
+                idempotency_key: key("find-reg"),
+                actor: actor("alice"),
+                context: PhysicalGitContext {
+                    input_path: "/tmp/olorin-finding-repo".to_owned(),
+                    location: GitLocation::Bare {
+                        git_dir: "/tmp/olorin-finding-repo.git".to_owned(),
+                        head_commit: None,
+                    },
+                    remotes: Vec::new(),
+                },
+            })
+            .expect("register repo")
+            .repository;
+        let work_1 = db
+            .create_work_item(&CreateWorkItemRequest {
+                idempotency_key: key("find-w1"),
+                actor: actor("alice"),
+                title: "Work 1".to_owned(),
+                description: None,
+                repository_ids: vec![repo.id],
+            })
+            .expect("work 1")
+            .work_item;
+        let work_2 = db
+            .create_work_item(&CreateWorkItemRequest {
+                idempotency_key: key("find-w2"),
+                actor: actor("alice"),
+                title: "Work 2".to_owned(),
+                description: None,
+                repository_ids: vec![repo.id],
+            })
+            .expect("work 2")
+            .work_item;
+        let task_1 = db
+            .create_task(&CreateTaskRequest {
+                idempotency_key: key("find-t1"),
+                actor: actor("alice"),
+                work_item_id: work_1.id,
+                title: "Task 1".to_owned(),
+                description: None,
+                simple: false,
+                default_approver: None,
+            })
+            .expect("task 1")
+            .task;
+        let stage_1 = db
+            .add_stage(&AddStageRequest {
+                idempotency_key: key("find-s1"),
+                actor: actor("alice"),
+                task_id: task_1.id,
+                title: "Stage 1".to_owned(),
+                description: None,
+                required: true,
+                expected_task_version: Version::new(1).expect("v1"),
+            })
+            .expect("stage 1")
+            .stage
+            .expect("stage");
+        let stage_2 = db
+            .add_stage(&AddStageRequest {
+                idempotency_key: key("find-s2"),
+                actor: actor("alice"),
+                task_id: task_1.id,
+                title: "Stage 2".to_owned(),
+                description: None,
+                required: true,
+                expected_task_version: Version::new(2).expect("v2"),
+            })
+            .expect("stage 2")
+            .stage
+            .expect("stage");
+
+        let f1 = db
+            .add_finding(&AddFindingRequest {
+                idempotency_key: key("find-f1"),
+                actor: actor("alice"),
+                repository_id: repo.id,
+                title: "F1".to_owned(),
+                description: None,
+                origin: FindingOrigin {
+                    work_item_id: Some(work_1.id),
+                    task_id: Some(task_1.id),
+                    stage_id: Some(stage_1.id),
+                    attempt_id: None,
+                },
+            })
+            .expect("f1")
+            .finding;
+        let f2 = db
+            .add_finding(&AddFindingRequest {
+                idempotency_key: key("find-f2"),
+                actor: actor("alice"),
+                repository_id: repo.id,
+                title: "F2".to_owned(),
+                description: None,
+                origin: FindingOrigin {
+                    work_item_id: Some(work_1.id),
+                    task_id: Some(task_1.id),
+                    stage_id: Some(stage_2.id),
+                    attempt_id: None,
+                },
+            })
+            .expect("f2")
+            .finding;
+        let f3 = db
+            .add_finding(&AddFindingRequest {
+                idempotency_key: key("find-f3"),
+                actor: actor("alice"),
+                repository_id: repo.id,
+                title: "F3".to_owned(),
+                description: None,
+                origin: FindingOrigin {
+                    work_item_id: Some(work_1.id),
+                    task_id: None,
+                    stage_id: None,
+                    attempt_id: None,
+                },
+            })
+            .expect("f3")
+            .finding;
+        let f4 = db
+            .add_finding(&AddFindingRequest {
+                idempotency_key: key("find-f4"),
+                actor: actor("alice"),
+                repository_id: repo.id,
+                title: "F4".to_owned(),
+                description: None,
+                origin: FindingOrigin {
+                    work_item_id: Some(work_2.id),
+                    task_id: None,
+                    stage_id: None,
+                    attempt_id: None,
+                },
+            })
+            .expect("f4")
+            .finding;
+
+        db.update_finding(&UpdateFindingRequest {
+            idempotency_key: key("find-resolve-f2"),
+            actor: actor("alice"),
+            finding_id: f2.id,
+            expected_version: f2.version,
+            title: None,
+            description: None,
+            clear_description: false,
+            disposition: Some(FindingDisposition::Resolved),
+            disposition_reason: None,
+            clear_disposition_reason: false,
+        })
+        .expect("resolve f2");
+
+        let by_work_1 = db
+            .list_findings(&ListFindingsFilter {
+                work_item_id: Some(work_1.id),
+                ..Default::default()
+            })
+            .expect("by work 1");
+        assert_eq!(
+            by_work_1.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![f1.id, f2.id, f3.id]
+        );
+
+        let by_task_unresolved = db
+            .list_findings(&ListFindingsFilter {
+                task_id: Some(task_1.id),
+                unresolved_only: true,
+                ..Default::default()
+            })
+            .expect("by task unresolved");
+        assert_eq!(
+            by_task_unresolved.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![f1.id]
+        );
+
+        let by_stage_2_resolved = db
+            .list_findings(&ListFindingsFilter {
+                stage_id: Some(stage_2.id),
+                disposition: Some(FindingDisposition::Resolved),
+                ..Default::default()
+            })
+            .expect("by stage 2 resolved");
+        assert_eq!(
+            by_stage_2_resolved.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![f2.id]
+        );
+
+        let by_work_2 = db
+            .list_findings(&ListFindingsFilter {
+                work_item_id: Some(work_2.id),
+                ..Default::default()
+            })
+            .expect("by work 2");
+        assert_eq!(
+            by_work_2.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![f4.id]
+        );
+
+        let conflict = db.list_findings(&ListFindingsFilter {
+            unresolved_only: true,
+            disposition: Some(FindingDisposition::Open),
+            ..Default::default()
+        });
+        assert!(conflict.is_err());
+    }
 
     #[test]
     fn finding_queries_use_their_indexes_without_full_scans() {

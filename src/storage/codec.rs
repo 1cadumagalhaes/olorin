@@ -18,7 +18,7 @@ use crate::ids::{
 };
 use crate::models::{
     ActorMetadata, AttemptInterruptionReason, AttemptLifecycle, AttemptRecord, AttemptSubmission,
-    ClaimEndReason, ClaimRecord, EvidenceRecord, EvidenceTarget, ExternalRefRecord,
+    ClaimEndReason, ClaimRecord, DeferralRecord, EvidenceRecord, EvidenceTarget, ExternalRefRecord,
     ExternalRefTarget, FindingDisposition, FindingOrigin, FindingRecord, GitLocation,
     PhysicalGitContext, RepositoryRecord, ReviewState, StageDefinitionSnapshot, StageDependency,
     StageRecord, TaskRecord, TaskStatus, WorkItemRecord, WorktreeBindingRecord, WorktreeRecord,
@@ -659,6 +659,30 @@ fn required_timestamp(row: &Row<'_>, table: &str, column: &str) -> Result<Timest
 }
 
 /// Decode one `attempts` row, validating lifecycle/outcome/review consistency.
+pub(super) fn deferral_record(row: &Row<'_>, table: &str) -> Result<DeferralRecord, OlorError> {
+    let until_ms = optional_integer(row, table, "until_ms")?;
+    if until_ms.is_some_and(|value| value <= 0) {
+        return Err(invalid(
+            table,
+            "until_ms",
+            "invalid_timestamp",
+            format!("stored {table}.until_ms must be positive"),
+        ));
+    }
+    Ok(DeferralRecord {
+        reason: required_text(row, table, "reason")?,
+        until_ms: until_ms.map(Timestamp::from_unix_millis),
+        deferred_at_ms: timestamp(row, table, "deferred_at_ms")?,
+        deferred_by: actor(
+            row,
+            table,
+            "deferred_by_actor",
+            "deferred_by_session",
+            "deferred_by_harness",
+        )?,
+    })
+}
+
 pub(crate) fn attempt_record(row: &Row<'_>) -> Result<AttemptRecord, OlorError> {
     const TABLE: &str = "attempts";
     let lifecycle = required_text(row, TABLE, "lifecycle")?;
@@ -757,6 +781,7 @@ pub(crate) fn attempt_record(row: &Row<'_>) -> Result<AttemptRecord, OlorError> 
         },
         started_at_ms: timestamp(row, TABLE, "started_at_ms")?,
         state,
+        evidence_count: None,
     })
 }
 

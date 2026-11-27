@@ -301,6 +301,198 @@ fn explicit_log_path_records_status_registration_and_attribution() {
     assert_eq!(events[1]["harness"], json!("harness-1"));
 }
 
+#[test]
+fn v02_commands_and_stage_add_record_telemetry_attribution() {
+    let sandbox = Sandbox::new("v02-commands");
+    let work = sandbox.run_logged(&[
+        "work",
+        "create",
+        "--title",
+        "Telemetry",
+        "--actor",
+        "owner",
+        "--idempotency-key",
+        "telemetry-work",
+    ]);
+    assert_eq!(work.exit, 0, "{}", work.stdout);
+    let work_id = work.json()["result"]["work_item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let task = sandbox.run_logged(&[
+        "task",
+        "create",
+        "--work",
+        &work_id,
+        "--title",
+        "Task",
+        "--actor",
+        "owner",
+        "--idempotency-key",
+        "telemetry-task",
+        "--simple",
+    ]);
+    assert_eq!(task.exit, 0, "{}", task.stdout);
+    let result = task.json();
+    let task_id = result["result"]["task"]["id"].as_str().unwrap().to_owned();
+    let stage_id = result["result"]["stages"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let listed = sandbox.run_logged(&["task", "list", "--work", &work_id]);
+    assert_eq!(listed.exit, 0, "{}", listed.stdout);
+    let deferred_task = sandbox.run_logged(&[
+        "task",
+        "defer",
+        &task_id,
+        "--reason",
+        "later",
+        "--expected-version",
+        "1",
+        "--idempotency-key",
+        "telemetry-task-defer",
+        "--actor",
+        "owner",
+    ]);
+    assert_eq!(deferred_task.exit, 0, "{}", deferred_task.stdout);
+    let resumed_task = sandbox.run_logged(&[
+        "task",
+        "resume",
+        &task_id,
+        "--expected-version",
+        "2",
+        "--idempotency-key",
+        "telemetry-task-resume",
+        "--actor",
+        "owner",
+    ]);
+    assert_eq!(resumed_task.exit, 0, "{}", resumed_task.stdout);
+    let deferred_stage = sandbox.run_logged(&[
+        "stage",
+        "defer",
+        &stage_id,
+        "--reason",
+        "later",
+        "--expected-stage-version",
+        "1",
+        "--idempotency-key",
+        "telemetry-stage-defer",
+        "--actor",
+        "owner",
+        "--session",
+        "session-stage",
+        "--harness",
+        "harness-stage",
+    ]);
+    assert_eq!(deferred_stage.exit, 0, "{}", deferred_stage.stdout);
+    let resumed_stage = sandbox.run_logged(&[
+        "stage",
+        "resume",
+        &stage_id,
+        "--expected-stage-version",
+        "2",
+        "--idempotency-key",
+        "telemetry-stage-resume",
+        "--actor",
+        "owner",
+    ]);
+    assert_eq!(resumed_stage.exit, 0, "{}", resumed_stage.stdout);
+    let added = sandbox.run_logged(&[
+        "stage",
+        "add",
+        "--task",
+        &task_id,
+        "--title",
+        "Attributed",
+        "--required",
+        "--expected-task-version",
+        "3",
+        "--idempotency-key",
+        "telemetry-stage-add",
+        "--actor",
+        "owner",
+        "--session",
+        "session-add",
+        "--harness",
+        "harness-add",
+    ]);
+    assert_eq!(added.exit, 0, "{}", added.stdout);
+    let graph = sandbox.run_logged(&[
+        "stage",
+        "graph",
+        "apply",
+        "--task",
+        &task_id,
+        "--expected-task-version",
+        "4",
+        "--json",
+        r#"{"stages":[{"key":"telemetry-graph","title":"Graph stage","required":true}]}"#,
+        "--idempotency-key",
+        "telemetry-graph-apply",
+        "--actor",
+        "owner",
+        "--session",
+        "session-graph",
+        "--harness",
+        "harness-graph",
+    ]);
+    assert_eq!(graph.exit, 0, "{}", graph.stdout);
+
+    let events = read_events(&sandbox.events_file());
+    let commands: Vec<_> = events
+        .iter()
+        .filter_map(|event| event["command"].as_str())
+        .collect();
+    for command in [
+        "task.list",
+        "task.defer",
+        "task.resume",
+        "stage.defer",
+        "stage.resume",
+        "stage.add",
+        "stage.graph.apply",
+    ] {
+        assert!(
+            commands.contains(&command),
+            "missing {command}: {commands:?}"
+        );
+    }
+    let add = events
+        .iter()
+        .find(|event| event["command"] == "stage.add")
+        .unwrap();
+    assert_eq!(add["session"], json!("session-add"));
+    assert_eq!(add["harness"], json!("harness-add"));
+    let graph_event = events
+        .iter()
+        .find(|event| event["command"] == "stage.graph.apply")
+        .unwrap();
+    assert_eq!(graph_event["actor"], json!("owner"));
+    assert_eq!(graph_event["session"], json!("session-graph"));
+    assert_eq!(graph_event["harness"], json!("harness-graph"));
+    for command in [
+        "task.defer",
+        "task.resume",
+        "stage.defer",
+        "stage.resume",
+        "stage.graph.apply",
+    ] {
+        assert_eq!(
+            commands.iter().filter(|name| **name == command).count(),
+            1,
+            "one event for {command}: {events:?}"
+        );
+        let event = events
+            .iter()
+            .find(|event| event["command"] == command)
+            .unwrap();
+        assert_eq!(event["kind"], json!("command"));
+        assert_eq!(event["ok"], json!(true));
+        assert_eq!(event["actor"], json!("owner"));
+    }
+    assert_eq!(graph.json()["command"], json!("stage.graph.apply"));
+}
+
 // ---------------------------------------------------------------------------
 // Non-command outcomes
 // ---------------------------------------------------------------------------

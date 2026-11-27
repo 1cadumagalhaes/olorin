@@ -10,8 +10,9 @@
 //! # Precedence is the contract
 //!
 //! [`evaluate_stage_state`] answers "what is this stage *now*" with a frozen
-//! seven-step precedence ([`docs/phase-3-contract.md`] §5): superseded, accepted,
-//! task closed, open claim (active/stale), pending review, eligible, blocked. The
+//! nine-rule precedence ([`docs/phase-3-contract.md`] §5): superseded, accepted,
+//! task closed, open claim (active/stale), pending review, deferral, unmet
+//! predecessors, externally blocked, eligible. The
 //! order matters and is the whole point: a stage whose task is closed still
 //! reports `accepted` if it was accepted before closure, and a superseded stage
 //! reports `superseded` even when it holds an accepted attempt — history is
@@ -34,8 +35,9 @@ use serde_json::json;
 use crate::error::OlorError;
 use crate::ids::{ClaimId, StageId};
 use crate::models::{
-    ActorMetadata, AttemptRecord, ClaimEndReason, ClaimRecord, ClaimStatus, StageDependency,
-    StageExecutionState, StageExecutionSummary, StageRecord, TaskRecord, TaskStatus,
+    ActorMetadata, AttemptRecord, AttemptSubmission, ClaimEndReason, ClaimRecord, ClaimStatus,
+    DeferralRecord, StageDependency, StageExecutionState, StageExecutionSummary, StageRecord,
+    TaskRecord, TaskStatus,
 };
 use crate::roles;
 use crate::time::Timestamp;
@@ -67,6 +69,11 @@ pub const REASON_CLAIM_NOT_STALE: &str = "claim_not_stale";
 pub const REASON_CLAIM_FENCED: &str = "claim_fenced";
 /// `details.reason` code for `task complete` with required stages outstanding.
 pub const REASON_REQUIRED_STAGES_INCOMPLETE: &str = "required_stages_incomplete";
+pub const REASON_STAGE_EXTERNALLY_BLOCKED: &str = "stage_externally_blocked";
+pub const REASON_STAGE_DEFERRED: &str = "stage_deferred";
+pub const REASON_TASK_DEFERRED: &str = "task_deferred";
+pub const REASON_TASK_HAS_OPEN_CLAIMS: &str = "task_has_open_claims";
+pub const REASON_DEFER_UNTIL_IN_PAST: &str = "defer_until_in_past";
 
 /// Whether an open claim's lease has expired at `now`.
 ///
@@ -103,7 +110,7 @@ pub fn derive_claim_status(
 
 /// Derive one stage's current execution state and eligibility.
 ///
-/// The seven rules are applied in contract order and the first match wins:
+/// The nine rules are applied in contract order and the first match wins:
 ///
 /// 1. superseded → [`StageExecutionState::Superseded`];
 /// 2. an accepted attempt → [`StageExecutionState::Accepted`];
@@ -111,21 +118,24 @@ pub fn derive_claim_status(
 /// 4. open claim → [`StageExecutionState::Claimed`] (`Active`) or
 ///    [`StageExecutionState::Stale`] (`Stale`);
 /// 5. a pending-review attempt → [`StageExecutionState::Submitted`];
-/// 6. every predecessor accepted → [`StageExecutionState::Eligible`], `true`;
-/// 7. otherwise → [`StageExecutionState::BlockedByDependencies`].
+/// 6. active task or stage deferral → [`StageExecutionState::Deferred`];
+/// 7. unmet predecessors → [`StageExecutionState::BlockedByDependencies`];
+/// 8. latest attempt externally blocked → [`StageExecutionState::ExternallyBlocked`];
+/// 9. otherwise → [`StageExecutionState::Eligible`], `true`.
 ///
-/// Rule 6 is about *explicit edges* only: any submitted edge blocks, regardless
+/// Rule 7 is about *explicit edges* only: any submitted edge blocks, regardless
 /// of the predecessor's `required` flag (contract §1.6) — `required` governs
 /// `task complete`, never eligibility.
 ///
 /// A `Some(claim)` carrying [`ClaimStatus::Ended`] is not representable in the
 /// schema (an ended claim is not open) and cannot come from
 /// [`derive_claim_status`]; should one reach this function it is ignored, so the
-/// evaluation continues with rules 5-7 rather than inventing a state.
+/// evaluation continues with the remaining rules rather than inventing a state.
 ///
 /// `stage_id` is accepted for the frozen signature's shape (callers highlight
 /// the stage they are asking about); the state itself is derived from the
 /// stage's own records.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_stage_state(
     task_status: &TaskStatus,
     _stage_id: StageId,
@@ -134,6 +144,9 @@ pub fn evaluate_stage_state(
     attempts: &[AttemptRecord],
     predecessor_ids: &[StageId],
     accepted_stages: &HashSet<StageId>,
+    task_deferral: Option<&DeferralRecord>,
+    stage_deferral: Option<&DeferralRecord>,
+    now: Timestamp,
 ) -> (StageExecutionState, bool) {
     if superseded_by.is_some() {
         return (StageExecutionState::Superseded, false);
@@ -155,13 +168,29 @@ pub fn evaluate_stage_state(
     if attempts.iter().any(AttemptRecord::is_pending_review) {
         return (StageExecutionState::Submitted, false);
     }
-    if predecessor_ids
+    if task_deferral.is_some_and(|d| d.is_active_at(now))
+        || stage_deferral.is_some_and(|d| d.is_active_at(now))
+    {
+        return (StageExecutionState::Deferred, false);
+    }
+    if !predecessor_ids
         .iter()
         .all(|predecessor| accepted_stages.contains(predecessor))
     {
-        return (StageExecutionState::Eligible, true);
+        return (StageExecutionState::BlockedByDependencies, false);
     }
-    (StageExecutionState::BlockedByDependencies, false)
+    let latest = attempts.iter().max_by_key(|attempt| attempt.attempt_number);
+    if latest.is_some_and(|attempt| {
+        matches!(
+            &attempt.state,
+            crate::models::AttemptLifecycle::Submitted {
+                submission: AttemptSubmission::Blocked { .. }
+            }
+        )
+    }) {
+        return (StageExecutionState::ExternallyBlocked, false);
+    }
+    (StageExecutionState::Eligible, true)
 }
 
 /// Evaluate every stage of one task in a single pass.
@@ -184,6 +213,7 @@ pub fn evaluate_stage_state(
 /// `latest_attempt` is the attempt with the highest `attempt_number`, not the
 /// last one in the input slice: attempt order on the wire is ascending, but this
 /// function must not depend on that.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_task_eligibility(
     task_status: &TaskStatus,
     stages: &[StageRecord],
@@ -192,6 +222,9 @@ pub fn evaluate_task_eligibility(
     supersessions: &HashMap<StageId, StageId>,
     open_claims: &HashMap<StageId, ClaimRecord>,
     attempts_by_stage: &HashMap<StageId, Vec<AttemptRecord>>,
+    task_deferral: Option<&DeferralRecord>,
+    stage_deferrals: &HashMap<StageId, DeferralRecord>,
+    now: Timestamp,
 ) -> (Vec<StageId>, Vec<StageExecutionSummary>) {
     let mut accepted_stages: HashSet<StageId> = HashSet::new();
     for (stage_id, attempts) in attempts_by_stage {
@@ -228,6 +261,9 @@ pub fn evaluate_task_eligibility(
             attempts,
             predecessor_ids,
             &accepted_stages,
+            task_deferral,
+            stage_deferrals.get(&stage.id),
+            now,
         );
         if eligible {
             eligible_stage_ids.push(stage.id);
@@ -243,6 +279,28 @@ pub fn evaluate_task_eligibility(
                 .iter()
                 .max_by_key(|attempt| attempt.attempt_number)
                 .cloned(),
+            deferral: if state == StageExecutionState::Deferred {
+                stage_deferrals
+                    .get(&stage.id)
+                    .filter(|d| d.is_active_at(now))
+                    .cloned()
+                    .or_else(|| task_deferral.filter(|d| d.is_active_at(now)).cloned())
+            } else {
+                None
+            },
+            blocker_reason: if state == StageExecutionState::ExternallyBlocked {
+                attempts
+                    .iter()
+                    .max_by_key(|attempt| attempt.attempt_number)
+                    .and_then(|attempt| match &attempt.state {
+                        crate::models::AttemptLifecycle::Submitted {
+                            submission: AttemptSubmission::Blocked { reason, .. },
+                        } => Some(reason.clone()),
+                        _ => None,
+                    })
+            } else {
+                None
+            },
         });
     }
 
@@ -341,14 +399,17 @@ pub fn require_stage_removable(
 ///    `conflict` `stage_already_claimed`; both carry the claim identity so the
 ///    caller can recover/release/transfer the exact claim it collided with;
 /// 5. pending review (`stage_pending_review`, `conflict`);
-/// 6. any unmet predecessor (`dependencies_unmet`) — a superseded predecessor
+/// 6. an active task or stage deferral (`task_deferred`/`stage_deferred`); the
+///    stage deferral check is bypassed only when `resume_deferred` is set;
+/// 7. any unmet predecessor (`dependencies_unmet`) — a superseded predecessor
 ///    that was never accepted still blocks, because an edge is honoured as
 ///    written (contract §1.6);
-/// 7. explicit assignment to another actor (`actor_not_assignee`).
+/// 8. the latest attempt is externally blocked (`stage_externally_blocked`),
+///    unless `resume_blocked` is set;
+/// 9. another actor is assigned (`actor_not_assignee`).
 ///
-/// Assignee is last on purpose: an unassigned or matching stage must first be a
-/// legal claim at all, and the actor learns the real obstacle rather than a role
-/// message about a stage it could never have claimed.
+/// Assignee is last on purpose: the actor learns the real obstacle rather than
+/// a role message about a stage it could never have claimed.
 #[allow(clippy::too_many_arguments)]
 pub fn require_stage_claimable(
     task: &TaskRecord,
@@ -360,6 +421,11 @@ pub fn require_stage_claimable(
     open_claim: Option<&ClaimRecord>,
     attempts: &[AttemptRecord],
     unmet_predecessors: &[StageId],
+    task_deferral: Option<&DeferralRecord>,
+    stage_deferral: Option<&DeferralRecord>,
+    now: Timestamp,
+    resume_blocked: bool,
+    resume_deferred: bool,
 ) -> Result<(), OlorError> {
     require_task_open(task, task_status)?;
     if let Some(superseding) = superseded_by {
@@ -384,8 +450,55 @@ pub fn require_stage_claimable(
         .with_detail("stage_id", json!(stage.id.to_string()))
         .with_detail("attempt_id", json!(pending.id.to_string())));
     }
+    if task_deferral.is_some_and(|d| d.is_active_at(now)) {
+        return Err(
+            OlorError::invalid_transition(format!("task {} is deferred", task.id))
+                .with_detail("reason", json!(REASON_TASK_DEFERRED))
+                .with_detail("task_id", json!(task.id.to_string())),
+        );
+    }
+    if stage_deferral.is_some_and(|d| d.is_active_at(now)) && !resume_deferred {
+        return Err(
+            OlorError::invalid_transition(format!("stage {} is deferred", stage.id))
+                .with_detail("reason", json!(REASON_STAGE_DEFERRED))
+                .with_detail("stage_id", json!(stage.id.to_string()))
+                .with_next_action(
+                    "stage-resume",
+                    "run `olor stage resume` or `olor stage claim --resume-deferred`",
+                ),
+        );
+    }
     if !unmet_predecessors.is_empty() {
         return Err(dependencies_unmet_error(stage.id, unmet_predecessors));
+    }
+    if let Some(blocked) = attempts
+        .iter()
+        .max_by_key(|attempt| attempt.attempt_number)
+        .filter(|attempt| {
+            matches!(
+                &attempt.state,
+                crate::models::AttemptLifecycle::Submitted {
+                    submission: AttemptSubmission::Blocked { .. }
+                }
+            )
+        })
+        && !resume_blocked
+    {
+        let blocker_reason = match &blocked.state {
+            crate::models::AttemptLifecycle::Submitted {
+                submission: AttemptSubmission::Blocked { reason, .. },
+            } => reason.as_str(),
+            _ => unreachable!(),
+        };
+        return Err(OlorError::invalid_transition(format!(
+            "stage {} is externally blocked",
+            stage.id
+        ))
+        .with_detail("reason", json!(REASON_STAGE_EXTERNALLY_BLOCKED))
+        .with_detail("stage_id", json!(stage.id.to_string()))
+        .with_detail("attempt_id", json!(blocked.id.to_string()))
+        .with_detail("blocker_reason", json!(blocker_reason))
+        .with_next_action("stage-claim", "run `olor stage claim --resume-blocked`"));
     }
     if let Some(expected) = assignee
         && expected != actor
@@ -639,6 +752,82 @@ mod tests {
 
     // -- builders ----------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_stage_state(
+        task_status: &TaskStatus,
+        stage_id: StageId,
+        superseded_by: Option<StageId>,
+        open_claim: Option<&ClaimRecord>,
+        attempts: &[AttemptRecord],
+        predecessors: &[StageId],
+        accepted: &HashSet<StageId>,
+    ) -> (StageExecutionState, bool) {
+        super::evaluate_stage_state(
+            task_status,
+            stage_id,
+            superseded_by,
+            open_claim,
+            attempts,
+            predecessors,
+            accepted,
+            None,
+            None,
+            ts(0),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_task_eligibility(
+        task_status: &TaskStatus,
+        stages: &[StageRecord],
+        deps: &[StageDependency],
+        assignments: &HashMap<StageId, String>,
+        supersessions: &HashMap<StageId, StageId>,
+        claims: &HashMap<StageId, ClaimRecord>,
+        attempts: &HashMap<StageId, Vec<AttemptRecord>>,
+    ) -> (Vec<StageId>, Vec<StageExecutionSummary>) {
+        super::evaluate_task_eligibility(
+            task_status,
+            stages,
+            deps,
+            assignments,
+            supersessions,
+            claims,
+            attempts,
+            None,
+            &HashMap::new(),
+            ts(0),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn require_stage_claimable(
+        task: &TaskRecord,
+        status: &TaskStatus,
+        stage: &StageRecord,
+        assignee: Option<&str>,
+        actor: &str,
+        superseded: Option<StageId>,
+        claim: Option<&ClaimRecord>,
+        attempts: &[AttemptRecord],
+        unmet: &[StageId],
+    ) -> Result<(), OlorError> {
+        super::require_stage_claimable(
+            task,
+            status,
+            stage,
+            assignee,
+            actor,
+            superseded,
+            claim,
+            attempts,
+            unmet,
+            None,
+            None,
+            ts(0),
+            false,
+            false,
+        )
+    }
+
     fn ts(millis: i64) -> Timestamp {
         Timestamp::from_unix_millis(millis)
     }
@@ -714,6 +903,7 @@ mod tests {
             definition: definition(true),
             started_at_ms: ts(number),
             state,
+            evidence_count: None,
         }
     }
 
@@ -1133,12 +1323,11 @@ mod tests {
     }
 
     #[test]
-    fn failed_blocked_rejected_and_interrupted_attempts_leave_stage_retryable() {
+    fn failed_rejected_and_interrupted_attempts_leave_stage_retryable() {
         let history = [
             failed_attempt(1, 1),
-            blocked_attempt(1, 2),
-            rejected_attempt(1, 3),
-            interrupted_attempt(1, 4),
+            rejected_attempt(1, 2),
+            interrupted_attempt(1, 3),
         ];
         let (state, eligible) = evaluate_stage_state(
             &TaskStatus::Open,
@@ -1151,6 +1340,70 @@ mod tests {
         );
         assert_eq!(state, StageExecutionState::Eligible);
         assert!(eligible);
+        let blocked = [blocked_attempt(1, 1)];
+        let (state, eligible) = evaluate_stage_state(
+            &TaskStatus::Open,
+            stage_id(1),
+            None,
+            None,
+            &blocked,
+            &[],
+            &HashSet::new(),
+        );
+        assert_eq!(state, StageExecutionState::ExternallyBlocked);
+        assert!(!eligible);
+    }
+
+    #[test]
+    fn active_deferrals_defer_stages_and_expire_at_their_deadline() {
+        let deferral = DeferralRecord {
+            reason: "wait".into(),
+            until_ms: Some(ts(50)),
+            deferred_at_ms: ts(10),
+            deferred_by: actor("owner"),
+        };
+        let accepted = HashSet::new();
+        let (state, eligible) = super::evaluate_stage_state(
+            &TaskStatus::Open,
+            stage_id(1),
+            None,
+            None,
+            &[],
+            &[],
+            &accepted,
+            None,
+            Some(&deferral),
+            ts(49),
+        );
+        assert_eq!(state, StageExecutionState::Deferred);
+        assert!(!eligible);
+        let (state, eligible) = super::evaluate_stage_state(
+            &TaskStatus::Open,
+            stage_id(1),
+            None,
+            None,
+            &[],
+            &[],
+            &accepted,
+            None,
+            Some(&deferral),
+            ts(50),
+        );
+        assert_eq!(state, StageExecutionState::Eligible);
+        assert!(eligible);
+        let (state, _) = super::evaluate_stage_state(
+            &TaskStatus::Open,
+            stage_id(1),
+            None,
+            None,
+            &[],
+            &[],
+            &accepted,
+            Some(&deferral),
+            None,
+            ts(49),
+        );
+        assert_eq!(state, StageExecutionState::Deferred);
     }
 
     #[test]
@@ -1557,6 +1810,93 @@ mod tests {
             attempts,
             unmet,
         )
+    }
+
+    #[test]
+    fn claimability_requires_explicit_resume_for_deferrals_and_blocks() {
+        let record = task("owner-1");
+        let stage_record = stage(record.id, 1, true);
+        let deferral = DeferralRecord {
+            reason: "paused".into(),
+            until_ms: None,
+            deferred_at_ms: ts(1),
+            deferred_by: actor("owner-1"),
+        };
+        let error = super::require_stage_claimable(
+            &record,
+            &TaskStatus::Open,
+            &stage_record,
+            None,
+            "holder",
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            Some(&deferral),
+            ts(2),
+            false,
+            false,
+        )
+        .expect_err("deferred stage blocked");
+        assert_eq!(reason(&error), REASON_STAGE_DEFERRED);
+        assert!(
+            super::require_stage_claimable(
+                &record,
+                &TaskStatus::Open,
+                &stage_record,
+                None,
+                "holder",
+                None,
+                None,
+                &[],
+                &[],
+                None,
+                Some(&deferral),
+                ts(2),
+                false,
+                true
+            )
+            .is_ok()
+        );
+        let blocked = [blocked_attempt(1, 1)];
+        let error = super::require_stage_claimable(
+            &record,
+            &TaskStatus::Open,
+            &stage_record,
+            None,
+            "holder",
+            None,
+            None,
+            &blocked,
+            &[],
+            None,
+            None,
+            ts(2),
+            false,
+            false,
+        )
+        .expect_err("external block requires resume");
+        assert_eq!(reason(&error), REASON_STAGE_EXTERNALLY_BLOCKED);
+        assert!(
+            super::require_stage_claimable(
+                &record,
+                &TaskStatus::Open,
+                &stage_record,
+                None,
+                "holder",
+                None,
+                None,
+                &blocked,
+                &[],
+                None,
+                None,
+                ts(2),
+                true,
+                false
+            )
+            .is_ok()
+        );
     }
 
     #[test]

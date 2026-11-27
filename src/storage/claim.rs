@@ -127,6 +127,14 @@ struct CanonicalClaimStageRequest<'a> {
     actor: &'a ActorMetadata,
     stage_id: &'a str,
     lease_ms: i64,
+    #[serde(skip_serializing_if = "is_false")]
+    resume_blocked: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    resume_deferred: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Serialize)]
@@ -383,7 +391,13 @@ impl Database {
         let actor = actor_metadata(&request.actor)?;
         let key = idempotency_key(&request.idempotency_key)?;
         let lease = request.lease_ms.unwrap_or_default();
-        let request_bytes = canonical_claim_stage_bytes(&actor, request.stage_id, lease)?;
+        let request_bytes = canonical_claim_stage_bytes(
+            &actor,
+            request.stage_id,
+            lease,
+            request.resume_blocked,
+            request.resume_deferred,
+        )?;
 
         let outcome = self.mutate_idempotent(
             CLAIM_STAGE_OPERATION,
@@ -401,6 +415,8 @@ impl Database {
                 let unmet_predecessors =
                     unmet_predecessors(conn, db_path, current.id, &attempts_by_stage)?;
 
+                let task_deferral = helpers::load_task_deferral(conn, db_path, owner.id)?;
+                let stage_deferral = helpers::load_stage_deferral(conn, db_path, current.id)?;
                 execution::require_stage_claimable(
                     &owner,
                     &status,
@@ -411,8 +427,22 @@ impl Database {
                     open_claim.as_ref(),
                     &attempts,
                     &unmet_predecessors,
+                    task_deferral.as_ref(),
+                    stage_deferral.as_ref(),
+                    now,
+                    request.resume_blocked,
+                    request.resume_deferred,
                 )?;
 
+                if stage_deferral.is_some() {
+                    conn.execute(
+                        "DELETE FROM stage_deferrals WHERE stage_id = ?1",
+                        params![current.id.to_blob().to_vec()],
+                    )
+                    .map_err(|error| {
+                        super::conn::sql_failure(db_path, "clear a resumed stage deferral", error)
+                    })?;
+                }
                 let (claim, attempt) = helpers::insert_attempt_and_claim(
                     conn, db_path, owner.id, &current, &actor, lease, now,
                 )?;
@@ -786,6 +816,8 @@ impl Database {
                         attempt,
                         replayed: false,
                     }),
+                    dependencies: Vec::new(),
+                    key_to_stage_id: std::collections::BTreeMap::new(),
                     replayed: false,
                 })
             },
@@ -855,6 +887,8 @@ fn canonical_claim_stage_bytes(
     actor: &ActorMetadata,
     stage_id: StageId,
     lease: LeaseDuration,
+    resume_blocked: bool,
+    resume_deferred: bool,
 ) -> Result<Vec<u8>, OlorError> {
     let stage_text = stage_id.to_string();
     let canonical = CanonicalClaimStageRequest {
@@ -862,6 +896,8 @@ fn canonical_claim_stage_bytes(
         actor,
         stage_id: &stage_text,
         lease_ms: lease.as_millis(),
+        resume_blocked,
+        resume_deferred,
     };
     serde_json::to_vec(&canonical).map_err(|error| {
         OlorError::internal(format!(

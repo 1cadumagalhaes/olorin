@@ -176,7 +176,16 @@ where
         "work" => matches!(second.as_str(), "create" | "list" | "show"),
         "task" => matches!(
             second.as_str(),
-            "create" | "show" | "editors" | "approver" | "complete" | "fail" | "cancel"
+            "create"
+                | "list"
+                | "show"
+                | "editors"
+                | "approver"
+                | "complete"
+                | "fail"
+                | "cancel"
+                | "defer"
+                | "resume"
         ),
         "stage" => matches!(
             second.as_str(),
@@ -196,6 +205,9 @@ where
                 | "submit"
                 | "accept"
                 | "reject"
+                | "graph"
+                | "defer"
+                | "resume"
         ),
         "finding" => matches!(second.as_str(), "add" | "update" | "list" | "show"),
         "evidence" | "ref" => matches!(second.as_str(), "add" | "list"),
@@ -212,6 +224,7 @@ where
     let valid_third = match (hint[0].as_str(), hint[1].as_str()) {
         ("task", "editors" | "approver") | ("stage", "approver") => third == "set",
         ("stage", "depends") => matches!(third.as_str(), "add" | "remove"),
+        ("stage", "graph") => third == "apply",
         _ => false,
     };
     if valid_third {
@@ -305,6 +318,19 @@ mod tests {
         );
         // Content-free guarantee: positional args, IDs, paths, titles and
         // unknown words never enter argv_hint.
+        for args in [
+            vec!["task", "list"],
+            vec!["task", "defer"],
+            vec!["task", "resume"],
+            vec!["stage", "graph", "apply"],
+            vec!["stage", "defer"],
+            vec!["stage", "resume"],
+        ] {
+            assert_eq!(
+                argv_hint(args.clone()),
+                Some(args.iter().map(|value| value.to_string()).collect())
+            );
+        }
         assert_eq!(
             argv_hint(["finding", "add", "secret title"]),
             Some(vec!["finding".to_owned(), "add".to_owned()])

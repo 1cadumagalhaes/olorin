@@ -181,6 +181,7 @@ fn task_request(
         work_item_id: work_item,
         title: title.to_owned(),
         description: description.map(str::to_owned),
+        default_approver: None,
         simple: false,
     }
 }
