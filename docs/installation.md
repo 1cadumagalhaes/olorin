@@ -37,7 +37,7 @@ cargo build --release
 # The Makefile wraps the same commands.
 make build      # cargo build --workspace
 make release    # cargo build --workspace --release
-make install    # cargo install --path . --locked
+make install    # cargo install --path . --locked, then olor migrate
 make check      # fmt --check + clippy -D warnings + the whole test suite
 ```
 
@@ -48,10 +48,16 @@ directly:
 make install
 # equivalent to
 cargo install --path . --locked
+olor migrate
 
 which olor
 olor --version
 ```
+
+`make install` runs `olor migrate` after `cargo install` succeeds so an existing
+v4 (or earlier) state database is upgraded in place once during installation. On
+a fresh machine with no database yet, `olor migrate` exits `0` with
+`reason: "storage_not_initialized"` without creating a file.
 
 To stage the binary somewhere else without installing:
 
@@ -138,23 +144,29 @@ There are two independent version numbers:
 
 | Version | Where | Current value |
 |---|---|---|
-| Storage schema | `PRAGMA user_version` in the SQLite file | **4** |
+| Storage schema | `PRAGMA user_version` in the SQLite file | **5** |
 | JSON envelope | `schema_version` in every response | **1** |
 
-Schema v1 → v2 → v3 → v4 are strictly **additive**: later versions add tables
-and indexes and never `ALTER` or rewrite an earlier object.
+Schema v1 → v2 → v3 → v4 → v5 are strictly **additive**: later versions add
+tables and indexes and never `ALTER` or rewrite an earlier object.
 
-### Migration happens on the first write
+### Migration happens on `olor migrate` or the first write
 
-Opening a database for writing (`repo register`, or any write verb) compares the
-stored version with the binary's:
+Installing with `make install` runs `olor migrate` automatically so existing
+v4 state files are upgraded in place once. Opening a database for writing
+(`olor migrate`, `repo register`, or any write verb) compares the stored version
+with the binary's:
 
 * equal → the schema is verified as present and the command proceeds;
-* older (v0/v1/v2/v3) → the missing steps are applied and `user_version` is set
-  to 4, all inside **one `BEGIN IMMEDIATE` transaction**. A second process that
-  queues behind it observes the finished schema and takes the no-op path, so
-  concurrent first-time initialisation cannot replay DDL;
+* older (v0/v1/v2/v3/v4) → the missing steps are applied and `user_version` is
+  set to 5, all inside **one `BEGIN IMMEDIATE` transaction**. A second process
+  that queues behind it observes the finished schema and takes the no-op path,
+  so concurrent first-time initialisation cannot replay DDL;
 * newer than the binary → refused with `schema_too_new` / exit 6.
+
+Unlike ledger write verbs, `olor migrate` does not create a missing database
+file: when absent it exits `0` with `applied: false`, `from: null`, `to: 5`, and
+`reason: "storage_not_initialized"`.
 
 A file that declares an older schema is never migrated by a read. Every read —
 including `olor status` — fails with `migration_required` / exit 6 and leaves
@@ -167,7 +179,7 @@ file with an older schema is an error, not a reported state.)
 {
   "code": "migration_required",
   "message": "database schema is older than this binary; only an explicit write path migrates it",
-  "details": {"db_path": "…", "found_version": 3, "required_version": 4},
+  "details": {"db_path": "…", "found_version": 4, "required_version": 5},
   "next_actions": [
     {"code": "write-path", "hint": "run an explicit write command (for example `olor repo register`) to migrate"}
   ]
@@ -182,15 +194,15 @@ ordinary one:
 ```sh
 # Stop writers, then take a copy before changing the binary.
 sqlite3 "$OLORIN_DB" ".backup '/backup/olorin-$(date +%F).sqlite3'"   # optional
-olor repo register --db-path "$OLORIN_DB" --idempotency-key upgrade-1 --actor ops
+olor migrate --db-path "$OLORIN_DB"
 ```
 
 Notes:
 
 * The migration is not reversible. Keep a copy if you may need to downgrade —
-  an older binary against a v4 file returns `schema_too_new`.
+  an older binary against a v5 file returns `schema_too_new`.
 * A database whose objects are not Olorin's own is refused, not adopted
-  (`storage` / exit 6). An incomplete or hand-edited v4 file reports
+  (`storage` / exit 6). An incomplete or hand-edited v5 file reports
   `schema_incomplete` naming the missing table.
 * A stored version this binary has no migration path for reports
   `unsupported_version`.

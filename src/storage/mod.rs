@@ -81,8 +81,8 @@ use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
 use crate::ids::{RepositoryId, WorktreeId};
 use crate::models::{
-    ActorMetadata, RegisterRepositoryRequest, RegistrationOutcome, RemoteRef, RepositoryDetail,
-    RepositoryRecord, StorageSummary, WorktreeRecord,
+    ActorMetadata, MigrateOutcome, RegisterRepositoryRequest, RegistrationOutcome, RemoteRef,
+    RepositoryDetail, RepositoryRecord, StorageSummary, WorktreeRecord,
 };
 use crate::time::Timestamp;
 
@@ -274,6 +274,10 @@ impl Database {
     /// existing database is inspected read-only first, so an unsupported future
     /// schema is never opened for writing and its journal mode never changes.
     pub fn open_read_write(db_path: &Path) -> Result<Self, OlorError> {
+        Self::open_read_write_with_version(db_path).map(|(db, _)| db)
+    }
+
+    fn open_read_write_with_version(db_path: &Path) -> Result<(Self, i64), OlorError> {
         conn::ensure_parent_dir(db_path)?;
         if conn::present(db_path)? {
             let existing = {
@@ -285,13 +289,40 @@ impl Database {
             }
         }
         let mut conn = conn::open_read_write_connection(db_path)?;
-        schema::ensure_schema(db_path, &mut conn)?;
+        let found = schema::ensure_schema(db_path, &mut conn)?;
         conn::enable_wal(db_path, &conn)?;
-        Ok(Self {
-            conn,
-            db_path: db_path.to_path_buf(),
-            writable: true,
-            in_snapshot: Cell::new(false),
+        Ok((
+            Self {
+                conn,
+                db_path: db_path.to_path_buf(),
+                writable: true,
+                in_snapshot: Cell::new(false),
+            },
+            found,
+        ))
+    }
+
+    /// Upgrade an existing database to [`SCHEMA_VERSION`] without creating a
+    /// missing file or mutating ledger rows.
+    ///
+    /// Reuses [`Self::open_read_write_with_version`] so schema verification,
+    /// collision checks, atomic rollback, and WAL activation match every write
+    /// path.
+    pub fn migrate_only(db_path: &Path) -> Result<MigrateOutcome, OlorError> {
+        if database_presence(db_path)? == DatabasePresence::Missing {
+            return Ok(MigrateOutcome {
+                applied: false,
+                from: None,
+                to: SCHEMA_VERSION,
+                reason: Some("storage_not_initialized".to_owned()),
+            });
+        }
+        let (_db, found) = Self::open_read_write_with_version(db_path)?;
+        Ok(MigrateOutcome {
+            applied: found < SCHEMA_VERSION,
+            from: Some(found),
+            to: SCHEMA_VERSION,
+            reason: None,
         })
     }
 

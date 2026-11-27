@@ -62,7 +62,7 @@ baseline (**456 tests, 0 failed, 0 ignored**).
 ### v0.2 additions (schema v5)
 
 v0.2 extends the store with schema v5 (100% additive on v1–v4, preserving every
-prior row and idempotency receipt) and expands the CLI to 49 leaf subcommands:
+prior row and idempotency receipt) and expands the CLI to 50 leaf subcommands:
 
 * **Deferrals and resume:** `task defer` / `task resume` and `stage defer` /
   `stage resume` (with `--snooze-ms` or RFC3339 `--until`, clock-derived expiry
@@ -100,7 +100,7 @@ Licensed under `AGPL-3.0-or-later` (`Cargo.toml` keeps `publish = false`).
 ```sh
 make check      # cargo fmt --check, clippy -D warnings, cargo test
 make release    # cargo build --workspace --release
-make install    # cargo install --path . --locked
+make install    # cargo install --path . --locked, then olor migrate
 ./target/release/olor --help
 ./target/release/olor --version
 ```
@@ -109,6 +109,8 @@ make install    # cargo install --path . --locked
 
 ```text
 olor status            [--path PATH] [--work WORK_ID] [--owner ACTOR] [--db-path PATH]
+olor migrate           [--path PATH] [--db-path PATH]
+                       # upgrade existing DB to current schema (infrastructure write; no key/actor)
 olor repo register     --idempotency-key KEY --actor NAME
                        [--path PATH] [--db-path PATH] [--session ID] [--harness ID]
 olor repo list         [--db-path PATH]

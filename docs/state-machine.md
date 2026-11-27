@@ -17,7 +17,9 @@ The one rule that explains most of the design: **Olorin records facts and
 rejects illegal transitions. It never advances work on its own.** No timer, no
 read command and no background process changes execution state. Lease expiry
 changes only how an open claim is *reported*; every actual transition is an
-explicit, idempotency-keyed write by an actor.
+explicit, idempotency-keyed write by an actor. (`olor migrate` is the one
+explicit infrastructure write: it upgrades SQLite schema DDL without writing
+ledger rows, so it takes neither `--idempotency-key` nor `--actor`.)
 
 ---
 
@@ -488,3 +490,9 @@ an entity id, and it is stored with the exact request bytes.
 `--actor`, `--session` and `--harness` are advisory metadata recorded with the
 write. They are not credentials, and `--session` / `--harness` are always
 optional.
+
+`olor migrate` is deliberately exempt from `--idempotency-key` and `--actor`:
+schema migration is an explicit infrastructure write (additive DDL +
+`PRAGMA user_version`), not a domain ledger mutation, and must work even when no
+database or `idempotency_keys` table exists yet (or when no database exists at
+all, reporting `storage_not_initialized` without creating one).

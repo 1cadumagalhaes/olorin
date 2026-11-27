@@ -19,7 +19,8 @@ right and the recipe is a bug.
   `claim_`, `att_`, `find_`, `ev_`, `ref_`.
 * Every **write** verb requires `--idempotency-key <KEY>` and `--actor <NAME>`.
   `--session` and `--harness` are optional advisory metadata. Read verbs accept
-  neither.
+  neither. `migrate` is an explicit infrastructure write, not a ledger mutation,
+  so it also takes neither `--idempotency-key` nor `--actor`.
 * Every optimistic write requires its expected version:
   `--expected-version` (task and finding), `--expected-task-version`,
   `--expected-stage-version` (stage).
@@ -84,6 +85,22 @@ olor status --path . | jq '.result.workflow.summary'
 #                    "accepted":0,"claimed":0,"stale":0,"submitted":0,
 #                    "blocked_by_dependencies":0},
 #   "unresolved_findings": 0 }
+```
+
+### Upgrading an older state database (`v4 → v5`)
+
+When an older database exists (for example, a v4 store after upgrading the
+binary), reads refuse with `migration_required` (exit 6) until an explicit
+migration runs. `olor migrate` upgrades the schema in place without creating
+new ledger entries:
+
+```sh
+olor migrate --db-path "$XDG_STATE_HOME/olorin/olorin.sqlite3"
+# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":true,"from":4,"to":5,"reason":null}}
+
+# Running it again (or on a fresh machine with no database yet) is an idempotent no-op:
+olor migrate --db-path "$XDG_STATE_HOME/olorin/olorin.sqlite3"
+# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":false,"from":5,"to":5,"reason":null}}
 ```
 
 ---
@@ -494,6 +511,7 @@ safe: the original outcome is replayed instead of applied twice.
 
 ```text
 olor status                [--path PATH] [--work WORK_ID] [--owner ACTOR]
+olor migrate               [--path PATH]
 olor repo register         --idempotency-key KEY --actor NAME [--path PATH]
 olor repo list
 olor repo show             <REPOSITORY>

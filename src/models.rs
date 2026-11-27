@@ -841,6 +841,15 @@ pub enum StorageStatus {
     },
 }
 
+/// Outcome of `olor migrate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrateOutcome {
+    pub applied: bool,
+    pub from: Option<i64>,
+    pub to: i64,
+    pub reason: Option<String>,
+}
+
 /// How a physical context relates to the registry. Never writes anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

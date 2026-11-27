@@ -191,6 +191,7 @@ use crate::version::{Generation, Version};
 
 /// Frozen `command` ids used in the JSON envelope.
 pub const COMMAND_STATUS: &str = "status";
+pub const COMMAND_MIGRATE: &str = "migrate";
 pub const COMMAND_REPO_REGISTER: &str = "repo.register";
 pub const COMMAND_REPO_LIST: &str = "repo.list";
 pub const COMMAND_REPO_SHOW: &str = "repo.show";
@@ -273,6 +274,16 @@ pub enum Command {
         /// Restrict workflow status to tasks owned by this actor.
         #[arg(long, value_name = "ACTOR")]
         owner: Option<String>,
+    },
+    /// Upgrade an existing state database to the current schema.
+    ///
+    /// Migrate is an explicit infrastructure write, not a ledger mutation, so it
+    /// takes neither `--idempotency-key` nor `--actor`. When no database file
+    /// exists yet, it reports `storage_not_initialized` without creating one.
+    Migrate {
+        /// Optional path accepted for CLI parity; not required because migrate operates on the database, not a worktree.
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
     },
     /// Explicit repository registry operations.
     Repo {
@@ -1721,7 +1732,7 @@ fn error_reason(error: &OlorError) -> Option<&str> {
 /// write verbs carry the full trio.
 fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option<&str>) {
     match command {
-        Command::Status { .. } => (None, None, None),
+        Command::Status { .. } | Command::Migrate { .. } => (None, None, None),
         Command::Repo { command } => match command {
             RepoCommand::Register {
                 actor,
@@ -1979,6 +1990,7 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
 fn command_id(command: &Command) -> &'static str {
     match command {
         Command::Status { .. } => COMMAND_STATUS,
+        Command::Migrate { .. } => COMMAND_MIGRATE,
         Command::Repo { command } => match command {
             RepoCommand::Register { .. } => COMMAND_REPO_REGISTER,
             RepoCommand::List => COMMAND_REPO_LIST,
@@ -2073,6 +2085,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 },
             )?;
             Ok(emit_success(COMMAND_STATUS, &report))
+        }
+        Command::Migrate { path } => {
+            if let Some(path) = path {
+                validate_optional_path(&path)?;
+            }
+            let db_path = resolve_db_path(db_path.as_deref())?;
+            let outcome = Database::migrate_only(&db_path)?;
+            Ok(emit_success(COMMAND_MIGRATE, &outcome))
         }
         Command::Repo { command } => match command {
             RepoCommand::Register {
@@ -3937,6 +3957,47 @@ fn resolve_path(path: Option<PathBuf>) -> Result<PathBuf, OlorError> {
             .with_next_action("pass-path", "pass --path <PATH> explicitly")
         }),
     }
+}
+
+/// Validate an explicit `--path` on commands that accept it for parity without
+/// inspecting Git.
+fn validate_optional_path(path: &Path) -> Result<(), OlorError> {
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            OlorError::new(
+                ErrorCode::NotFound,
+                format!("path does not exist: {}", path.display()),
+            )
+            .with_detail("path", json!(path.display().to_string()))
+            .with_detail("reason", json!("missing"))
+            .with_next_action(
+                "pass-existing-path",
+                "pass a --path that exists on this machine",
+            )
+        } else {
+            let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                "permission_denied"
+            } else {
+                "io"
+            };
+            OlorError::storage(format!("could not access {}: {error}", path.display()))
+                .with_detail("path", json!(path.display().to_string()))
+                .with_detail("reason", json!(reason))
+        }
+    })?;
+    if canonical.is_dir() {
+        std::fs::read_dir(&canonical).map_err(|error| {
+            let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                "permission_denied"
+            } else {
+                "io"
+            };
+            OlorError::storage(format!("could not read {}: {error}", path.display()))
+                .with_detail("path", json!(path.display().to_string()))
+                .with_detail("reason", json!(reason))
+        })?;
+    }
+    Ok(())
 }
 
 /// `--db-path`, else the platform-default Olorin SQLite database path.

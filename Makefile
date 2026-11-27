@@ -27,6 +27,7 @@ release:
 
 install:
 	$(CARGO) install --path . --locked
+	PATH="$${CARGO_HOME:-$$HOME/.cargo}/bin:$$PATH" olor migrate
 
 clean:
 	$(CARGO) clean

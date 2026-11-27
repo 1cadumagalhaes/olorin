@@ -720,7 +720,7 @@ pub(crate) fn state(conn: &Connection, db_path: &Path) -> Result<SchemaState, Ol
 /// stale branch and either replay the DDL or misclassify the now-current tables
 /// as partial. With the check inside the write lock, the second initialiser
 /// always observes the completed schema and takes the no-op path.
-pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<(), OlorError> {
+pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<i64, OlorError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| conn::sql_failure(db_path, "begin the schema check", error))?;
@@ -730,9 +730,9 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<(),
     }
     if found == SCHEMA_VERSION {
         ensure_tables_present(&tx, db_path, &OWNED_TABLES)?;
-        return tx
-            .commit()
-            .map_err(|error| conn::sql_failure(db_path, "close the schema check", error));
+        tx.commit()
+            .map_err(|error| conn::sql_failure(db_path, "close the schema check", error))?;
+        return Ok(found);
     }
     match found {
         0 => {
@@ -785,7 +785,8 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<(),
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|error| conn::sql_failure(db_path, "record the schema version", error))?;
     tx.commit()
-        .map_err(|error| conn::sql_failure(db_path, "commit the schema migration", error))
+        .map_err(|error| conn::sql_failure(db_path, "commit the schema migration", error))?;
+    Ok(found)
 }
 
 fn unsupported_version(db_path: &Path, found: i64) -> OlorError {

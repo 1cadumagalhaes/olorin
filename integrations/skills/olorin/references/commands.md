@@ -1,4 +1,4 @@
-# `olor` CLI reference — all 49 leaf subcommands
+# `olor` CLI reference — all 50 leaf subcommands
 
 Verified against `olor 0.1.0` (v0.2 feature set). If this file and `olor <cmd> --help` disagree,
 the binary is right and this file is a bug.
@@ -100,6 +100,20 @@ stages with `stage_id`, `title`, `required`, `state`, `assignee`,
 `effective_approver`, `blocker_reason`, `deferral`). `--work` restricts to one
 work item; `--owner` restricts `active_tasks` (and `stage_counts`) to tasks
 owned by that actor.
+
+## migrate (1)
+
+```text
+olor migrate [--path <PATH>]                                                   # infrastructure write (no key/actor)
+```
+
+Upgrades an existing state database to the current schema (`to: 5`) inside one
+atomic transaction without modifying ledger rows. Because schema migration is an
+explicit infrastructure write rather than a ledger mutation, it takes neither
+`--idempotency-key` nor `--actor`. When the database does not exist yet, it
+exits `0` with `{"applied":false,"from":null,"to":5,"reason":"storage_not_initialized"}`
+without creating a file; when already current, it returns `applied: false`,
+`from: 5`, `to: 5`, `reason: null`.
 
 ## repo (4)
 
