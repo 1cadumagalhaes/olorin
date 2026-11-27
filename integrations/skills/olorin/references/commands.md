@@ -1,6 +1,6 @@
 # `olor` CLI reference — all 50 leaf subcommands
 
-Verified against `olor 0.1.0` (v0.2 feature set). If this file and `olor <cmd> --help` disagree,
+Verified against `olor 0.2.0`. If this file and `olor <cmd> --help` disagree,
 the binary is right and this file is a bug.
 
 ## Reading this file

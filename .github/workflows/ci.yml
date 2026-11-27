@@ -27,5 +27,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --locked --workspace
+      - name: llms.txt drift check (Linux)
+        if: runner.os == 'Linux'
+        run: make llms-check
       - name: Build release binary
         run: cargo build --locked --workspace --release
