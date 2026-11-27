@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/olorin-lockup-jbm-inverse.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/olorin-lockup-jbm.svg" />
-    <img src="docs/assets/brand/olorin-lockup-jbm.svg" alt="Olorin" height="120" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/olorin-wordmark-inverse.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/olorin-wordmark.svg" />
+    <img src="docs/assets/brand/olorin-wordmark.svg" alt="Olorin — Olórin" height="64" />
   </picture>
 </p>
 
@@ -212,6 +212,4 @@ claim; the count belongs in a release note, not here.
 
 ## License
 
-AGPL-3.0-or-later. See [LICENSE](LICENSE). The Tengwar lockup is derived from
-[Tengwar Artano](https://github.com/shankarsivarajan/TengwarArtano); see
-[`docs/assets/brand/BRAND.md`](docs/assets/brand/BRAND.md) for the attribution.
+AGPL-3.0-or-later. See [LICENSE](LICENSE).

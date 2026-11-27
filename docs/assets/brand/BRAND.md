@@ -23,12 +23,14 @@ All assets live under `docs/assets/brand/`, use pure self-contained SVG (no `<te
 
 | File | Purpose | ViewBox | Size | Surface |
 | :--- | :--- | :--- | ---: | :--- |
-| [`olorin-mark.svg`](./olorin-mark.svg) | Primary two-tone glyph | `0 0 24 24` | 541 B | Light (`#FFFFFF`, `#F6F8FA`) |
+| [`olorin-mark.svg`](./olorin-mark.svg) | Primary two-tone glyph — the repo avatar and favicon | `0 0 24 24` | 541 B | Light (`#FFFFFF`, `#F6F8FA`) |
 | [`olorin-mark-inverse.svg`](./olorin-mark-inverse.svg) | Inverse two-tone glyph | `0 0 24 24` | 541 B | Dark (`#0D1117`, `#0F172A`) |
 | [`olorin-mark-accent.svg`](./olorin-mark-accent.svg) | Accent-led glyph (Starlight frame, Mist step) | `0 0 24 24` | 541 B | Dark surfaces |
 | [`olorin-mark-mono.svg`](./olorin-mark-mono.svg) | Single-color glyph using `stroke="currentColor"` | `0 0 24 24` | 556 B | Any (inherits CSS `color`; black standalone) |
 | [`olorin-tile.svg`](./olorin-tile.svg) | Rounded-square icon tile (`#1E5B88` fill, `#F1F5F9` mark) | `0 0 24 24` | 644 B | Favicons, repo/org avatars, app tiles |
-| [`olorin-lockup-jbm.svg`](./olorin-lockup-jbm.svg) | **Primary lockup**: mark on top, `Olorin` in JetBrains Mono 500 + rule + Tengwar below | `0 0 155.68 99` | 5.8 KB | Light surfaces — README lockup |
+| [`olorin-wordmark.svg`](./olorin-wordmark.svg) | **README hero**: `Olorin` in JetBrains Mono 500 + rule + Tengwar, no mark | `~150 × 51` | 5.4 KB | Light surfaces |
+| [`olorin-wordmark-inverse.svg`](./olorin-wordmark-inverse.svg) | Same, inverse | `~150 × 51` | 5.4 KB | Dark surfaces |
+| [`olorin-lockup-jbm.svg`](./olorin-lockup-jbm.svg) | Stacked lockup: the same wordmark with the mark above — social preview | `0 0 155.68 99` | 5.8 KB | Light surfaces |
 | [`olorin-lockup-gsf-inverse.svg`](./olorin-lockup-gsf-inverse.svg) | Same, inverse | `0 0 156.41 99` | 6.0 KB | Dark surfaces |
 | [`olorin-lockup-gsf.svg`](./olorin-lockup-gsf.svg) | Alternative wordmark in Google Sans Flex 600, same layout | `0 0 156.41 99` | 6.0 KB | Light surfaces |
 | [`olorin-lockup-jbm-inverse.svg`](./olorin-lockup-jbm-inverse.svg) | Primary lockup, inverse | `0 0 155.68 99` | 5.8 KB | Dark surfaces |
