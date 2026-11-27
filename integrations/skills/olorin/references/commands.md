@@ -1,6 +1,6 @@
-# `olor` CLI reference — all 43 leaf subcommands
+# `olor` CLI reference — all 49 leaf subcommands
 
-Verified against `olor 0.1.0`. If this file and `olor <cmd> --help` disagree,
+Verified against `olor 0.1.0` (v0.2 feature set). If this file and `olor <cmd> --help` disagree,
 the binary is right and this file is a bug.
 
 ## Reading this file
@@ -10,13 +10,8 @@ the binary is right and this file is a bug.
   `olor task show <TASK>`.
 - `W` marks a **write** verb. Every write also requires, exactly once:
   `--idempotency-key <KEY> --actor <NAME>`. Those two are not repeated below.
-- The advisory `--session <ID>` / `--harness <ID>` pair is accepted only where
-  the command's help lists it: `repo register`, `worktree bind|unbind`,
-  `work create`, `task create|complete|fail|cancel`, `stage
-  assign|supersede|claim|renew|release|recover|transfer|submit|accept|reject`,
-  `finding add|update`, `evidence add`, `ref add`. The graph and role edits
-  `task editors set`, `task approver set`, `stage add|edit|remove`,
-  `stage approver set`, `stage depends add|remove` reject them.
+- Every write verb also accepts the optional advisory pair
+  `--session <ID> --harness <ID>` uniformly.
 - `--db-path <PATH>` is global: it may appear before or after the subcommand.
 - Read verbs (`status`, `inspect`, `list`, `show`) take no key, no actor, and
   never write.
@@ -43,7 +38,7 @@ Failure:
 - `error.details` carries `reason` for domain refusals, `idempotency_key` +
   `stored_operation` + `requested_operation` for key conflicts, and
   `field` / `found_version` / `required_version` where applicable.
-- `error.next_actions` is an array of imperative strings — read it before retrying.
+- `error.next_actions` is an array of objects, each `{"code": …, "hint": …}` — read `hint` before retrying.
 
 ## Exit codes
 
@@ -68,9 +63,9 @@ Each optimistic write needs the version of the entity it edits.
 
 | flag | verbs |
 |---|---|
-| `--expected-version` | `task editors set`, `task approver set`, `task complete`, `task fail`, `task cancel`, `finding update` |
-| `--expected-task-version` | `stage add`, `stage depends add`, `stage depends remove`, `stage remove`, `stage supersede` |
-| `--expected-stage-version` | `stage edit`, `stage approver set`, `stage assign`, `stage remove`, `stage supersede` |
+| `--expected-version` | `task editors set`, `task approver set`, `task defer`, `task resume`, `task complete`, `task fail`, `task cancel`, `finding update` |
+| `--expected-task-version` | `stage add`, `stage graph apply`, `stage depends add`, `stage depends remove`, `stage remove`, `stage supersede` |
+| `--expected-stage-version` | `stage edit`, `stage approver set`, `stage assign`, `stage defer`, `stage resume`, `stage remove`, `stage supersede` |
 
 `stage remove` and `stage supersede` take **both** task and stage versions.
 Adding/removing a dependency or a stage bumps the **task** version; `stage edit`
@@ -85,7 +80,7 @@ Enumerated values: `--outcome succeeded|failed|blocked`;
 ## status (1)
 
 ```text
-olor status [--path <PATH>]                       # read-only, never creates storage
+olor status [--path <PATH>] [--work <WORK_ID>] [--owner <ACTOR>]  # read-only, never creates storage
 ```
 
 `result`: `git` (physical context), `context` (`state`: `unavailable` |
@@ -93,8 +88,18 @@ olor status [--path <PATH>]                       # read-only, never creates sto
 `not_initialized` | … , `db_path`), `workflow` (`implemented`, `summary`).
 `summary` is `null` unless storage is current and the path resolved to a
 registered repository; otherwise it carries `repository_id`,
-`bound_work_item_id`, `active_tasks`, `stage_counts` (`eligible`, `claimed`,
-`stale`, `submitted`, `blocked_by_dependencies`) and `unresolved_findings`.
+`bound_work_item_id`, `active_tasks`, `active_tasks_total`,
+`active_tasks_has_more`, `stage_counts` (`eligible`,
+`externally_blocked`, `deferred`, `accepted`, `claimed`, `stale`, `submitted`,
+`blocked_by_dependencies`) and `unresolved_findings`. Each `active_tasks` entry
+carries `task_id`, `work_item_id`, `title`, `owner`, `default_approver`,
+`deferred`, `required_accepted`, `required_total`, `eligible_stage_ids`,
+`claimed_stage_ids`, `stale_stage_ids`, `submitted_stage_ids`,
+`externally_blocked_stage_ids`, `deferred_stage_ids`, and `stages` (active
+stages with `stage_id`, `title`, `required`, `state`, `assignee`,
+`effective_approver`, `blocker_reason`, `deferral`). `--work` restricts to one
+work item; `--owner` restricts `active_tasks` (and `stage_counts`) to tasks
+owned by that actor.
 
 ## repo (4)
 
@@ -129,19 +134,39 @@ Unbinding an unbound worktree → `not_found`/3 `worktree_not_bound`.
 ## work (3)
 
 ```text
-olor work create --title <TITLE> [--description <TEXT>] [--repository <REPO_ID>]…  W
-olor work list [--repository <REPO_ID>]                                            # read
+olor work create --title <TITLE> [--description <TEXT>] [--repository <REPOSITORY_ID>]…  W
+olor work list [--repository <REPOSITORY_ID>] [--limit <N>] [--cursor <CURSOR>]       # read
 olor work show <WORK_ITEM>                                                         # read
 ```
 
-`--repository` is repeatable and order-irrelevant; it associates already
-registered repositories with the work item.
+List pagination: `--limit` defaults to 50 and must be in `1..=200`. Paginated
+`work list`, `task list`, `finding list`, and `evidence list` return
+`next_cursor`, `has_more`, and `limit`. Cursors are opaque and rejected across
+list families; pass them only to the list family that returned them.
 
-## task (7)
+`--repository` is repeatable and order-irrelevant; it associates already
+registered repositories with the work item. Both `work list` (per entry) and
+`work show` return `work_item`, `repositories`, `bound_worktree_ids`, and
+`tasks` (`TaskSummary` entries: `task`, `status`, `deferral`, `required_accepted`,
+`required_total`, `stage_counts`). The nested `tasks` array contains only the
+first `MAX_PAGE_LIMIT` (200) tasks for each work item, ordered by
+`(created_at_ms, id)`; `tasks_total` is the exact SQL-counted total and
+`tasks_has_more` is true iff more tasks exist than were returned. This nested
+page has no cursor, so callers always receive its first page. These total fields
+are present on both `work list` entries and `work show`.
+
+## task (10)
 
 ```text
 olor task create --work <WORK_ITEM_ID> --title <TITLE> [--description <TEXT>]
-                 [--simple] [--claim] [--lease-ms <MS>]                        W
+                 [--simple] [--claim] [--lease-ms <MS>] [--approver <ACTOR>]
+                 [--graph-file <PATH> | --graph-json <JSON>]                   W
+olor task list [--work <WORK_ID>] [--repository <REPO_ID>]
+               [--status <all|open|completed|failed|cancelled>]
+               [--owner <ACTOR>] [--deferred-only] [--limit <N>] [--cursor <CURSOR>] # read
+olor task defer <TASK> --reason <TEXT> [--snooze-ms <MS> | --until <RFC3339>]
+                --expected-version <N>                                         W
+olor task resume <TASK> --expected-version <N>                                 W
 olor task show <TASK>                                                          # read
 olor task editors set <TASK> --expected-version <N> [--add <ACTOR>]… [--remove <ACTOR>]…   W
 olor task approver set <TASK> --expected-version <N> (--approver <ACTOR> | --clear-approver)  W
@@ -150,29 +175,49 @@ olor task fail <TASK> --expected-version <N> --reason <TEXT>                   W
 olor task cancel <TASK> --expected-version <N> --reason <TEXT>                 W
 ```
 
-- There is **no** `task list` and no `task update`. Enumerate tasks through
-  `olor status` (`workflow.summary.active_tasks`) or `olor work show`.
 - `--actor` of `task create` becomes the owner, and with `--claim` the first
-  claim holder. `--claim` requires `--simple`; `--lease-ms` requires `--claim`
-  and defaults to a 900000 ms (15 min) lease.
-- `result` of `create`: `task`, `stages` (one when `--simple`),
-  `initial_claim` = `{claim, attempt}` when `--claim`. Keep
-  `initial_claim.claim.id` and `.generation`.
-- `show` returns `task`, `stages`, `dependencies`, `status`,
-  `eligible_stage_ids`, `stage_states`. **Only ids in `eligible_stage_ids` may
-  be claimed.**
+  claim holder. `--claim` requires `--simple` (and cannot be combined with
+  `--approver`); `--lease-ms` requires `--claim` and defaults to a 900000 ms
+  (15 min) lease. `--approver` sets `default_approver`.
+- `--graph-file <PATH>` (`-` for stdin) or `--graph-json <JSON>` atomically
+  creates the task and its initial stage graph (same JSON schema as `stage graph
+  apply`); mutually exclusive with each other and with `--simple`, `--claim`,
+  and `--lease-ms`.
+- `result` of `create`: `task`, `stages` (one when `--simple`, or created nodes
+  when `--graph-*`), `dependencies`, `key_to_stage_id`, `initial_claim` =
+  `{claim, attempt}` when `--claim`. Keep `initial_claim.claim.id` and
+  `.generation`.
+- `task list` defaults to `--status all` and returns `tasks` (`TaskSummary`
+  entries ordered by `created_at_ms` then id); `--deferred-only` keeps tasks
+  that have an active task deferral or at least one deferred stage.
+- `task defer` / `task resume` require owner or editor authority. `task defer`
+  refuses while any stage on the task has an open claim (`task_has_open_claims`,
+  5) or if `--until` is `<= now` (`defer_until_in_past`, 5). Repeating an
+  identical active deferral or resuming without an active deferral returns
+  `applied: false`.
+- `show` returns `task`, `deferral`, `stages`, `dependencies`, `status`,
+  `eligible_stage_ids`, `stage_states` (`latest_attempt` includes
+  `evidence_count`; stages also surface `deferral` and `blocker_reason`).
+  **Only ids in `eligible_stage_ids` may be claimed** (unless resuming a blocked
+  or stage-deferred stage via `stage claim --resume-blocked|--resume-deferred`).
 - `editors set` and `approver set` are owner-only; `complete`/`fail`/`cancel`
   are owner-only. `fail`/`cancel` require `--reason`; `complete` may omit it.
   `--approver` and `--clear-approver` are mutually exclusive, and one of them is
   required. An unchanged editor set or approver returns `applied: false`.
 
-## stage (17)
+## stage (20)
 
-Definition and graph — owner or editor:
+Definition and graph — owner or editor (except `stage defer --claim-id --generation`, also claim holder):
 
 ```text
 olor stage add --task <TASK_ID> --title <TITLE> (--required | --optional)
                --expected-task-version <N> [--description <TEXT>]                W
+olor stage graph apply --task <TASK> --expected-task-version <EXPECTED_TASK_VERSION>
+                       (--file <FILE> | --json <JSON>)                           W
+olor stage defer <STAGE> --reason <REASON> [--snooze-ms <SNOOZE_MS> | --until <UNTIL>]
+                 --expected-stage-version <EXPECTED_STAGE_VERSION>
+                 [--claim-id <CLAIM_ID> --generation <GENERATION>]               W
+olor stage resume <STAGE> --expected-stage-version <EXPECTED_STAGE_VERSION>      W
 olor stage show <STAGE>                                                          # read
 olor stage edit <STAGE> --expected-stage-version <N> [--title <TITLE>]
                 [--description <TEXT> | --clear-description] [--required | --optional]   W
@@ -191,7 +236,7 @@ olor stage supersede <STAGE> --title <TITLE> (--required | --optional)
 Execution — claim holder:
 
 ```text
-olor stage claim <STAGE> [--lease-ms <MS>]                                       W
+olor stage claim <STAGE> [--lease-ms <MS>] [--resume-blocked] [--resume-deferred]  W
 olor stage renew <STAGE> --claim-id <CLAIM_ID> --generation <G> [--lease-ms <MS>]  W
 olor stage release <STAGE> --claim-id <CLAIM_ID> --generation <G> [--reason <TEXT>]  W
 olor stage recover <STAGE> --claim-id <CLAIM_ID> --generation <G> [--reason <TEXT>]  W
@@ -211,18 +256,56 @@ olor stage reject <STAGE> --attempt <ATTEMPT_ID> --reason <TEXT>                
 
 - `--required` / `--optional` are mutually exclusive and one is always mandatory
   on `add` and `supersede`; on `edit` either may be omitted (unchanged).
+- `stage graph apply` (and `task create --graph-file|--graph-json`) accepts JSON
+  matching:
+  ```json
+  {
+    "stages": [
+      {
+        "key": "build",
+        "title": "Build",
+        "description": "optional",
+        "required": true,
+        "assignee": "optional",
+        "approver": "optional",
+        "depends_on": ["<key-or-stage-id>"]
+      }
+    ],
+    "dependencies": [
+      {"stage": "<key-or-stage-id>", "depends_on": "<key-or-stage-id>"}
+    ]
+  }
+  ```
+  Pass `--file -` (or `--graph-file -`) to read from stdin. `dependencies` and
+  `depends_on` are optional; `key` must be unique, non-empty, ≤100 bytes,
+  trimmed, without control characters, and must not start with `stage_`. Unknown
+  fields anywhere in the spec are refused with `usage` (exit 2) — a misspelt
+  `edges`/`depend_on` never yields a silently edge-free graph. Returns
+  `task_version`, `key_to_stage_id`, `stages`, `dependencies`, `applied`.
+- `stage defer`: `--until` (RFC3339 timestamp, must be `> now`, else
+  `defer_until_in_past`/5) and `--snooze-ms` (positive milliseconds) are
+  mutually exclusive; omit both for an indefinite deferral. `--claim-id` and
+  `--generation` must be provided together to atomically release the open claim
+  (holder, owner, or editor) and defer the stage; without them, an open claim
+  fails with `stage_has_active_attempt`/5. `--until` accepts at most nine
+  fractional digits, and `--snooze-ms` is capped at 365 days.
+- `stage claim --resume-blocked` allows claiming an `externally_blocked` stage;
+  `--resume-deferred` allows claiming a stage with an active stage deferral
+  (clearing its `stage_deferrals` row atomically, though it never overrides a
+  task deferral).
 - `--lease-ms` defaults to 900000 (15 min) on `claim`, `renew` and `transfer`;
   `--lease-ms` on `task create` only applies to `--claim`.
 - `renew`/`submit` are holder-only (`actor_not_claim_holder`, 5);
   `release` is holder, owner or editor (`actor_not_holder_or_editor`, 5);
   `recover`/`transfer` are owner or editor; `claim` is the assignee when one is
   set, anyone when unassigned (`actor_not_assignee`, 5; `actor_not_owner_or_editor`, 5).
-- `--reason` is mandatory for `--outcome failed|blocked` and for `stage reject`.
+- `--reason` is mandatory for `--outcome failed|blocked`, `stage defer`, `task defer`, and `stage reject`.
 - Fencing: every post-claim verb takes the `(claim_id, generation)` pair from
   the claim response. A superseded pair → `conflict`/4 `claim_fenced`.
 - `stage show` returns `stage`, `dependencies`, `effective_approver`,
   `task_status`, `state`, `eligible`, `assignee`, `superseded_by`,
-  `open_claim`, `attempts`.
+  `open_claim`, `attempts` (each with `evidence_count`), `deferral`,
+  `blocker_reason`.
 
 ## finding (4)
 
@@ -233,7 +316,9 @@ olor finding add --repository <REPO_ID> --title <TITLE> [--description <TEXT>]
 olor finding update <FINDING> --expected-version <N> [--title <TITLE>]
                     [--description <TEXT> | --clear-description]
                     [--disposition <DISPOSITION>] [--reason <TEXT> | --clear-reason]  W
-olor finding list [--repository <REPO_ID>] [--disposition <DISPOSITION>] [--unresolved-only]  # read
+olor finding list [--repository <REPO_ID>] [--disposition <DISPOSITION> | --unresolved-only]
+                  [--work <WORK>] [--task <TASK>] [--stage <STAGE>]
+                  [--limit <N>] [--cursor <CURSOR>]                               # read
 olor finding show <FINDING>                                                      # read
 ```
 
@@ -249,15 +334,23 @@ inferred. Only `open` counts as unresolved (`status.unresolved_findings`).
 ## evidence (2)
 
 ```text
-olor evidence add (--attempt <ATTEMPT_ID> | --finding <FINDING_ID>) --kind <KIND>
-                  [--ref <TEXT>] [--inline <TEXT>] [--description <TEXT>]
-                  [--source <TEXT>]                                              W
-olor evidence list (--attempt <ATTEMPT_ID> | --finding <FINDING_ID>)              # read
+olor evidence add (--attempt <ATTEMPT_ID> | --finding <FINDING_ID>)
+                  (--kind <KIND> [--ref <TEXT>] [--inline <TEXT>]
+                   [--description <TEXT>] [--source <TEXT>]
+                   | --batch-file <PATH> | --batch-json <JSON>)                  W
+olor evidence list (--attempt <ATTEMPT_ID> | --finding <FINDING_ID>)
+                   [--limit <N>] [--cursor <CURSOR>]                              # read
 ```
 
-Exactly one target. `--kind` is a free token (`log`, `snippet`, `screenshot`, …).
-At least one of `--ref` / `--inline` is required. Append-only: no update, no
-delete, no version.
+Exactly one target (`--attempt` or `--finding`). In single-item mode, `--kind`
+is a free token (`log`, `snippet`, `screenshot`, …) and at least one of `--ref`
+/ `--inline` is required. In batch mode, pass `--batch-file <PATH>` (`-` for
+stdin) or `--batch-json <JSON>` with a non-empty JSON array of objects
+`{"kind": "...", "ref"?: "...", "inline"?: "...", "description"?: "...", "source"?: "..."}`
+(each item requires `kind` and at least one of `ref` or `inline`); returns
+`{"evidence": [...]}`. Append-only: no update, no delete, no version.
+`task show` and `stage show` also report `evidence_count` on each returned
+attempt.
 
 ## ref (2)
 

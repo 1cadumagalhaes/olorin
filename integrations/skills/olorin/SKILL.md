@@ -1,202 +1,183 @@
 ---
 name: olorin
-description: Use `olor` to keep multi-step, multi-agent or crash-sensitive work in durable execution state — work items, task/stage DAGs, claims with fencing, attempts, review, findings, evidence and external refs. Use when a task needs handoffs, leases, approvers, dependency ordering, resumable stages, or durable findings that must outlive a session, and when deciding what to do next from `olor status` output.
+description: Use olor for multi-step or multi-agent work, task/stage DAGs, deferrals and blockers, evidence-backed review, and pre-stop status checks.
 ---
 
 # Olorin (`olor`)
 
-`olor` records facts and validates transitions. It never runs agents, never
-chooses the next step, never mutates state from a read. Your job is to read
-state, pick an allowed transition, and write it with a unique key.
+Olorin v0.2 uses Schema v5. `olor` records work and validates transitions. It does not run agents or choose the next step. Read state, choose an allowed transition, and write it with a unique idempotency key.
 
-Read only the role section that matches what you are doing. Exact flags for all
-43 leaf subcommands live in `references/commands.md` (same directory).
+## Envelope and exit codes
 
-## Envelope and exit codes (always the same)
+Success JSON stores payload in `.result`, never `.data`. Failure JSON stores details in `.error`. Read `error.next_actions` before retrying.
 
-- Success: `{"schema_version":1,"ok":true,"command":"<id>","result":{…}}` —
-  payload is **`.result`**, never `.data`.
-- Failure: `{"schema_version":1,"ok":false,"command":"<id>"|null,"error":{"code","message","details","next_actions"}}`.
-- Exit codes: `0` ok · `2` usage · `3` not_found · `4` conflict/ambiguous ·
-  `5` invalid_transition · `6` storage/migration/schema/invalid_persisted_data ·
-  `7` not_implemented · `8` internal.
-- Ids are `prefix_<uuidv7>`: `repo_ wt_ work_ task_ stage_ claim_ att_ find_ ev_ ref_`.
+Exit codes: `0` success; `2` usage; `3` not found; `4` conflict or ambiguous; `5` invalid transition; `6` storage, migration, schema, or persisted-data error; `7` not implemented; `8` internal error. `status` can report unavailable storage as a successful read with exit 0.
 
-## 1. Orientation (do this first)
+## 1. Orientation and auto-registration
+
+Start with the read-only status check:
 
 ```sh
-olor status --path .        # read-only; never creates the database
-olor worktree inspect --path .   # physical Git facts only, no database
+olor status --path .
 ```
 
-`result.context.state`:
+This check is also the entire Olorin workflow for questions and trivial edits. For two or more deliverables, delegation, or multi-step validation, register the repository and create a work item before editing:
 
-| state | meaning | next move |
+```sh
+olor repo register --path . --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+olor work create --title "<objective>" --repository <REPO> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+```
+
+Use the `repository.id` from status or register as `<REPO>`, and the returned work item id as `<WORK>`. Review history with `olor task list --work <WORK>` and `olor work show <WORK>`. They show completed and open work. Never lose track of done or remaining.
+
+## 2. Orchestrator and coordinator playbook
+
+The coordinator owns the graph, claims, evidence, submissions, and task closure by default. The Graph Engineering loop is plan the DAG, execute stages, attach evidence, review, reconcile new work, and check status. Repeat it until the pre-stop gate passes.
+
+### Step A. Decompose the work as one batch DAG
+
+Before the first edit, model every requested deliverable and engineering gate as a stage. Mark gates `required: true`. Create the task and graph atomically:
+
+```sh
+olor task create --work <WORK> --title "<objective>" --approver reviewer --graph-json '<JSON>' --idempotency-key <KEY> --actor <HARNESS>-coordinator --harness <HARNESS> --session <SESSION>
+```
+
+For stdin, use `--graph-file -`. For an existing task, add stages and edges with `olor stage graph apply --task <TASK> --expected-task-version <N> --json '<JSON>' --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`.
+
+Add `depends_on` edges only when a later stage consumes an earlier stage's output or contract. Keep independent work unconnected so workers can run in parallel. Include a required `commit` stage only when the request or repository policy calls for a commit. Exploratory work does not imply permission to commit.
+
+Canonical graph shapes:
+
+- **Feature or refactor:** `contract` precedes parallel `slice-a` and `slice-b` (each with an `assignee`), then `integrate`, then `verify` (`approver: reviewer`), then `commit` when required.
+- **Bug fix:** `reproduce` (red evidence) precedes `fix` (green evidence), then `verify` (`approver: reviewer`).
+- **Spike or arena:** parallel optional options; once chosen, run `olor stage supersede <STAGE> --title "<implementation>" --required --expected-task-version <N> --expected-stage-version <M> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` to replace the selected stage.
+
+For graph JSON, each stage has a unique `key`, `title`, `required`, and optional `description`, `assignee`, `approver`, and `depends_on`. See `references/commands.md` for the exact graph schema.
+
+### Step B. Assign ledger ownership and delegate
+
+The coordinator creates the DAG, runs `stage claim`, adds evidence, submits stages, and completes the task using validated worker output. Give a worker `stage_id` and `claim_id` only when a long-running subagent must renew or record its own claim.
+
+Use a consistent agent actor such as `<harness>-coordinator` or `reviewer`, never a human username. Every write accepts `--harness` and `--session`; pass both with the idempotency key and actor. Never impersonate another actor to pass an authority check.
+
+Delegate each independent slice separately. Every dispatch must include these three rules:
+
+1. Use a fresh context window.
+2. The literal first line is `You are a subagent. Don't run memo. Read ~/.agents/worker.md first.`
+3. Give a closed file scope, keep shell stdout below 12 KB per command, and state a verifiable completion criterion.
+
+### Step C. Require evidence and independent review
+
+Run deterministic checks such as lint, build, and tests. Add concrete evidence to the attempt before submitting success:
+
+```sh
+olor evidence add --attempt <ATT> --batch-json '[{"kind":"test","inline":"<command, exit status, and result>"}]' --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+olor stage submit <STAGE> --claim-id <CLAIM> --generation <G> --outcome succeeded --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+```
+
+Single evidence uses `--kind <KIND>` and at least one of `--inline <TEXT>` or `--ref <TEXT>`. Record concrete outputs, not claims that a check passed.
+
+Never use `--self-accept` on non-trivial code, infrastructure, or validation stages. With `--approver reviewer`, Olorin refuses the whole call with `actor_not_approver`: nothing is submitted, the claim stays open and the attempt stays `active`. Submit again without `--self-accept` and let the approver decide.
+
+Dispatch an independent reviewer from a different model family. The reviewer inspects `olor evidence list --attempt <ATT>`, the actual diff, and test outputs. The reviewer then runs one of:
+
+```sh
+olor stage accept <STAGE> --attempt <ATT> --reason "<review result>" --idempotency-key <KEY> --actor reviewer --harness <HARNESS> --session <SESSION>
+olor stage reject <STAGE> --attempt <ATT> --reason "<specific gap>" --idempotency-key <KEY> --actor reviewer --harness <HARNESS> --session <SESSION>
+```
+
+After two or three rejections on the same stage, stop retrying. Use `stage supersede` or `finding add`, then replan.
+
+Before `stage release` or `stage transfer`, record a handoff:
+
+```sh
+olor evidence add --attempt <ATT> --kind handoff --inline "<done, changed files, last check, next step>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+```
+
+### Step D. Handle the three waiting states
+
+- `blocked_by_dependencies` means a DAG predecessor is not accepted. Continue eligible peer stages.
+- `externally_blocked` means a human or external action is needed. Submit with `--outcome blocked` and a specific reason that names the blocker and exact user action:
+
+  ```sh
+  olor stage submit <STAGE> --claim-id <CLAIM> --generation <G> --outcome blocked --reason "<external blocker; exact user action needed>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+  ```
+
+  The stage becomes ineligible. Resume only after the blocker clears, with `olor stage claim <STAGE> --resume-blocked --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`.
+- `deferred` means temporary deprioritization, or "agora não". Defer a stage with `olor stage defer <STAGE> --reason "<why>" --expected-stage-version <N> [--snooze-ms <MS> | --until <RFC3339>] [--claim-id <CLAIM> --generation <G>]`. Defer a task with `olor task defer <TASK> --reason "<why>" --expected-version <N> [--snooze-ms <MS> | --until <RFC3339>]`. Add write attribution and a unique key to either command. Snoozes expire by clock on read. Resume early with `stage resume`, `task resume`, or claim with `--resume-deferred`. Required deferred stages still block task completion.
+
+Never mark unfinished self-runnable work blocked or deferred.
+
+### Step E. Reconcile new work and pass the pre-stop gate
+
+When integration, tests, or review finds a defect or missing work, add required stages with `olor stage graph apply`. Reference existing `stage_<uuid>` values in `depends_on` where a new stage consumes existing work. Do not leave required gaps in prose. Put out-of-scope issues in `olor finding add --repository <REPO> --title "<issue>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`; filter them with `olor finding list --work <WORK>`, `--task <TASK>`, or `--stage <STAGE>`.
+
+Before stopping, re-read `olor status --path .`, optionally with `--work <WORK> --owner <ACTOR>`. Continue while any `eligible`, `submitted`, or `stale` stages remain. Complete the task with `olor task complete <TASK> --expected-version <N> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` only when every required stage is accepted with `evidence_count > 0` and no newly discovered work remains. Stop early only when nothing is runnable: every remaining open stage is `deferred`, `externally_blocked`, or `blocked_by_dependencies` through a chain that ends in a documented external blocker or deferral. Do not fabricate a deferral on a transitively blocked stage just to satisfy the rule. Surface each blocker and the exact user action needed.
+
+## 3. Worker
+
+Use this playbook when the kickoff assigns a stage and claim directly. Read eligible stages with `olor task show <TASK>`, claim only an id in `result.eligible_stage_ids`, and keep the returned claim id and generation as the fencing pair.
+
+```sh
+olor stage claim <STAGE> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+olor stage renew <STAGE> --claim-id <CLAIM> --generation <G> --lease-ms 1800000 --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+olor evidence add --attempt <ATT> --kind log --ref <PATH-OR-URL> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+olor stage submit <STAGE> --claim-id <CLAIM> --generation <G> --outcome succeeded --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+```
+
+Renew only when work may outlive the lease. Report out-of-scope issues with `olor finding add --repository <REPO> --title "<issue>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` and valid origin flags. Do not claim an ineligible stage or edit a submitted attempt.
+
+## 4. Reviewer and approver
+
+Read `olor stage show <STAGE>` for the effective approver and attempts, then `olor evidence list --attempt <ATT>`. Verify the evidence against the diff and the check output. Accept or reject as the effective approver. Approval does not grant edit authority. Accept and reject apply only to attempts pending review.
+
+## 5. Recovery and handoff
+
+- Use `olor stage release <STAGE> --claim-id <CLAIM> --generation <G> --reason "<reason>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` to release a live claim without an outcome.
+- Use `olor stage recover <STAGE> --claim-id <CLAIM> --generation <G> --reason "<reason>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` only for a stale lease, as owner or editor.
+- Use `olor stage transfer <STAGE> --claim-id <CLAIM> --generation <G> --to <ACTOR> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` for an explicit handoff. The recipient gets a new fencing pair.
+- Resume deferrals with `olor stage resume <STAGE> --expected-stage-version <N> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` or `olor task resume <TASK> --expected-version <N> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`. To claim a deferred stage directly, use `--resume-deferred`. To resume an external blocker, use `--resume-blocked` only after it clears.
+- Before release or transfer, attach handoff evidence as described in Step C.
+
+## 6. Error recovery
+
+| Exit | Reason | Action |
 |---|---|---|
-| `unavailable` + `reason: storage_not_initialized` | no database yet; nothing is recorded | `repo register` then `work create` before any task work |
-| `unavailable` + `reason: not_a_git_repository` | not inside a Git worktree | `cd` into the repo |
-| `unregistered` | Git repo the registry has never seen | `olor repo register --path . --idempotency-key … --actor …` |
-| `needs_selection` | remote URLs match several registered repos; remote equality is **not** identity | choose explicitly with the ids in `result.context.candidates` |
-| `registered` | identity match on `git-common-dir` | use `result.context.repository.id`, and `result.workflow.summary` for counts |
+| 2 | `usage` | Read the message. Correct the flag, value, id, or path. Never retry blindly. |
+| 3 | `not_found` | Re-read status or the parent record. Never invent an id. |
+| 4 | `stale_version` | Re-read with `task show` or `stage show`, then use the current version. |
+| 4 | `claim_fenced` | Stop work. Re-read the stage and claim fresh only if allowed. |
+| 4 | `stage_already_claimed`, `stage_claim_stale` | Do not fight the claim. Pick eligible work or have an owner/editor recover a stale claim. |
+| 4 | `stage_pending_review` | Wait for the approver. |
+| 4 | Idempotency conflict | Reuse the same key only for the exact same request. Use a new key for new intent. |
+| 5 | `task_closed` | Create a new task. |
+| 5 | `dependencies_unmet`, `required_stages_incomplete` | Wait for predecessors or update the graph as owner/editor. |
+| 5 | `stage_externally_blocked`, `stage_deferred`, `task_deferred` | Clear the external blocker or resume the deferral using the documented transition. |
+| 5 | `task_has_open_claims` | Resolve open claims before deferring the task. |
+| 5 | `defer_until_in_past` | Supply a future RFC3339 time or positive snooze duration. |
+| 5 | `claim_stale` | Re-claim or have an owner/editor recover the stale claim. The old attempt cannot be submitted. |
+| 5 | `actor_not_owner`, `actor_not_owner_or_editor`, `actor_not_approver`, `actor_not_assignee`, `actor_not_claim_holder`, `actor_not_holder_or_editor` | Do not spoof the actor. Hand off or ask the authorized actor. |
+| 6 | `missing` | Register the repository or accept that no state is recorded. |
+| 6 | `migration_required`, `schema_too_new` | Use the matching `olor` build. Do not delete the state file. |
+| 8 | `internal` | Report the command, JSON error, and exit code. Do not loop. |
 
-`result.storage.state` is `not_initialized` before the first write (reads stay
-read-only and still exit 0); `result.workflow.summary` is `null` unless storage
-is current **and** the path resolved to a registered repository.
+## 7. Idempotency and attribution
 
-Cold start, once per repository:
+Every write requires `--idempotency-key <KEY>` and `--actor <NAME>`. Every write also accepts `--harness <NAME>` and `--session <ID>`. Use them uniformly. A key is bound to the command and request bytes. The same key and same request replays the result; a changed request needs a new key. Use a stable key per intended action, including claim generation or attempt where relevant.
 
-```sh
-olor repo register --path . --idempotency-key setup-register-1 --actor <ME>
-olor work create --title "<objective>" --repository <REPO> \
-  --idempotency-key setup-work-1 --actor <ME>
-```
+`--actor` determines owner, editor, assignee, claim-holder, and approver checks. Never pass an actor you are not. Read verbs take no key or actor and never write ledger state; the local telemetry writer still appends one event to `<state_root>/olorin-telemetry/events.jsonl` unless `OLOR_TELEMETRY=0` disables it.
 
-Then if `result.workflow.summary.stage_counts.eligible > 0`, you have work
-waiting — go to the Worker section instead of creating anything.
+## 8. Solo trivial shortcut
 
-## 2. Role playbooks
-
-### Solo agent — 2 commands
-
-Use when you are the only actor and the work is one unit.
-
-```sh
-# 1. create task + one required stage + claim it, atomically
-olor task create --work <WORK> --title "<what>" --simple --claim \
-  --idempotency-key <KEY> --actor <ME>
-#    -> result.task.id, result.stages[0].id, result.initial_claim.claim.id (+ .generation)
-
-# 2. submit the outcome, self-accept, close the task
-olor stage submit <STAGE> --claim-id <CLAIM> --generation 1 --outcome succeeded \
-  --self-accept --complete-task --idempotency-key <KEY> --actor <ME>
-```
-
-`--claim` requires `--simple`; `--lease-ms` requires `--claim` (default lease
-15 min). Use `--outcome failed|blocked` **with `--reason`** when it did not work.
-`--self-accept` needs you to be the effective approver (task owner by default);
-`--complete-task` needs you to be the owner. If either is refused, the attempt is
-still submitted — see Reviewer.
-
-### Worker — executes one stage
+Use this only for a single trivial step with no review or delegation. Otherwise use the coordinator workflow.
 
 ```sh
-olor task show <TASK>                 # -> result.eligible_stage_ids, result.stage_states
-olor stage claim <STAGE> --lease-ms 1800000 --idempotency-key <KEY> --actor <ME>
-#   -> result.claim.id, result.claim.generation   (keep both; they are your fence)
-olor stage renew <STAGE> --claim-id <CLAIM> --generation <G> --lease-ms 1800000 \
-  --idempotency-key <KEY> --actor <ME>          # only if the work outlives the lease
-olor evidence add --attempt <ATTEMPT> --kind log --ref <PATH-OR-URL> \
-  --idempotency-key <KEY> --actor <ME>          # optional proof; also --inline <TEXT>
-olor stage submit <STAGE> --claim-id <CLAIM> --generation <G> --outcome succeeded \
-  --idempotency-key <KEY> --actor <ME>
+olor task create --work <WORK> --title "<what>" --simple --claim --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+olor stage submit <STAGE> --claim-id <CLAIM> --generation <G> --outcome succeeded --self-accept --complete-task --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
 ```
 
-- Claim only a stage id that appeared in `result.eligible_stage_ids`; anything
-  else is `dependencies_unmet` (5) or `stage_pending_review` / already claimed (4).
-- Need to reopen work you submitted? A submitted attempt is not yours to edit —
-  a rejected review or a `stage transfer` brings it back.
-- **Out-of-scope problem found?** Do not fix it inside this stage and do not
-  silently drop it: `olor finding add --repository <REPO> --title "…" --task <TASK>
-  --stage <STAGE> --idempotency-key <KEY> --actor <ME>`. Findings are durable,
-  repository-scoped, block nothing, and survive task closure.
+`--self-accept` is valid only when the actor is the effective approver. Attach evidence before submission when the work needs proof.
 
-### Planner / Coordinator — shapes the graph, does not execute
+## 9. Command reference
 
-```sh
-olor work create --title "<objective>" --repository <REPO> --idempotency-key … --actor …
-olor task create --work <WORK> --title "<task>" --idempotency-key … --actor …   # owner = --actor
-olor task editors set <TASK> --add <ACTOR> --add <ACTOR2> --expected-version <N> --idempotency-key … --actor <OWNER>
-olor task approver set <TASK> --approver <ACTOR> --expected-version <N> --idempotency-key … --actor <OWNER>
-olor stage add --task <TASK> --title "<stage>" --required --expected-task-version <N> --idempotency-key … --actor …
-olor stage add --task <TASK> --title "<optional gate>" --optional --expected-task-version <N> …
-olor stage depends add <STAGE> --on <PREDECESSOR> --expected-task-version <N> …
-olor stage depends remove <STAGE> --on <PREDECESSOR> --expected-task-version <N> …
-olor stage approver set <STAGE> --approver <ACTOR> --expected-stage-version <N> …
-olor stage assign <STAGE> --assignee <ACTOR> --expected-stage-version <N> …
-olor stage supersede <STAGE> --title "<new>" --required --expected-task-version <N> --expected-stage-version <M> …
-olor worktree bind <WORKTREE> --work <WORK> …      # the only way a worktree joins a work item
-olor worktree unbind <WORKTREE> …
-olor task complete <TASK> --expected-version <N> [--reason <TEXT>] …
-olor task fail <TASK> --expected-version <N> --reason <TEXT> …
-olor task cancel <TASK> --expected-version <N> --reason <TEXT> …
-```
-
-- `--required` and `--optional` are mutually exclusive and one is mandatory on
-  `stage add` / `stage supersede`.
-- `stage depends add` closes a cycle → `dependency_cycle` (5). Dependency edges
-  and task metadata bump the **task** version, so re-read it between edits.
-- `task complete` (and `--complete-task`) refuses while required stages are
-  outstanding: `required_stages_incomplete` (5).
-- Ownership/authority is advisory metadata, not auth: owner, editors, assignee,
-  claim holder and effective approver each gate different verbs.
-
-### Reviewer / Approver
-
-```sh
-olor stage show <STAGE>            # result.attempts, result.effective_approver, result.open_claim
-olor evidence list --attempt <ATTEMPT>
-olor stage accept <STAGE> --attempt <ATTEMPT> --reason "ok" --idempotency-key … --actor …
-olor stage reject <STAGE> --attempt <ATTEMPT> --reason "<what is missing>" --idempotency-key … --actor …
-```
-
-Effective approver precedence: **stage override → task default approver → task
-owner** (`result.effective_approver` already resolved it). Approval authority
-never grants edit authority. Accept/reject only works on an attempt in
-`pending_review` — otherwise `attempt_not_pending_review` (5).
-
-### Recovery & handoff
-
-```sh
-olor stage release  <STAGE> --claim-id <CLAIM> --generation <G> --reason "…"   # holder/owner/editor; no outcome
-olor stage recover  <STAGE> --claim-id <CLAIM> --generation <G> --reason "…"   # owner/editor, STALE leases only
-olor stage transfer <STAGE> --claim-id <CLAIM> --generation <G> --to <ACTOR> --lease-ms … # explicit handoff, new fence
-```
-
-`recover` on a live lease → `claim_not_stale` (5): wait for expiry or use
-`release`. After `transfer`, the old `(claim_id, generation)` is fenced out —
-the receiving actor must use the claim id and generation in the response.
-
-## 3. Error recovery
-
-| exit | code / reason | what to do |
-|---|---|---|
-| 2 | `usage` | a flag, value, id form or path is wrong, or a mutual-exclusion was violated. Read `error.message`, fix the command, **never** retry blindly. `--outcome failed\|blocked` needs `--reason`. |
-| 3 | `not_found` (`unknown_task`, `unknown_stage`, `unknown_repository`, …) | the id does not exist. Re-read `status` / the parent record; do not invent an id. |
-| 4 | `stale_version` | someone wrote first. Re-read the entity (`task show` / `stage show`), then retry with the new version. |
-| 4 | `claim_fenced` | your `(claim_id, generation)` was superseded (transfer, recover, expired lease). **Stop the work immediately**; re-read the stage and claim fresh if allowed. |
-| 4 | `stage_already_claimed` / `stage_claim_stale` | a live or expired claim occupies the stage. Do not fight it: an expired one is `recover`ed by an owner/editor, otherwise pick another eligible stage. |
-| 4 | `stage_pending_review` | the stage awaits approval; nothing more to do from the worker side, escalate to the approver. |
-| 4 | idempotency conflict (`stored_operation` in `details`) | same key, different command or bytes. Use a fresh key for new intent. |
-| 5 | `task_closed` | the task is completed/failed/cancelled; open a new task. |
-| 5 | `dependencies_unmet` / `required_stages_incomplete` | a predecessor is not accepted, or required stages are outstanding. Wait or fix the graph as owner/editor. |
-| 5 | `claim_stale` | your lease expired before `renew`/`submit`; the attempt cannot be submitted — re-claim (or `recover` as owner/editor). |
-| 5 | `actor_not_owner` / `actor_not_owner_or_editor` / `actor_not_approver` / `actor_not_assignee` / `actor_not_claim_holder` / `actor_not_holder_or_editor` | you are not the recorded actor for this verb. Do not spoof `--actor`; hand off (`stage transfer`) or ask the right actor. |
-| 6 | `missing` | a read against a database that does not exist yet. Register first, or accept that nothing is recorded. |
-| 6 | `migration_required` / `schema_too_new` | the state file belongs to another binary version. Do not delete it; use the matching `olor` build. |
-| 8 | `internal` | a bug. Report the command, the JSON and the exit code; do not loop. |
-
-## 4. Idempotency and attribution
-
-- **Every write** takes `--idempotency-key <KEY>` and `--actor <NAME>`; pass
-  `--harness <NAME>` and `--session <ID>` when you know them — but only on verbs
-  whose `--help` lists them (execution and record writes do; graph and role
-  edits such as `stage add`, `stage edit`, `stage depends *`, `task editors set`
-  do not, and reject them as `usage`).
-- The key is bound to the exact command **and request bytes**. Retrying a
-  crashed call with the same key replays the stored result instead of applying
-  twice; changing any flag under the same key is a `conflict` (4), not a fix.
-- Format that survives crashes and still collides on new intent:
-
-  `<work-or-task>/<stage>/<verb>/<attempt-or-generation>` — e.g.
-  `work-7f3a/task-2c1/stage-build/submit/attempt-1`, then
-  `stage-build/renew/2` after a renewal. Deterministic per intended action for
-  crash retries; **fresh key for a genuinely new action**.
-- `--actor` is the authority key: it decides owner, editor, assignee, claim
-  holder and approver checks. Never pass an actor you are not.
-- Read verbs (`status`, `* show`, `* list`, `inspect`) take neither key nor
-  actor and never write.
-
-## 5. Exact flags
-
-`references/commands.md` — envelope, exit codes, all 43 leaf subcommands with
-required/optional flags, and which expected-version flag each write wants.
+`references/commands.md` documents all 49 leaf subcommands, required flags, graph schema, versions, and result fields. Use it when composing any command.

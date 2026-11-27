@@ -1,15 +1,9 @@
 ## Olorin (`olor`) — durable execution state
 
-`olor` records work items, task/stage DAGs, claims, attempts, reviews, findings; stdout is one JSON document and the exit code names the error class.
+`olor` records work items, task and stage DAGs, claims, attempts, reviews, and findings as JSON on stdout, with exit codes for error classes.
 
-- **Orient first:** `olor status --path .` is read-only, creates no storage; run it before non-trivial or multi-agent work. If `status` reports `unregistered` or `not_initialized`, do **not** run `repo register` unless the user asks or the job needs durable multi-step/multi-agent state.
-- **Escalate** to the `olorin` skill (or `olor <cmd> --help`) when `status` shows active work or the job needs DAGs, handoffs, reviews, leases or findings.
-- **Solo shortcut** (work exists):
-  1. `olor task create --work <WORK> --title "..." --simple --claim --idempotency-key <KEY> --actor <ACTOR>`
-  2. `olor stage submit <STAGE> --claim-id <CLAIM> --generation 1 --outcome succeeded --self-accept --complete-task --idempotency-key <KEY> --actor <ACTOR>`
-
-Rules:
-
-- Writes need a unique `--idempotency-key` and `--actor`; add `--harness`/`--session` when known.
-- Payload is `.result`, not `.data`; errors are `.error.{code,message,details,next_actions}`.
-- Never invent flags — `--help`. `claim_fenced`: stop. `stale_version`: re-read, retry.
+- **Orient first.** Run read-only `olor status --path .` before non-trivial work. Stay read-only for pure questions or trivial single-step edits.
+- **Auto-register and plan.** For 2+ deliverables, delegation, or multi-step validation, open the `olorin` skill before editing code. Run `repo register` and open or reuse a `work` item, then create all deliverables and required verification gates in one batch via `task create --graph-json` or `--graph-file` with `--approver reviewer`, or `stage graph apply`. Add a required `commit` stage only when requested or required by policy.
+- **Actor and metadata.** Pass a unique `--idempotency-key`, a consistent agent `--actor` like `<harness>-coordinator` or `<role>`, never a human username, plus `--harness` and `--session` when known on every write.
+- **Pre-stop continuity gate.** Before ending a tracked turn, re-read `olor status --path .`. Continue while required stages are `eligible`, `submitted` awaiting `pending_review`, or `stale`. Stop early only when nothing is runnable: every open stage is `deferred` via `stage defer` or `task defer` for deprioritization, `externally_blocked` via `stage submit --outcome blocked --reason "<concrete external blocker + exact user action needed>"`, or `blocked_by_dependencies` through a chain that ends in one of those. Unfinished self-runnable work stays pending, never `blocked` or `deferred`, and a transitively blocked stage is not deferred just to satisfy this rule. Base replies on recorded state.
+- **Wire rules.** Read `.result`, not `.data`, and `.error.{code,message,details,next_actions}`. Check `--help` before guessing flags. Stop on `claim_fenced`; re-read before retrying `stale_version`.
