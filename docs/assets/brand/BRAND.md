@@ -28,12 +28,12 @@ All assets live under `docs/assets/brand/`, use pure self-contained SVG (no `<te
 | [`olorin-mark-accent.svg`](./olorin-mark-accent.svg) | Accent-led glyph (Starlight frame, Mist step) | `0 0 24 24` | 541 B | Dark surfaces |
 | [`olorin-mark-mono.svg`](./olorin-mark-mono.svg) | Single-color glyph using `stroke="currentColor"` | `0 0 24 24` | 556 B | Any (inherits CSS `color`; black standalone) |
 | [`olorin-tile.svg`](./olorin-tile.svg) | Rounded-square icon tile (`#1E5B88` fill, `#F1F5F9` mark) | `0 0 24 24` | 644 B | Favicons, repo/org avatars, app tiles |
-| [`olorin-lockup-jbm.svg`](./olorin-lockup-jbm.svg) | **Primary lockup**: mark on top, `Olorin` in JetBrains Mono 500 + rule + Tengwar below | `~157 × 99` | 6.9 KB | Light surfaces — README lockup |
-| [`olorin-lockup-gsf-inverse.svg`](./olorin-lockup-gsf-inverse.svg) | Same, inverse | `~158 × 99` | 7.0 KB | Dark surfaces |
-| [`olorin-lockup-gsf.svg`](./olorin-lockup-gsf.svg) | Alternative wordmark in Google Sans Flex 600, same layout | `~158 × 99` | 7.0 KB | Light surfaces |
-| [`olorin-lockup-jbm-inverse.svg`](./olorin-lockup-jbm-inverse.svg) | Primary lockup, inverse | `~157 × 99` | 6.9 KB | Dark surfaces |
-| [`olorin-lockup.svg`](./olorin-lockup.svg) | Inline single-line lockup, same JetBrains Mono wordmark, for small or narrow placements | `0 0 188 51` | 6.4 KB | Light surfaces — use at small sizes |
-| [`olorin-lockup-inverse.svg`](./olorin-lockup-inverse.svg) | Compact single-line lockup, inverse | `0 0 190 52` | 6.5 KB | Dark surfaces |
+| [`olorin-lockup-jbm.svg`](./olorin-lockup-jbm.svg) | **Primary lockup**: mark on top, `Olorin` in JetBrains Mono 500 + rule + Tengwar below | `0 0 155.68 99` | 5.8 KB | Light surfaces — README lockup |
+| [`olorin-lockup-gsf-inverse.svg`](./olorin-lockup-gsf-inverse.svg) | Same, inverse | `0 0 156.41 99` | 6.0 KB | Dark surfaces |
+| [`olorin-lockup-gsf.svg`](./olorin-lockup-gsf.svg) | Alternative wordmark in Google Sans Flex 600, same layout | `0 0 156.41 99` | 6.0 KB | Light surfaces |
+| [`olorin-lockup-jbm-inverse.svg`](./olorin-lockup-jbm-inverse.svg) | Primary lockup, inverse | `0 0 155.68 99` | 5.8 KB | Dark surfaces |
+| [`olorin-lockup.svg`](./olorin-lockup.svg) | Inline single-line lockup, same JetBrains Mono wordmark, for small or narrow placements | `0 0 186.24 51` | 5.8 KB | Light surfaces — use at small sizes |
+| [`olorin-lockup-inverse.svg`](./olorin-lockup-inverse.svg) | Compact single-line lockup, inverse | `0 0 186.24 51` | 5.8 KB | Dark surfaces |
 
 ---
 
@@ -56,8 +56,8 @@ Automatically swaps between light and dark lockups on GitHub:
 ```html
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/olorin-lockup-inverse.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/olorin-lockup.svg" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/olorin-lockup-jbm-inverse.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/olorin-lockup-jbm.svg" />
     <img src="docs/assets/brand/olorin-lockup-jbm.svg" alt="Olorin" height="120" />
   </picture>
 </p>
@@ -71,7 +71,8 @@ Automatically swaps between light and dark lockups on GitHub:
 | :--- | :--- | :--- | :--- |
 | Mark (`olorin-mark*.svg`) | `16 × 16 px` (favicon) | `24 × 24 px` / `32 × 32 px` | `0.5 ×` mark width on all sides |
 | Tile (`olorin-tile.svg`) | `16 × 16 px` | `32 × 32 px` / `64 × 64 px` | `0.25 ×` tile width on all sides |
-| Horizontal lockup (`olorin-lockup*.svg`) | `24 px` height (`~156 px` wide) | `32 px` – `44 px` height | `0.5 ×` lockup height on all sides |
+| Stacked lockup (`*-jbm.svg`, `*-gsf.svg`) | `64 px` height | `120 px` (README) | `0.4 ×` lockup height on all sides |
+| Inline lockup (`olorin-lockup.svg`) | `24 px` height (`88 px` wide) | `32 px` – `44 px` height | `0.5 ×` lockup height on all sides |
 
 Both lockup layouts exist: **stacked** (mark on top, `Olorin | Olórin` below) is the README hero, and **inline** (one line) is for narrow or small placements.
 
@@ -138,6 +139,14 @@ Shaping matters more than the font file. Artano carries OpenType mark positionin
 - **Distribution:** the font itself is **not** vendored here — `docs/assets/brand/` contains only outlines.
 - **Licence:** the author states the font is open, and its glyphs derive from Tengwar Annatar Italic. The font file itself is **not** vendored here; only outlines derived from it ship, with attribution to the upstream repository and to Annatar Italic. If the upstream repository later adds an explicit licence, mirror it here.
 - **Upstream:** <https://github.com/shankarsivarajan/TengwarArtano> — keep this link with any copy of the lockup.
+
+### Note on the two codepoint tables
+
+This file shows two different sequences, and that is correct: the table above is
+**Tengwar Artano's own Private Use mapping** (`telco` = `U+E02E`, and so on),
+while the CSUR section below quotes the older Everson/Free-Tengwar mapping used
+by Telcontar and Parmaite. The same inscription therefore has two spellings in
+PUA space; only the Artano one is used in these assets.
 
 ### Unicode Status and Plain-Text Caveat
 
