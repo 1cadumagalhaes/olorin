@@ -203,7 +203,7 @@ first if you may need to go back. `olor status` on a v4 file still refuses with
 - No human-readable output, no TUI, no MCP server — callers parse JSON.
 - Evidence is stored, not verified: a `--ref` or `--inline` proves what the caller claimed, nothing more.
 - Nested task summaries are capped at 200 per work item (`tasks_total` / `tasks_has_more`); there is no nested cursor.
-- Cross-platform paths are implemented for Linux, macOS and Windows, but the suite is verified on Linux.
+- Cross-platform paths are implemented for Linux, macOS and Windows; the test suite is verified on Linux, and CI only compiles and lints on the other two.
 
 ## Telemetry
 

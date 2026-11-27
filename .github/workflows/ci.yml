@@ -9,26 +9,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The full gate runs where the suite is actually verified: the integration
+  # tests drive real `git` and assume POSIX paths, permissions and a `chmod`
+  # that makes a directory unreadable, so running them on macOS and Windows
+  # would assert behaviour the project does not claim (see README, Limitations).
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Check formatting (Linux)
-        if: runner.os == 'Linux'
+      - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --locked --workspace
-      - name: llms.txt drift check (Linux)
-        if: runner.os == 'Linux'
+      - name: llms.txt drift check
         run: make llms-check
+      - name: Build release binary
+        run: cargo build --locked --workspace --release
+
+  # Everything must still compile and lint on the other two platforms, tests
+  # included: that catches real cross-platform breakage without asserting an
+  # unverified runtime behaviour.
+  compile:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (all targets, including tests)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Build release binary
         run: cargo build --locked --workspace --release
