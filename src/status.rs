@@ -28,6 +28,7 @@ use serde_json::json;
 
 use crate::discovery;
 use crate::error::OlorError;
+use crate::ids::RepositoryId;
 use crate::models::{
     ContextCandidate, ContextResolution, PhysicalGitContext, RepositoryInspection,
     RepositoryRecord, StatusReport, StatusWorkflowFilter, StorageStatus, WorkflowStatus,
@@ -152,6 +153,22 @@ pub fn resolve_context(
         return Ok(ContextResolution::Unregistered);
     }
     Ok(ContextResolution::NeedsSelection { candidates })
+}
+
+/// Resolve a physical Git context to a registered repository id, if any.
+///
+/// Unregistered, ambiguous (`NeedsSelection`), and non-Git contexts map to
+/// `None` (global scope). Never writes.
+pub fn resolve_registered_repository_id(
+    db: &Database,
+    git: &PhysicalGitContext,
+) -> Result<Option<RepositoryId>, OlorError> {
+    match resolve_context(db, git)? {
+        ContextResolution::Registered { repository, .. } => Ok(Some(repository.id)),
+        ContextResolution::Unavailable { .. }
+        | ContextResolution::Unregistered
+        | ContextResolution::NeedsSelection { .. } => Ok(None),
+    }
 }
 
 /// Read-only repository inspection: Git facts plus registry resolution.

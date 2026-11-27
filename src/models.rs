@@ -301,9 +301,30 @@ pub struct WorkItemDetail {
     pub tasks_has_more: bool,
 }
 
+/// Scope of a repository-aware listing (`work list`, `task list`, `finding list`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListScope {
+    Repository,
+    #[default]
+    Global,
+}
+
+impl ListScope {
+    /// Derive the explicit scope tag from the resolved repository filter.
+    pub const fn from_repository(repository_id: Option<RepositoryId>) -> Self {
+        match repository_id {
+            Some(_) => Self::Repository,
+            None => Self::Global,
+        }
+    }
+}
+
 /// Payload of `olor work list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItemList {
+    pub scope: ListScope,
+    pub repository_id: Option<RepositoryId>,
     /// Ordered by id.
     pub work_items: Vec<WorkItemDetail>,
     pub next_cursor: Option<String>,
@@ -1544,6 +1565,8 @@ impl Default for ListFindingsFilter {
 /// Payload of `olor finding list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingList {
+    pub scope: ListScope,
+    pub repository_id: Option<RepositoryId>,
     pub findings: Vec<FindingRecord>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
@@ -1941,6 +1964,8 @@ pub struct TaskSummary {
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskList {
+    pub scope: ListScope,
+    pub repository_id: Option<RepositoryId>,
     pub tasks: Vec<TaskSummary>,
     pub next_cursor: Option<String>,
     pub has_more: bool,

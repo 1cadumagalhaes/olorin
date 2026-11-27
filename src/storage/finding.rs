@@ -398,7 +398,7 @@ impl Database {
         let cursor = filter
             .cursor
             .as_deref()
-            .map(|value| super::decode_page_cursor(value, b'f', 24))
+            .map(|value| super::decode_scoped_page_cursor(value, b'f', filter.repository_id, 24))
             .transpose()?;
         if filter.unresolved_only && filter.disposition.is_some() {
             return Err(
@@ -464,7 +464,7 @@ impl Database {
             }
             let has_more = result.len() > limit as usize;
             if has_more { result.pop(); }
-            let next_cursor = if has_more { result.last().map(|item| { let mut key = item.created_at_ms.unix_millis().to_be_bytes().to_vec(); key.extend_from_slice(&item.id.to_blob()); super::encode_page_cursor(b'f', &key) }) } else { None };
+            let next_cursor = if has_more { result.last().map(|item| { let mut key = item.created_at_ms.unix_millis().to_be_bytes().to_vec(); key.extend_from_slice(&item.id.to_blob()); super::encode_scoped_page_cursor(b'f', filter.repository_id, &key) }) } else { None };
             Ok((result, next_cursor, has_more))
         })
     }

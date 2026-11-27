@@ -521,14 +521,14 @@ olor worktree bind         <WORKTREE> --work WORK_ITEM_ID --idempotency-key KEY 
 olor worktree unbind       <WORKTREE> --idempotency-key KEY --actor NAME
 olor work create           --title TITLE --idempotency-key KEY --actor NAME
                            [--description TEXT] [--repository ID]...
-olor work list             [--repository ID] [--limit N] [--cursor CURSOR]
+olor work list             [--repository ID | --all-repositories] [--path PATH] [--limit N] [--cursor CURSOR]
 olor work show             <WORK_ITEM>
 olor task create           --work WORK_ITEM_ID --title TITLE --idempotency-key KEY --actor NAME
                            [--description TEXT] [--simple] [--claim] [--lease-ms MS]
                            [--approver ACTOR] [--graph-file PATH | --graph-json JSON]
-olor task list             [--work WORK_ID] [--repository REPO_ID] [--owner ACTOR]
-                           [--status open|completed|failed|cancelled|all] [--deferred-only]
-                           [--limit N] [--cursor CURSOR]
+olor task list             [--work WORK_ID] [--repository REPO_ID | --all-repositories] [--path PATH]
+                           [--owner ACTOR] [--status open|completed|failed|cancelled|all]
+                           [--deferred-only] [--limit N] [--cursor CURSOR]
 olor task defer            <TASK> --reason TEXT [--snooze-ms MS | --until RFC3339]
                            --expected-version N --idempotency-key KEY --actor NAME
 olor task resume           <TASK> --expected-version N --idempotency-key KEY --actor NAME
@@ -586,9 +586,9 @@ olor finding update        <FINDING> --expected-version N --idempotency-key KEY 
                            [--title T] [--description D | --clear-description]
                            [--disposition open|resolved|dismissed|deferred]
                            [--reason TEXT | --clear-reason]
-olor finding list          [--repository REPO_ID] [--disposition D | --unresolved-only]
-                           [--work WORK_ID] [--task TASK_ID] [--stage STAGE_ID]
-                           [--limit N] [--cursor CURSOR]
+olor finding list          [--repository REPO_ID | --all-repositories] [--path PATH]
+                           [--disposition D | --unresolved-only] [--work WORK_ID]
+                           [--task TASK_ID] [--stage STAGE_ID] [--limit N] [--cursor CURSOR]
 olor finding show          <FINDING>
 olor evidence add          (--attempt ATTEMPT_ID | --finding FINDING_ID)
                            (--kind KIND --idempotency-key KEY --actor NAME

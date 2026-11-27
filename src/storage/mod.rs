@@ -100,6 +100,87 @@ pub(crate) fn validate_page_limit(limit: i64) -> Result<i64, OlorError> {
     Ok(limit)
 }
 
+/// Encode an ordered key with its list family and resolved listing scope.
+pub(crate) fn encode_scoped_page_cursor(
+    kind: u8,
+    scope: Option<RepositoryId>,
+    key: &[u8],
+) -> String {
+    let mut bytes = Vec::with_capacity(key.len() + 18);
+    bytes.push(kind);
+    match scope {
+        None => {
+            bytes.push(0);
+            bytes.extend_from_slice(&[0_u8; 16]);
+        }
+        Some(repository_id) => {
+            bytes.push(1);
+            bytes.extend_from_slice(&repository_id.to_blob());
+        }
+    }
+    bytes.extend_from_slice(key);
+    let encoded = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("ol2{encoded}")
+}
+
+/// Parse a scope-bound pagination cursor, checking prefix, hex format, list
+/// family, and scope tag without checking whether the scope matches the caller.
+pub(crate) fn parse_scoped_page_cursor(
+    cursor: &str,
+    kind: u8,
+    key_len: usize,
+) -> Result<(Option<RepositoryId>, Vec<u8>), OlorError> {
+    let invalid = || {
+        OlorError::usage("invalid or incompatible pagination cursor")
+            .with_detail("field", serde_json::json!("cursor"))
+    };
+    let payload = cursor.strip_prefix("ol2").ok_or_else(invalid)?;
+    if payload.len() != (key_len + 18) * 2 || !payload.is_ascii() {
+        return Err(invalid());
+    }
+    let decoded = (0..payload.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&payload[index..index + 2], 16).map_err(|_| invalid()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if decoded.first() != Some(&kind) {
+        return Err(invalid());
+    }
+    let scope = match decoded.get(1) {
+        Some(0) => {
+            if decoded[2..18].iter().any(|byte| *byte != 0) {
+                return Err(invalid());
+            }
+            None
+        }
+        Some(1) => {
+            let repo = RepositoryId::from_blob(&decoded[2..18]).map_err(|_| invalid())?;
+            Some(repo)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok((scope, decoded[18..].to_vec()))
+}
+
+/// Decode a scope-bound pagination cursor and verify it matches `expected_scope`.
+pub(crate) fn decode_scoped_page_cursor(
+    cursor: &str,
+    kind: u8,
+    expected_scope: Option<RepositoryId>,
+    key_len: usize,
+) -> Result<Vec<u8>, OlorError> {
+    let (scope, key) = parse_scoped_page_cursor(cursor, kind, key_len)?;
+    if scope != expected_scope {
+        return Err(
+            OlorError::usage("pagination cursor does not match the active listing scope")
+                .with_detail("field", serde_json::json!("cursor")),
+        );
+    }
+    Ok(key)
+}
+
 /// Encode only the ordered key, tagged by list family so cursors cannot cross lists.
 pub(crate) fn encode_page_cursor(kind: u8, key: &[u8]) -> String {
     let mut bytes = Vec::with_capacity(key.len() + 1);

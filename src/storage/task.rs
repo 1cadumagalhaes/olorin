@@ -52,10 +52,11 @@ use crate::execution;
 use crate::idempotency::IdempotencyKey;
 use crate::ids::{StageId, TaskId, WorkItemId};
 use crate::models::{
-    ActorMetadata, CreateGraphTaskRequest, CreateTaskOutcome, CreateTaskRequest, ListTasksFilter,
-    SetTaskApproverRequest, SetTaskEditorsRequest, StageDependency, StageExecutionState,
-    StageRecord, TaskDetail, TaskEditOutcome, TaskList, TaskRecord, TaskStatus, TaskStatusFilter,
-    TaskSummary, WorkflowStageCounts, validate_actor, validate_description, validate_title,
+    ActorMetadata, CreateGraphTaskRequest, CreateTaskOutcome, CreateTaskRequest, ListScope,
+    ListTasksFilter, SetTaskApproverRequest, SetTaskEditorsRequest, StageDependency,
+    StageExecutionState, StageRecord, TaskDetail, TaskEditOutcome, TaskList, TaskRecord,
+    TaskStatus, TaskStatusFilter, TaskSummary, WorkflowStageCounts, validate_actor,
+    validate_description, validate_title,
 };
 use crate::roles;
 use crate::time::Timestamp;
@@ -490,7 +491,7 @@ impl Database {
         let cursor = filter
             .cursor
             .as_deref()
-            .map(|value| super::decode_page_cursor(value, b't', 24))
+            .map(|value| super::decode_scoped_page_cursor(value, b't', filter.repository_id, 24))
             .transpose()?;
         self.read_snapshot(|db| {
             if filter.deferred_only {
@@ -552,11 +553,18 @@ impl Database {
                 tasks.last().map(|task| {
                     let mut key = task.created_at_ms.unix_millis().to_be_bytes().to_vec();
                     key.extend_from_slice(&task.id.to_blob());
-                    super::encode_page_cursor(b't', &key)
+                    super::encode_scoped_page_cursor(b't', filter.repository_id, &key)
                 })
             } else { None };
             let summaries = load_task_summaries_for_records(&db.conn, &db.db_path, tasks, now)?;
-            Ok(TaskList { tasks: summaries, next_cursor, has_more, limit })
+            Ok(TaskList {
+                scope: ListScope::from_repository(filter.repository_id),
+                repository_id: filter.repository_id,
+                tasks: summaries,
+                next_cursor,
+                has_more,
+                limit,
+            })
         })
     }
 
@@ -850,11 +858,13 @@ fn list_deferred_task_page(
     }
     let has_more = more;
     let next_cursor = if has_more {
-        cursor_key.map(|key| super::encode_page_cursor(b't', &key))
+        cursor_key.map(|key| super::encode_scoped_page_cursor(b't', filter.repository_id, &key))
     } else {
         None
     };
     Ok(TaskList {
+        scope: ListScope::from_repository(filter.repository_id),
+        repository_id: filter.repository_id,
         tasks: selected,
         next_cursor,
         has_more,

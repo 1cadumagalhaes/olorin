@@ -198,7 +198,7 @@ impl Database {
         self.read_snapshot(|db| {
             let now = crate::time::Timestamp::now()?;
             let cursor_key = cursor
-                .map(|value| super::decode_page_cursor(value, b'w', 24))
+                .map(|value| super::decode_scoped_page_cursor(value, b'w', repository, 24))
                 .transpose()?;
             let mut records = work_items(
                 &db.conn,
@@ -215,7 +215,7 @@ impl Database {
                 records.last().map(|record| {
                     let mut key = record.created_at_ms.unix_millis().to_be_bytes().to_vec();
                     key.extend_from_slice(&record.id.to_blob());
-                    super::encode_page_cursor(b'w', &key)
+                    super::encode_scoped_page_cursor(b'w', repository, &key)
                 })
             } else {
                 None

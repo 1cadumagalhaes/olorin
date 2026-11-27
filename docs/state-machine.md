@@ -398,6 +398,15 @@ worktree, so a linked worktree and its main checkout of the same repository can
 report different `bound_work_item_id` values, while sharing one
 `repository_id`.
 
+**List scoping** (`work list`, `task list`, `finding list`): each list command
+resolves its scope in order — `--repository <ID>` (repository-scoped),
+`--all-repositories` (global), otherwise read-only Git discovery on `--path`
+(default `.`), scoping to that registered repository when resolved or `global`
+when outside Git, unregistered, or ambiguous (`--all-repositories` +
+`--repository` is `usage` / exit 2). Every payload reports `scope`
+(`"repository"` or `"global"`) and `repository_id`, and pagination cursors are
+bound to their resolved scope (`usage` / exit 2 on mismatch).
+
 ---
 
 ## 8. Error codes, exit codes and `details.reason`

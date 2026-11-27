@@ -171,8 +171,8 @@ use crate::models::{
     CloseTaskRequest, CreateGraphTaskRequest, CreateSimpleClaimedTaskRequest, CreateTaskRequest,
     CreateWorkItemRequest, DeferStageRequest, DeferTaskRequest, EditStageRequest, EvidenceItemSpec,
     EvidenceList, EvidenceTarget, ExternalRefList, ExternalRefTarget, FindingDisposition,
-    FindingList, FindingOrigin, ListFindingsFilter, ListTasksFilter, RecoverClaimRequest,
-    RegisterRepositoryRequest, RejectAttemptRequest, ReleaseClaimRequest,
+    FindingList, FindingOrigin, ListFindingsFilter, ListScope, ListTasksFilter,
+    RecoverClaimRequest, RegisterRepositoryRequest, RejectAttemptRequest, ReleaseClaimRequest,
     RemoveStageDependencyRequest, RemoveStageRequest, RenewClaimRequest, RepositoryList,
     ResumeStageRequest, ResumeTaskRequest, SetTaskApproverRequest, SetTaskEditorsRequest,
     StageApproverRequest, StageGraphSpec, SubmitAttemptRequest, SubmitOutcomeKind,
@@ -409,11 +409,17 @@ pub enum FindingCommand {
         #[arg(long, value_name = "ID")]
         harness: Option<String>,
     },
-    /// List findings, optionally filtered (read-only).
+    /// List findings, scoped to the current registered repository by default (read-only).
     List {
         /// Restrict to findings of this registered repository.
         #[arg(long = "repository", value_name = "REPO_ID")]
         repository: Option<String>,
+        /// List findings across all repositories instead of scoping to `--path`.
+        #[arg(long = "all-repositories")]
+        all_repositories: bool,
+        /// Path used to resolve the current repository context; defaults to the current directory.
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
         /// Restrict to one disposition.
         #[arg(long, value_name = "DISPOSITION", conflicts_with = "unresolved_only")]
         disposition: Option<FindingDispositionArg>,
@@ -657,11 +663,17 @@ pub enum WorkCommand {
         #[arg(long, value_name = "ID")]
         harness: Option<String>,
     },
-    /// List work items, optionally only those of one repository (read-only).
+    /// List work items, scoped to the current registered repository by default (read-only).
     List {
         /// Restrict to work items associated with this registered repository.
         #[arg(long = "repository", value_name = "REPOSITORY_ID")]
         repository: Option<String>,
+        /// List work items across all repositories instead of scoping to `--path`.
+        #[arg(long = "all-repositories")]
+        all_repositories: bool,
+        /// Path used to resolve the current repository context; defaults to the current directory.
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
         /// Maximum rows to return (1–200).
         #[arg(long, default_value_t = 50, allow_hyphen_values = true)]
         limit: i64,
@@ -734,6 +746,12 @@ pub enum TaskCommand {
         /// Restrict to a repository.
         #[arg(long, value_name = "REPO_ID")]
         repository: Option<String>,
+        /// List tasks across all repositories instead of scoping to `--path`.
+        #[arg(long = "all-repositories")]
+        all_repositories: bool,
+        /// Path used to resolve the current repository context; defaults to the current directory.
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
         /// Select tasks with this closure status.
         #[arg(long, value_enum, default_value = "all")]
         status: TaskStatusFilterArg,
@@ -2196,32 +2214,36 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
             }
             WorkCommand::List {
                 repository,
+                all_repositories,
+                path,
                 limit,
                 cursor,
             } => {
-                let repository = repository
-                    .as_deref()
-                    .map(|text| {
-                        RepositoryId::parse(text).map_err(|error| {
-                            OlorError::usage(format!("invalid --repository id: {error}"))
-                                .with_detail("id", json!(text))
-                        })
-                    })
-                    .transpose()?;
-                validate_page_args(limit, cursor.as_deref(), b'w')?;
+                let prepared = prepare_scoped_list(
+                    repository.as_deref(),
+                    all_repositories,
+                    path,
+                    limit,
+                    cursor.as_deref(),
+                    b'w',
+                    false,
+                )?;
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let database = status::open_read_only_current(&db_path)?;
-                let (work_items, next_cursor, has_more) =
-                    database.list_work_items_page(repository, limit, cursor.as_deref())?;
-                Ok(emit_success(
-                    COMMAND_WORK_LIST,
-                    &WorkItemList {
+                let outcome = database.read_snapshot(|database| {
+                    let repository_id = prepared.resolve_repository(database)?;
+                    let (work_items, next_cursor, has_more) =
+                        database.list_work_items_page(repository_id, limit, cursor.as_deref())?;
+                    Ok(WorkItemList {
+                        scope: ListScope::from_repository(repository_id),
+                        repository_id,
                         work_items,
                         next_cursor,
                         has_more,
                         limit,
-                    },
-                ))
+                    })
+                })?;
+                Ok(emit_success(COMMAND_WORK_LIST, &outcome))
             }
             WorkCommand::Show { work_item } => {
                 let work_item = WorkItemId::parse(&work_item).map_err(|error| {
@@ -2326,6 +2348,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
             TaskCommand::List {
                 work,
                 repository,
+                all_repositories,
+                path,
                 status: status_filter,
                 owner,
                 deferred_only,
@@ -2333,22 +2357,32 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 cursor,
             } => {
                 let work_item_id = work.as_deref().map(parse_work_item_id).transpose()?;
-                let repository_id = repository.as_deref().map(parse_repository_id).transpose()?;
                 let owner = owner.map(|value| validate_actor(&value)).transpose()?;
-                let filter = ListTasksFilter {
-                    work_item_id,
-                    repository_id,
-                    status: status_filter.filter(),
-                    owner,
-                    deferred_only,
+                let prepared = prepare_scoped_list(
+                    repository.as_deref(),
+                    all_repositories,
+                    path,
                     limit,
-                    cursor,
-                };
-                validate_page_args(limit, filter.cursor.as_deref(), b't')?;
+                    cursor.as_deref(),
+                    b't',
+                    work_item_id.is_some(),
+                )?;
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let database = status::open_read_only_current(&db_path)?;
                 let now = Timestamp::now()?;
-                let outcome = database.list_tasks(&filter, now)?;
+                let outcome = database.read_snapshot(|database| {
+                    let repository_id = prepared.resolve_repository(database)?;
+                    let filter = ListTasksFilter {
+                        work_item_id,
+                        repository_id,
+                        status: status_filter.filter(),
+                        owner,
+                        deferred_only,
+                        limit,
+                        cursor,
+                    };
+                    database.list_tasks(&filter, now)
+                })?;
                 Ok(emit_success(COMMAND_TASK_LIST, &outcome))
             }
             TaskCommand::Show { task } => {
@@ -3442,6 +3476,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
             }
             FindingCommand::List {
                 repository,
+                all_repositories,
+                path,
                 disposition,
                 unresolved_only,
                 work,
@@ -3450,29 +3486,44 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 limit,
                 cursor,
             } => {
-                let filter = ListFindingsFilter {
-                    repository_id: repository.as_deref().map(parse_repository_id).transpose()?,
-                    disposition: disposition.map(FindingDispositionArg::disposition),
-                    unresolved_only,
-                    work_item_id: work.as_deref().map(parse_work_item_id).transpose()?,
-                    task_id: task.as_deref().map(parse_task_id).transpose()?,
-                    stage_id: stage.as_deref().map(parse_stage_id).transpose()?,
+                let disposition = disposition.map(FindingDispositionArg::disposition);
+                let work_item_id = work.as_deref().map(parse_work_item_id).transpose()?;
+                let task_id = task.as_deref().map(parse_task_id).transpose()?;
+                let stage_id = stage.as_deref().map(parse_stage_id).transpose()?;
+                let prepared = prepare_scoped_list(
+                    repository.as_deref(),
+                    all_repositories,
+                    path,
                     limit,
-                    cursor,
-                };
-                validate_page_args(filter.limit, filter.cursor.as_deref(), b'f')?;
+                    cursor.as_deref(),
+                    b'f',
+                    work_item_id.is_some() || task_id.is_some() || stage_id.is_some(),
+                )?;
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let database = status::open_read_only_current(&db_path)?;
-                let (findings, next_cursor, has_more) = database.list_findings_page(&filter)?;
-                Ok(emit_success(
-                    COMMAND_FINDING_LIST,
-                    &FindingList {
+                let outcome = database.read_snapshot(|database| {
+                    let repository_id = prepared.resolve_repository(database)?;
+                    let filter = ListFindingsFilter {
+                        repository_id,
+                        disposition,
+                        unresolved_only,
+                        work_item_id,
+                        task_id,
+                        stage_id,
+                        limit,
+                        cursor,
+                    };
+                    let (findings, next_cursor, has_more) = database.list_findings_page(&filter)?;
+                    Ok(FindingList {
+                        scope: ListScope::from_repository(repository_id),
+                        repository_id,
                         findings,
                         next_cursor,
                         has_more,
                         limit,
-                    },
-                ))
+                    })
+                })?;
+                Ok(emit_success(COMMAND_FINDING_LIST, &outcome))
             }
             FindingCommand::Show { finding } => {
                 let finding_id = parse_finding_id(&finding)?;
@@ -3791,6 +3842,62 @@ fn resolve_external_ref_target(
 }
 
 /// A caller-supplied receipt key; the same text used by every write verb.
+/// Validated listing-scope inputs ready for read-only database resolution.
+enum PreparedListScope {
+    Explicit(Option<RepositoryId>),
+    FromGit(crate::models::PhysicalGitContext),
+}
+
+impl PreparedListScope {
+    fn resolve_repository(&self, database: &Database) -> Result<Option<RepositoryId>, OlorError> {
+        match self {
+            Self::Explicit(repository_id) => Ok(*repository_id),
+            Self::FromGit(git) => status::resolve_registered_repository_id(database, git),
+        }
+    }
+}
+
+/// Validate `--repository` / `--all-repositories` / `--limit` / `--cursor` and
+/// perform physical Git discovery (only when needed) before opening storage.
+/// Resolution order: `--repository`, then an explicit entity filter, then
+/// `--all-repositories`, then the Git context of `--path`.
+///
+/// An entity filter (`--work`, `--task`, `--stage`) names exactly what the
+/// caller wants, so the implicit repository scope must not narrow it: asking for
+/// a work item of another repository from inside this one would otherwise answer
+/// "no tasks", which is indistinguishable from "that work item is empty".
+fn prepare_scoped_list(
+    repository: Option<&str>,
+    all_repositories: bool,
+    path: Option<PathBuf>,
+    limit: i64,
+    cursor: Option<&str>,
+    kind: u8,
+    entity_filter: bool,
+) -> Result<PreparedListScope, OlorError> {
+    if all_repositories && repository.is_some() {
+        return Err(
+            OlorError::usage("--all-repositories cannot be combined with --repository")
+                .with_detail("field", json!("all_repositories, repository")),
+        );
+    }
+    let repository_id = repository.map(parse_repository_id).transpose()?;
+    crate::storage::validate_page_limit(limit)?;
+    if let Some(value) = cursor {
+        if all_repositories || repository_id.is_some() {
+            crate::storage::decode_scoped_page_cursor(value, kind, repository_id, 24)?;
+        } else {
+            crate::storage::parse_scoped_page_cursor(value, kind, 24)?;
+        }
+    }
+    if all_repositories || repository_id.is_some() || entity_filter {
+        Ok(PreparedListScope::Explicit(repository_id))
+    } else {
+        let target = resolve_path(path)?;
+        Ok(PreparedListScope::FromGit(discovery::inspect(&target)?))
+    }
+}
+
 /// Validate `--limit`/`--cursor` before any storage is opened.
 ///
 /// A bad page argument is a caller mistake, so it must never be reported as a

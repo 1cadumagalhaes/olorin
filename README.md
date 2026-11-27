@@ -73,11 +73,16 @@ prior row and idempotency receipt) and expands the CLI to 50 leaf subcommands:
   --resume-blocked`.
 * **Atomic stage-graph authoring:** `task create --graph-file | --graph-json`
   (and `--approver`) and `stage graph apply` (supporting `-` for stdin).
-* **Bounded reads:** every list verb (`work`, `task`, `finding`, `evidence`)
-  takes `--limit` (default 50, cap 200) and an opaque `--cursor`, and returns
-  `next_cursor` / `has_more`. `status` keeps complete aggregate counters while
-  paging `active_tasks` (`active_tasks_total`, `active_tasks_has_more`), and
-  `work list` reports `tasks_total` / `tasks_has_more` instead of silently
+* **Bounded, repo-scoped reads:** every list verb (`work`, `task`, `finding`,
+  `evidence`) takes `--limit` (default 50, cap 200) and an opaque `--cursor`,
+  and returns `next_cursor` / `has_more`. `work list`, `task list`, and
+  `finding list` default to the registered repository at `--path` (default `.`),
+  falling back to `global` outside a registered repository, and accept
+  `--all-repositories` or `--repository <ID>`. Every list response carries
+  explicit `scope` (`"repository"` or `"global"`) and `repository_id`, and
+  cursors are bound to their scope. `status` keeps complete aggregate counters
+  while paging `active_tasks` (`active_tasks_total`, `active_tasks_has_more`),
+  and `work list` reports `tasks_total` / `tasks_has_more` instead of silently
   truncating nested tasks.
 * **Richer querying and batching:** `task list`, `status --work` / `--owner`
   with enriched `stage_counts` and `active_tasks`, `tasks` summaries in `work
@@ -126,14 +131,15 @@ olor worktree unbind   <WORKTREE_ID>
 olor work create       --idempotency-key KEY --actor NAME --title TITLE
                        [--description TEXT] [--repository REPOSITORY_ID]...
                        [--session ID] [--harness ID] [--db-path PATH]
-olor work list         [--repository REPOSITORY_ID] [--limit N] [--cursor CURSOR] [--db-path PATH]
+olor work list         [--repository REPOSITORY_ID | --all-repositories] [--path PATH]
+                       [--limit N] [--cursor CURSOR] [--db-path PATH]
 olor work show         <WORK_ITEM_ID> [--db-path PATH]
 olor task create       --idempotency-key KEY --actor NAME --work WORK_ITEM_ID
                        --title TITLE [--description TEXT]
                        [--simple [--claim [--lease-ms MS]]] [--approver ACTOR]
                        [--graph-file PATH | --graph-json JSON]
                        [--session ID] [--harness ID] [--db-path PATH]
-olor task list         [--work WORK_ID] [--repository REPO_ID]
+olor task list         [--work WORK_ID] [--repository REPO_ID | --all-repositories] [--path PATH]
                        [--status <all|open|completed|failed|cancelled>]
                        [--owner ACTOR] [--deferred-only]
                        [--limit N] [--cursor CURSOR] [--db-path PATH]
@@ -246,7 +252,7 @@ olor finding update <FINDING_ID> --expected-version N
                     [--reason TEXT | --clear-reason]
                     --idempotency-key KEY --actor NAME [--session ID] [--harness ID]
                     [--db-path PATH]
-olor finding list   [--repository REPOSITORY_ID]
+olor finding list   [--repository REPOSITORY_ID | --all-repositories] [--path PATH]
                     [--disposition <open|resolved|dismissed|deferred> | --unresolved-only]
                     [--work WORK_ID] [--task TASK_ID] [--stage STAGE_ID]
                     [--limit N] [--cursor CURSOR] [--db-path PATH]
@@ -328,7 +334,7 @@ $ olor work create --idempotency-key w-1 --actor me --title "Ship the work model
 # created or bound. The same key with the same request replays byte for byte.
 $ olor work list --repository repo_01a1eca4-6d97-723b-9de1-32280a55933d \
     --db-path /tmp/state/olorin.sqlite3
-{"schema_version":1,"ok":true,"command":"work.list","result":{"work_items":[{"work_item":{…},"repositories":[{…}],"bound_worktree_ids":[],"tasks":[],"tasks_total":0,"tasks_has_more":false}],"next_cursor":null,"has_more":false,"limit":50}}
+{"schema_version":1,"ok":true,"command":"work.list","result":{"scope":"repository","repository_id":"repo_01a1eca4-6d97-723b-9de1-32280a55933d","work_items":[{"work_item":{…},"repositories":[{…}],"bound_worktree_ids":[],"tasks":[],"tasks_total":0,"tasks_has_more":false}],"next_cursor":null,"has_more":false,"limit":50}}
 
 $ olor work show work_01a1ecb2-4a55-7c3e-9a10-6b3f8c2d1e47 \
     --db-path /tmp/state/olorin.sqlite3

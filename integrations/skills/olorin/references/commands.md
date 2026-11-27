@@ -149,14 +149,19 @@ Unbinding an unbound worktree → `not_found`/3 `worktree_not_bound`.
 
 ```text
 olor work create --title <TITLE> [--description <TEXT>] [--repository <REPOSITORY_ID>]…  W
-olor work list [--repository <REPOSITORY_ID>] [--limit <N>] [--cursor <CURSOR>]       # read
+olor work list [--repository <REPOSITORY_ID> | --all-repositories] [--path <PATH>] [--limit <N>] [--cursor <CURSOR>]  # read
 olor work show <WORK_ITEM>                                                         # read
 ```
 
-List pagination: `--limit` defaults to 50 and must be in `1..=200`. Paginated
-`work list`, `task list`, `finding list`, and `evidence list` return
-`next_cursor`, `has_more`, and `limit`. Cursors are opaque and rejected across
-list families; pass them only to the list family that returned them.
+List pagination and scoping: `--limit` defaults to 50 and must be in `1..=200`.
+Paginated `work list`, `task list`, `finding list`, and `evidence list` return
+`next_cursor`, `has_more`, and `limit`. `work list`, `task list`, and
+`finding list` also return `scope` (`"repository"` | `"global"`) and
+`repository_id` (`null` when global): `--repository` wins, else
+`--all-repositories` forces global, else `--path` (default `.`) resolves read-only
+to a registered repository or falls back to `global` (`--all-repositories` with
+`--repository` is `usage`/2). Cursors are opaque and bound to both list family
+and resolved scope; pass them only to the list family and scope that returned them.
 
 `--repository` is repeatable and order-irrelevant; it associates already
 registered repositories with the work item. Both `work list` (per entry) and
@@ -175,8 +180,8 @@ are present on both `work list` entries and `work show`.
 olor task create --work <WORK_ITEM_ID> --title <TITLE> [--description <TEXT>]
                  [--simple] [--claim] [--lease-ms <MS>] [--approver <ACTOR>]
                  [--graph-file <PATH> | --graph-json <JSON>]                   W
-olor task list [--work <WORK_ID>] [--repository <REPO_ID>]
-               [--status <all|open|completed|failed|cancelled>]
+olor task list [--work <WORK_ID>] [--repository <REPO_ID> | --all-repositories]
+               [--path <PATH>] [--status <all|open|completed|failed|cancelled>]
                [--owner <ACTOR>] [--deferred-only] [--limit <N>] [--cursor <CURSOR>] # read
 olor task defer <TASK> --reason <TEXT> [--snooze-ms <MS> | --until <RFC3339>]
                 --expected-version <N>                                         W
@@ -330,7 +335,8 @@ olor finding add --repository <REPO_ID> --title <TITLE> [--description <TEXT>]
 olor finding update <FINDING> --expected-version <N> [--title <TITLE>]
                     [--description <TEXT> | --clear-description]
                     [--disposition <DISPOSITION>] [--reason <TEXT> | --clear-reason]  W
-olor finding list [--repository <REPO_ID>] [--disposition <DISPOSITION> | --unresolved-only]
+olor finding list [--repository <REPO_ID> | --all-repositories] [--path <PATH>]
+                  [--disposition <DISPOSITION> | --unresolved-only]
                   [--work <WORK>] [--task <TASK>] [--stage <STAGE>]
                   [--limit <N>] [--cursor <CURSOR>]                               # read
 olor finding show <FINDING>                                                      # read
