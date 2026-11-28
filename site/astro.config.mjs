@@ -20,7 +20,7 @@ async function walkHtml(dir) {
 
 export default defineConfig({
   output: 'static',
-  site: process.env.SITE_URL || 'https://1cadumagalhaes.github.io/olorin/',
+  site: process.env.SITE_URL || 'https://cadumagalhaes.dev/olorin/',
   trailingSlash: 'always',
   build: { format: 'directory', inlineStylesheets: 'never' },
   vite: { server: { allowedHosts: ['.tail2f4647.ts.net'] } },

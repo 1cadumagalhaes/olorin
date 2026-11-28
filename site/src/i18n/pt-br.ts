@@ -30,7 +30,7 @@ export const ptBr: SiteCopy = {
       lead: 'Um registro local em SQLite para work items, grafos de stages, claims e revisões. Cada comando imprime um documento JSON com um exit code para a classe de erro.',
       cta: 'Ler a documentação',
       commandPrefix: '$',
-      commandA: 'cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked',
+      commandA: 'curl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh',
       commandJoin: '&&',
       commandB: 'olor status --path .',
       graphAriaLabel: 'Grafo espacial interativo mostrando um work item e cinco stages com estados derivados',
@@ -132,10 +132,10 @@ export const ptBr: SiteCopy = {
       ],
     },
     build: {
-      heading: 'Compile do código',
-      lead: 'Exige Rust 1.100 e git no PATH. O SQLite vem embutido. Não é publicado no crates.io.',
+      heading: 'Instale',
+      lead: 'Binários prontos para Linux e macOS (x86_64, aarch64) e Windows (x86_64), ou compile com Rust 1.100 e git.',
       docsCta: 'Docs',
-      snippet: '# Instala o binário e atualiza um banco v4 existente para v5\ncargo install --git https://github.com/1cadumagalhaes/olorin.git --locked\nolor migrate\nolor status --path .\n\n# Registra um repositório e cria uma task já sob claim\nolor repo register --path . --idempotency-key reg-1 --actor me\nolor work create --title "Publicar site" --repository repo_01a1... \\\n  --idempotency-key work-1 --actor me\nolor task create --work work_01a1... --title "Criar docs" \\\n  --simple --claim --idempotency-key task-1 --actor me',
+      snippet: '# Instala o binário pronto, com SHA-256 verificado, e roda olor migrate\ncurl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh\nolor status --path .\n\n# Registra um repositório e cria uma task já sob claim\nolor repo register --path . --idempotency-key reg-1 --actor me\nolor work create --title "Publicar site" --repository repo_01a1... \\\n  --idempotency-key work-1 --actor me\nolor task create --work work_01a1... --title "Criar docs" \\\n  --simple --claim --idempotency-key task-1 --actor me',
     },
   },
   docs: {
@@ -153,8 +153,8 @@ export const ptBr: SiteCopy = {
     ],
     install: {
       heading: 'Instalação e caminhos padrão',
-      intro: 'O Olorin é distribuído apenas pelo código-fonte (publish = false). Compilar exige Rust estável 1.100 ou superior (edição 2024) e git no PATH. O SQLite vem embutido via rusqlite.',
-      command: 'cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked\nolor migrate          # atualiza v4 para v5; no-op sem banco\nolor --version        # olor 0.2.0\nolor status --path .  # somente leitura; não cria arquivo',
+      intro: 'Binários prontos para Linux e macOS (x86_64, aarch64) e Windows (x86_64). O instalador verifica SHA-256 e roda olor migrate. Código-fonte: Rust 1.100 e git, não o crates.io.',
+      command: 'curl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh\nirm https://cadumagalhaes.dev/olorin/install.ps1 | iex\ncargo install --git https://github.com/1cadumagalhaes/olorin.git --locked\nolor migrate\nolor --version\nolor status --path .',
       pathIntro: 'Sem --db-path, o Olorin resolve <state_root>/olorin/olorin.sqlite3 a partir do primeiro caminho absoluto não vazio abaixo. Variáveis relativas são ignoradas.',
       pathHeaders: ['Plataforma', 'Primeira opção', 'Fallback'],
       pathRows: [
@@ -169,7 +169,7 @@ export const ptBr: SiteCopy = {
       intro: 'O schema v5 (0.2.0) estende o v4 (0.1.0) de forma aditiva dentro de uma única transação BEGIN IMMEDIATE. Todas as linhas e recibos de idempotência são preservados.',
       command: 'olor migrate\n# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":true,"from":4,"to":5,"reason":null}}',
       bullets: [
-        'Execute olor migrate depois de cargo install ao atualizar um arquivo v4 existente.',
+        'O instalador roda olor migrate automaticamente. Depois de cargo install, rode olor migrate você mesmo.',
         'Leituras nunca migram. Rodar olor status em um arquivo v4 retorna exit 6 com migration_required.',
         'A migração é irreversível. Faça uma cópia do arquivo SQLite antes se você puder precisar da 0.1.0, pois a 0.1.0 recusa v5 com schema_too_new (exit 6).',
         'Em uma máquina sem banco criado, olor migrate sai com 0, informa storage_not_initialized e não cria arquivos.',

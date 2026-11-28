@@ -24,4 +24,6 @@
 /site/.astro/
 /site/public/assets/brand/
 /site/public/llms.txt
+/site/public/install.sh
+/site/public/install.ps1
 /site/public/.nojekyll

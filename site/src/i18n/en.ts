@@ -66,7 +66,7 @@ export const en = {
       lead: 'A local SQLite ledger for work items, stage graphs, claims and reviews. Every command prints one JSON document with an exit code for the error class.',
       cta: 'Read the docs',
       commandPrefix: '$',
-      commandA: 'cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked',
+      commandA: 'curl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh',
       commandJoin: '&&',
       commandB: 'olor status --path .',
       graphAriaLabel: 'Interactive spatial graph showing a work item and five stages with derived execution states',
@@ -168,10 +168,10 @@ export const en = {
       ],
     },
     build: {
-      heading: 'Build from source',
-      lead: 'Requires Rust 1.100 and git on PATH. SQLite is bundled. Not published to crates.io.',
+      heading: 'Install',
+      lead: 'Prebuilt binaries for Linux and macOS (x86_64, aarch64) and Windows (x86_64), or build with Rust 1.100 and git.',
       docsCta: 'Docs',
-      snippet: '# Install binary and upgrade an existing schema v4 file to v5\ncargo install --git https://github.com/1cadumagalhaes/olorin.git --locked\nolor migrate\nolor status --path .\n\n# Register a repository and create a claimed task\nolor repo register --path . --idempotency-key reg-1 --actor me\nolor work create --title "Ship site" --repository repo_01a1... \\\n  --idempotency-key work-1 --actor me\nolor task create --work work_01a1... --title "Add docs" \\\n  --simple --claim --idempotency-key task-1 --actor me',
+      snippet: '# Install the prebuilt binary, SHA-256 verified, runs olor migrate\ncurl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh\nolor status --path .\n\n# Register a repository and create a claimed task\nolor repo register --path . --idempotency-key reg-1 --actor me\nolor work create --title "Ship site" --repository repo_01a1... \\\n  --idempotency-key work-1 --actor me\nolor task create --work work_01a1... --title "Add docs" \\\n  --simple --claim --idempotency-key task-1 --actor me',
     },
   },
   docs: {
@@ -189,8 +189,8 @@ export const en = {
     ],
     install: {
       heading: 'Install and default state paths',
-      intro: 'Olorin ships from source only (publish = false). Building requires Rust stable 1.100 or newer (edition 2024) and git on PATH. SQLite is vendored via rusqlite.',
-      command: 'cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked\nolor migrate          # upgrades v4 to v5; no-op when no DB exists\nolor --version        # olor 0.2.0\nolor status --path .  # read-only; creates no file',
+      intro: 'Prebuilt binaries for Linux and macOS (x86_64, aarch64) and Windows (x86_64). The installer verifies SHA-256 and runs olor migrate. Source fallback: Rust 1.100 and git, not crates.io.',
+      command: 'curl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh\nirm https://cadumagalhaes.dev/olorin/install.ps1 | iex\ncargo install --git https://github.com/1cadumagalhaes/olorin.git --locked\nolor migrate\nolor --version\nolor status --path .',
       pathIntro: 'Without --db-path, Olorin resolves <state_root>/olorin/olorin.sqlite3 from the first non-empty absolute path below. Relative environment values are ignored.',
       pathHeaders: ['Platform', 'First choice', 'Fallback'],
       pathRows: [
@@ -205,7 +205,7 @@ export const en = {
       intro: 'Storage schema v5 (0.2.0) extends v4 (0.1.0) additively inside one BEGIN IMMEDIATE transaction. Existing rows and idempotency receipts stay intact.',
       command: 'olor migrate\n# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":true,"from":4,"to":5,"reason":null}}',
       bullets: [
-        'Run olor migrate after cargo install when upgrading an existing v4 file.',
+        'The installer runs olor migrate automatically. After cargo install, run olor migrate yourself.',
         'Reads never migrate. Running olor status against a v4 file exits 6 with migration_required.',
         'The upgrade is one way. Copy the SQLite file first if you may need to run 0.1.0 again, because 0.1.0 refuses a v5 file with schema_too_new (exit 6).',
         'On a machine with no database yet, olor migrate exits 0 with storage_not_initialized and creates no file.',

@@ -15,5 +15,10 @@ await Promise.all([
   ...['olorin-mark.svg', 'olorin-mark-inverse.svg'].map((file) => rm(path.join(brandRoot, file), { force: true })),
 ]);
 await copyFile(path.join(repositoryRoot, 'llms.txt'), path.join(publicRoot, 'llms.txt'));
+await Promise.all(
+  ['install.sh', 'install.ps1'].map((file) =>
+    copyFile(path.join(repositoryRoot, 'scripts', file), path.join(publicRoot, file)),
+  ),
+);
 await writeFile(path.join(publicRoot, '.nojekyll'), '');
-console.log(`Synced ${brandFiles.length} brand SVGs, llms.txt, and .nojekyll.`);
+console.log(`Synced ${brandFiles.length} brand SVGs, llms.txt, install.sh, install.ps1, and .nojekyll.`);

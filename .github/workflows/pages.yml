@@ -9,6 +9,8 @@ on:
       - 'llms.txt'
       - 'docs/assets/brand/**'
       - 'scripts/check-site.mjs'
+      - 'scripts/install.sh'
+      - 'scripts/install.ps1'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 

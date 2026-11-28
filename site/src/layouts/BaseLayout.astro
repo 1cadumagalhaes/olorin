@@ -14,7 +14,7 @@ interface Props {
 
 const { locale, page, title, description, withJsGate = false } = Astro.props;
 const copy = locale === 'en' ? en : ptBr;
-const siteUrl = Astro.site?.href ?? 'https://1cadumagalhaes.github.io/olorin/';
+const siteUrl = Astro.site?.href ?? 'https://cadumagalhaes.dev/olorin/';
 const urls = alternates(siteUrl, page);
 const counterpart: Locale = locale === 'en' ? 'pt-br' : 'en';
 const github = 'https://github.com/1cadumagalhaes/olorin';

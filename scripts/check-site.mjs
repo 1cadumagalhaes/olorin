@@ -117,7 +117,7 @@ for (const file of allDistFiles) {
   }
 }
 
-for (const reqFile of [...pages, 'llms.txt', '.nojekyll']) {
+for (const reqFile of [...pages, 'llms.txt', '.nojekyll', 'install.sh', 'install.ps1']) {
   if (!(await exists(path.join(distRoot, reqFile)))) {
     fail(`missing required dist file: ${reqFile}`);
   }
@@ -134,6 +134,23 @@ if ((await exists(path.join(distRoot, 'llms.txt'))) && (await exists(path.join(r
   const llmsText = distLlms.toString('utf8');
   if (/[^\x09\x0A\x0D\x20-\x7E]/.test(llmsText)) {
     fail('site/dist/llms.txt contains non-ASCII characters (risks UTF-8 mojibake without charset header)');
+  }
+}
+
+// 1b. Install scripts ship byte-identical to the repository copies and stay ASCII
+for (const [name, forbidden, label] of [
+  ['install.sh', /[^\x09\x0A\x20-\x7E]/, 'CR or non-ASCII'],
+  ['install.ps1', /[^\x09\x0A\x0D\x20-\x7E]/, 'non-ASCII'],
+]) {
+  const distScript = path.join(distRoot, name);
+  const repoScript = path.join(repoRoot, 'scripts', name);
+  if (!(await exists(distScript)) || !(await exists(repoScript))) continue;
+  const [distBytes, repoBytes] = await Promise.all([readFile(distScript), readFile(repoScript)]);
+  if (!distBytes.equals(repoBytes)) {
+    fail(`site/dist/${name} is not byte-identical to scripts/${name}`);
+  }
+  if (forbidden.test(distBytes.toString('latin1'))) {
+    fail(`site/dist/${name} contains ${label} bytes`);
   }
 }
 
@@ -283,11 +300,11 @@ for (const page of pages) {
   }
 }
 
-// 4. Core built weight excluding llms.txt and .nojekyll
+// 4. Core built weight excluding llms.txt, .nojekyll and the install scripts
 let coreBytes = 0;
 for (const file of allDistFiles) {
   const rel = path.relative(distRoot, file).split(path.sep).join('/');
-  if (rel === 'llms.txt' || rel === '.nojekyll') continue;
+  if (rel === 'llms.txt' || rel === '.nojekyll' || rel === 'install.sh' || rel === 'install.ps1') continue;
   coreBytes += (await stat(file)).size;
 }
 if (coreBytes > MAX_CORE_WEIGHT) {
