@@ -1,11 +1,11 @@
 CARGO ?= cargo
 
-.PHONY: all check fmt fmt-check clippy test build release install clean llms-check site site-check
+.PHONY: all check fmt fmt-check clippy test build release install clean llms-check install-check site site-check
 
 all: check
 
-## check: formatting, clippy with warnings as errors, full test suite, llms.txt gate
-check: fmt-check clippy test llms-check
+## check: formatting, clippy with warnings as errors, full test suite, llms.txt and install script gates
+check: fmt-check clippy test llms-check install-check
 
 fmt:
 	$(CARGO) fmt --all
@@ -32,6 +32,10 @@ install:
 ## llms-check: fail when llms.txt drifts from `olor --help` or links to a missing file
 llms-check: build
 	sh scripts/check-llms.sh
+
+## install-check: parse the installers and run the hermetic install.sh self-test
+install-check:
+	sh -n scripts/install.sh && sh -n scripts/test-install.sh && sh scripts/test-install.sh
 
 ## site: build the Astro landing and docs site into site/dist
 site:

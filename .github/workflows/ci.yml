@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only by default: nothing in this workflow writes to the repository.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -28,6 +32,8 @@ jobs:
         run: cargo test --locked --workspace
       - name: llms.txt drift check
         run: make llms-check
+      - name: Install script check
+        run: make install-check
       - name: Build release binary
         run: cargo build --locked --workspace --release
 
