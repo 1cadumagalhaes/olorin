@@ -1,0 +1,322 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.2.0)'
+        required: true
+        type: string
+
+# Nothing in the build needs write access; only `publish` is allowed to write,
+# and that grant is scoped to that single job below.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The tag is the release identity, so it is checked against the manifest
+  # before a single binary is compiled: a tag that does not match
+  # `[package].version` would publish archives labelled with the wrong version.
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+
+      # Context values reach the shell only through `env:`; interpolating
+      # `${{ ... }}` into a `run:` script would let a crafted tag execute code.
+      - name: Resolve and validate release tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+
+          case "$TAG" in
+            '') echo "empty release tag" >&2; exit 1 ;;
+          esac
+          if printf '%s' "$TAG" | grep -q '[[:space:]]'; then
+            echo "release tag contains whitespace: $TAG" >&2
+            exit 1
+          fi
+          case "$TAG" in
+            *..* | */*)
+              echo "release tag contains '..' or '/': $TAG" >&2
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'; then
+            echo "release tag does not match ^v<major>.<minor>.<patch>: $TAG" >&2
+            exit 1
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "release tag ${TAG} does not exist in this repository" >&2
+            exit 1
+          fi
+
+          CARGO_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [ "${TAG#v}" != "$CARGO_VERSION" ]; then
+            echo "release tag ${TAG} does not match Cargo.toml version ${CARGO_VERSION}" >&2
+            exit 1
+          fi
+
+          case "$TAG" in
+            *-*) PRERELEASE=true ;;
+            *) PRERELEASE=false ;;
+          esac
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "validated ${TAG} (prerelease=${PRERELEASE}, version=${CARGO_VERSION})"
+
+  build:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux is musl so the published binary has no glibc floor.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            ext: tar.gz
+            smoke: native
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            ext: tar.gz
+            smoke: native
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            smoke: native
+          # Intel macOS is cross-compiled: the runner is arm64, so the binary
+          # can be inspected but not executed.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            smoke: macos-cross
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+            smoke: windows
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+
+      - name: Install musl-gcc (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --locked --release --target "${{ matrix.target }}"
+
+      - name: Smoke test (native)
+        if: matrix.smoke == 'native'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/olor"
+          file "$BIN"
+          VERSION_OUTPUT=$("$BIN" --version)
+          echo "$VERSION_OUTPUT"
+          case "$VERSION_OUTPUT" in
+            *"${TAG#v}"*) ;;
+            *)
+              echo "olor --version ($VERSION_OUTPUT) does not contain ${TAG#v}" >&2
+              exit 1
+              ;;
+          esac
+          "$BIN" status --path .
+
+      - name: Smoke test (cross-compiled macOS binary)
+        if: matrix.smoke == 'macos-cross'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/olor"
+          file "$BIN"
+          FILE_OUT=$(file "$BIN")
+          printf '%s' "$FILE_OUT" | grep -q 'Mach-O' || {
+            echo "not a Mach-O binary: $FILE_OUT" >&2
+            exit 1
+          }
+          printf '%s' "$FILE_OUT" | grep -q 'x86_64' || {
+            echo "not an x86_64 binary: $FILE_OUT" >&2
+            exit 1
+          }
+
+      - name: Smoke test (Windows)
+        if: matrix.smoke == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "target/$env:TARGET/release/olor.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "olor --version exited $LASTEXITCODE" }
+          $version = (& $exe --version | Out-String).Trim()
+          $expected = $env:TAG.Substring(1)
+          if (-not $version.Contains($expected)) {
+            throw "olor --version ('$version') does not contain '$expected'"
+          }
+          & $exe status --path .
+          if ($LASTEXITCODE -ne 0) { throw "olor status --path . exited $LASTEXITCODE" }
+
+      - name: Package archive (tar.gz)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG="olor-${TAG}-${TARGET}"
+          mkdir -p "stage/${PKG}" dist
+          cp "target/${TARGET}/release/olor" "stage/${PKG}/olor"
+          cp LICENSE README.md "stage/${PKG}/"
+          chmod 0755 "stage/${PKG}/olor"
+          tar -C stage -czf "dist/${PKG}.tar.gz" "${PKG}"
+          ls -l dist
+
+      - name: Package archive (zip)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = "olor-$($env:TAG)-$($env:TARGET)"
+          New-Item -ItemType Directory -Force -Path "stage/$pkg", "dist" | Out-Null
+          Copy-Item "target/$env:TARGET/release/olor.exe" "stage/$pkg/olor.exe"
+          Copy-Item LICENSE, README.md -Destination "stage/$pkg/"
+          Compress-Archive -Path "stage/$pkg" -DestinationPath "dist/$pkg.zip" -Force
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify archives and write checksums
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "olor-${TAG}-x86_64-unknown-linux-musl.tar.gz"
+            "olor-${TAG}-aarch64-unknown-linux-musl.tar.gz"
+            "olor-${TAG}-aarch64-apple-darwin.tar.gz"
+            "olor-${TAG}-x86_64-apple-darwin.tar.gz"
+            "olor-${TAG}-x86_64-pc-windows-msvc.zip"
+          )
+          for name in "${expected[@]}"; do
+            [ -f "release-assets/${name}" ] || {
+              echo "missing release asset: ${name}" >&2
+              exit 1
+            }
+          done
+          count=$(find release-assets -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | wc -l)
+          if [ "$count" -ne 5 ]; then
+            echo "expected 5 archives, found ${count}" >&2
+            find release-assets -maxdepth 1 -type f >&2
+            exit 1
+          fi
+          (cd release-assets && LC_ALL=C sha256sum olor-* | sort -k2 > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+          tag = os.environ["TAG"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          match = re.search(r"^## " + re.escape(tag) + r"(?=[ \t(]|$)", text, re.MULTILINE)
+          if match is None:
+              pathlib.Path("notes.md").write_text("", encoding="utf-8")
+              print("no CHANGELOG.md section for " + tag)
+          else:
+              rest = text[match.end():]
+              nxt = re.search(r"^## ", rest, re.MULTILINE)
+              body = rest[: nxt.start()] if nxt else rest
+              notes = ("## " + tag + body).strip() + "\n"
+              pathlib.Path("notes.md").write_text(notes, encoding="utf-8")
+              print("notes.md: " + str(len(notes)) + " bytes")
+          PY
+          if [ -s notes.md ]; then
+            echo "using release notes from CHANGELOG.md"
+          else
+            echo "no CHANGELOG.md section; will fall back to generated notes"
+          fi
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A re-run must repair a half-published release, so upload over
+            # whatever is already attached.
+            gh release upload "$TAG" release-assets/* --clobber
+            if [ -s notes.md ]; then
+              gh release edit "$TAG" --notes-file notes.md
+            fi
+            echo "updated existing release ${TAG}"
+          else
+            args=(release create "$TAG" release-assets/* --verify-tag --title "Olorin ${TAG}")
+            if [ -s notes.md ]; then
+              args+=(--notes-file notes.md)
+            else
+              args+=(--generate-notes)
+            fi
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}"
+            echo "created release ${TAG}"
+          fi
