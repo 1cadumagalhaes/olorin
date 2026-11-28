@@ -10,13 +10,79 @@ putting the binary on `PATH` and letting it create its own state database.
 
 | Requirement | Detail |
 |---|---|
-| Rust toolchain | `rust-version = "1.100"` in `Cargo.toml` (edition 2024). A 1.100-or-newer stable toolchain is required. |
-| `git` on `PATH` | Discovery shells out to `git`; there is no fallback. A missing binary is a `storage` error (`details.reason = "git_unavailable"`), never "not a Git repository". |
+| Rust toolchain | `rust-version = "1.100"` in `Cargo.toml` (edition 2024). A 1.100-or-newer stable toolchain is required **only when building from source**; a prebuilt release has no toolchain requirement at all. |
+| `git` on `PATH` | Discovery shells out to `git`; there is no fallback. A missing binary is a `storage` error (`details.reason = "git_unavailable"`), never "not a Git repository". Required at runtime for every install method. |
 | SQLite | Vendored through `rusqlite`'s `bundled` feature. No system SQLite, no `libsqlite3`, no other runtime dependency. |
-| A normal user account | Not for the tool, but for the test suite: permission-sensitive tests fail loudly rather than passing vacuously when run as root. |
+| A normal user account | Not for the tool, but for the test suite: permission-sensitive tests fail loudly rather than passing vacuously when run as root. Source builds and contributor work only. |
 
 Nothing else is needed at runtime — no Python, no Node, no `jq` (the docs use it
 only to read ids out of JSON by hand).
+
+---
+
+## Installing a prebuilt binary
+
+Every release publishes prebuilt archives on GitHub Releases
+(`1cadumagalhaes/olorin`), one per target, plus a `SHA256SUMS.txt`:
+
+| Target triple | Platform |
+|---|---|
+| `x86_64-unknown-linux-musl` | Linux, x86_64, static musl |
+| `aarch64-unknown-linux-musl` | Linux, arm64, static musl |
+| `x86_64-apple-darwin` | macOS, Intel |
+| `aarch64-apple-darwin` | macOS, Apple silicon |
+| `x86_64-pc-windows-msvc` | Windows, x86_64 |
+
+The installers live on the project site and need no Rust toolchain. They resolve
+the latest release (or a pinned one), download the archive for the detected
+target, verify it against `SHA256SUMS.txt`, unpack the binary and run
+`olor migrate`.
+
+Linux and macOS (POSIX shell):
+
+```sh
+curl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://cadumagalhaes.dev/olorin/install.ps1 | iex
+```
+
+| Flag | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `--version <V>` | `OLOR_VERSION` | `latest` | Release tag to install |
+| `--dir <PATH>` | `OLOR_INSTALL_DIR` | `~/.local/bin` on Linux/macOS; `%LOCALAPPDATA%\olorin\bin` on Windows | Where the `olor` binary is written |
+| `--no-migrate` | `OLOR_NO_MIGRATE=1` (`-NoMigrate` on Windows) | off | Skip the automatic `olor migrate` |
+
+The Windows installer takes the same three switches in PowerShell form:
+`-Version`, `-InstallDir` and `-NoMigrate`, each with the matching
+`$env:OLOR_VERSION`, `$env:OLOR_INSTALL_DIR` and `$env:OLOR_NO_MIGRATE` fallback.
+
+The closing `olor migrate` is the one from [Schema versions and safe
+upgrades](#schema-versions-and-safe-upgrades): on a machine with no database it
+exits `0` with `reason: "storage_not_initialized"` and creates nothing, so an
+install never leaves state behind by accident.
+
+Make sure the install directory is on `PATH`; both installers print the exact
+line to add when it is not.
+
+### Installing by hand
+
+Download the archive for your target from the
+[releases page](https://github.com/1cadumagalhaes/olorin/releases) —
+`olor-<tag>-<target>.tar.gz` on Linux/macOS, `olor-<tag>-<target>.zip` on
+Windows — unpack it, and place the `olor` binary somewhere on `PATH`:
+
+```sh
+curl -fsSLO https://github.com/1cadumagalhaes/olorin/releases/download/<tag>/olor-<tag>-x86_64-unknown-linux-musl.tar.gz
+curl -fsSLO https://github.com/1cadumagalhaes/olorin/releases/download/<tag>/SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf olor-<tag>-x86_64-unknown-linux-musl.tar.gz
+install -Dm755 olor ~/.local/bin/olor
+olor migrate
+```
 
 ---
 
@@ -153,8 +219,9 @@ tables and indexes and never `ALTER` or rewrite an earlier object.
 
 ### Migration happens on `olor migrate` or the first write
 
-Running `olor migrate` after `cargo install` (or `make install` from a checkout) upgrades
-existing v4 state files in place once. Opening a database for writing
+Running `olor migrate` after `cargo install` (or `make install` from a checkout,
+or the [install scripts](#installing-a-prebuilt-binary), which run it for you)
+upgrades existing v4 state files in place once. Opening a database for writing
 (`olor migrate`, `repo register`, or any write verb) compares the stored version
 with the binary's:
 
@@ -246,8 +313,12 @@ olor repo list
 ## Packaging and license
 
 * The crate is marked `publish = false` in `Cargo.toml`, so it is not published
-  to crates.io yet. Distribution is from source (`cargo build --release`,
-  `cargo install --path .`) or from a prebuilt `olor` binary.
+  to crates.io yet. Distribution is threefold: prebuilt binaries on GitHub
+  Releases (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
+  `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) with
+  `SHA256SUMS.txt` and the `install.sh` / `install.ps1` installers; building from
+  source (`cargo build --release`, `cargo install --path .`); and installing from
+  the Git remote (`cargo install --git`).
 * Olorin is licensed under the **GNU Affero General Public License v3.0 or
   later** (`AGPL-3.0-or-later`), declared in `Cargo.toml` and included verbatim
   in `LICENSE`.

@@ -31,12 +31,33 @@ Olorin is a local execution ledger for coding agents. It records what was decide
 
 ## Requirements
 
-- Rust stable **1.100+** (`rust-version = "1.100"`, edition 2024).
-- `git` on `PATH`.
+- `git` on `PATH` — required at runtime: discovery shells out to it, with no fallback.
 - No system SQLite: it is vendored through `rusqlite`'s `bundled` feature.
-- A normal (non-root) user for the permission-sensitive tests, which fail loudly instead of passing vacuously.
+- Rust stable **1.100+** (`rust-version = "1.100"`, edition 2024) — required only when building from source; the prebuilt binaries need no toolchain.
+- A normal (non-root) user for the permission-sensitive tests, which fail loudly instead of passing vacuously (source builds only).
 
 ## Install
+
+Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`) and Windows (`x86_64`):
+
+```sh
+# Linux / macOS
+curl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://cadumagalhaes.dev/olorin/install.ps1 | iex
+```
+
+The installers fetch the matching archive from GitHub Releases, verify it against
+`SHA256SUMS.txt`, install into `~/.local/bin` (override with `--dir` or
+`OLOR_INSTALL_DIR`; on Windows `%LOCALAPPDATA%\olorin\bin`, `-InstallDir` or
+`$env:OLOR_INSTALL_DIR`), and run `olor migrate` for you. Pin a release with
+`--version` / `OLOR_VERSION`; skip the migration with `--no-migrate` /
+`OLOR_NO_MIGRATE=1` (`-NoMigrate` on Windows).
+
+From source:
 
 ```sh
 cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked
@@ -47,7 +68,7 @@ olor status --path .  # read-only; prints state, never creates it
 
 From a local checkout, run `cargo install --path . --locked` followed by `olor migrate`. On a machine with no database, `olor migrate` answers `storage_not_initialized` and creates nothing.
 
-Olorin is not yet published to crates.io (`publish = false`); install with `cargo install --git` or from a local checkout.
+Olorin is not yet published to crates.io (`publish = false`); install from a prebuilt release with the installer above, with `cargo install --git`, or from a local checkout. See [installation](docs/installation.md) for the per-platform details.
 
 ## Usage
 
@@ -168,8 +189,13 @@ every row and idempotency receipt. Reads never migrate: an older file is
 ## Upgrading from 0.1.0
 
 ```sh
-olor migrate    # {applied: true, from: 4, to: 5} after cargo install
+olor migrate    # {applied: true, from: 4, to: 5} after the upgrade
 ```
+
+Either path upgrades an existing v4 state file in place: the install script runs
+`olor migrate` at the end, and a `cargo install` (or `cargo install --path .`)
+needs only an explicit `olor migrate` afterwards. The migration is atomic and
+keeps every row and idempotency receipt.
 
 `migrate` is idempotent: on a current file it answers `{applied: false, from: 5, to: 5}`.
 The upgrade is one-way — v0.1.0 cannot read a v5 file — so copy the state file
@@ -204,7 +230,7 @@ first if you may need to go back. `olor status` on a v4 file still refuses with
 - No human-readable output, no TUI, no MCP server — callers parse JSON.
 - Evidence is stored, not verified: a `--ref` or `--inline` proves what the caller claimed, nothing more.
 - Nested task summaries are capped at 200 per work item (`tasks_total` / `tasks_has_more`); there is no nested cursor.
-- Cross-platform paths are implemented for Linux, macOS and Windows; the test suite is verified on Linux, and CI only compiles and lints on the other two.
+- Cross-platform paths are implemented for Linux, macOS and Windows; the test suite is verified on Linux, while the macOS and Windows prebuilt binaries are compiled and smoke-checked in CI.
 
 ## Telemetry
 
