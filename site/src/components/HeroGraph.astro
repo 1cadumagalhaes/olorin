@@ -1,0 +1,68 @@
+---
+import type { GraphNodeCopy } from '../i18n/en';
+
+interface Props {
+  nodes: GraphNodeCopy[];
+  ariaLabel: string;
+  hint: string;
+}
+
+const { nodes, ariaLabel, hint } = Astro.props;
+const byId = Object.fromEntries(nodes.map((node) => [node.id, node]));
+---
+<div
+  class="graph-stage"
+  data-hero-graph
+  data-nodes={JSON.stringify(nodes.map((n) => [n.id, n.label, n.state, n.kind, n.summary]))}
+  data-hint={hint}
+>
+  <canvas class="graph-canvas" aria-hidden="true"></canvas>
+
+  <div class="graph-fallback" role="img" aria-label={ariaLabel}>
+    <svg viewBox="0 0 620 420" fill="none">
+      <g class="gf-bg">
+        <ellipse cx="310" cy="306" rx="220" ry="52" />
+        <ellipse cx="310" cy="306" rx="145" ry="34" />
+        <line x1="168" y1="126" x2="212" y2="178" />
+        <line x1="212" y1="178" x2="314" y2="104" />
+        <line x1="314" y1="104" x2="364" y2="68" />
+        <line x1="358" y1="274" x2="404" y2="322" />
+      </g>
+      <path class="gf-e gf-ok" d="M98 258L212 178M212 178L358 274" />
+      <path class="gf-e gf-cl" d="M212 178L314 104" />
+      <path class="gf-dash" d="M314 104L438 192M358 274L438 192L526 142" />
+
+      <g class="gf-mu">
+        <circle class="gf-n" cx="98" cy="258" r="8" /><circle class="gf-d" cx="98" cy="258" r="3" />
+        <text class="gf-lbl m" x="98" y="284">{byId.work?.label}</text>
+        <text class="gf-st m" x="98" y="300">{byId.work?.state}</text>
+      </g>
+      <g class="gf-ok">
+        <circle class="gf-r" cx="212" cy="178" r="14" /><circle class="gf-n" cx="212" cy="178" r="8.5" /><circle class="gf-d" cx="212" cy="178" r="3.5" />
+        <text class="gf-lbl m" x="200" y="138">{byId.contract?.label}</text>
+        <text class="gf-st m" x="200" y="154">{byId.contract?.state}</text>
+      </g>
+      <g class="gf-cl">
+        <circle class="gf-r" cx="314" cy="104" r="16" /><circle class="gf-n" cx="314" cy="104" r="10" /><circle class="gf-d" cx="314" cy="104" r="4" />
+        <text class="gf-lbl" x="336" y="96">{byId['slice-a']?.label}</text>
+        <text class="gf-st" x="336" y="112">{byId['slice-a']?.state}</text>
+      </g>
+      <g class="gf-el">
+        <circle class="gf-r" cx="358" cy="274" r="14" /><circle class="gf-n" cx="358" cy="274" r="8.5" /><circle class="gf-d" cx="358" cy="274" r="3.5" />
+        <text class="gf-lbl" x="380" y="274">{byId['slice-b']?.label}</text>
+        <text class="gf-st" x="380" y="290">{byId['slice-b']?.state}</text>
+      </g>
+      <g class="gf-se">
+        <circle class="gf-n" cx="438" cy="192" r="8" /><circle class="gf-d" cx="438" cy="192" r="3" />
+        <text class="gf-lbl m" x="438" y="220">{byId.integrate?.label}</text>
+        <text class="gf-st m" x="438" y="236">{byId.integrate?.state}</text>
+        <circle class="gf-n" cx="526" cy="142" r="8" /><circle class="gf-d" cx="526" cy="142" r="3" />
+        <text class="gf-lbl m" x="526" y="112">{byId.verify?.label}</text>
+        <text class="gf-st m" x="526" y="128">{byId.verify?.state}</text>
+      </g>
+    </svg>
+  </div>
+
+  <div class="g-labels" data-graph-labels></div>
+  <p class="graph-readout" aria-live="polite" data-graph-readout>{hint}</p>
+</div>

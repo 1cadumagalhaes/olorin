@@ -1,0 +1,69 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { en } from '../i18n/en';
+import { ptBr } from '../i18n/pt-br';
+import { changelog, changelogPtBr } from '../lib/changelog';
+import { pageHref, type Locale } from '../lib/paths';
+
+interface Props {
+  locale: Locale;
+}
+
+function inlineParts(text: string): Array<{ code: boolean; text: string }> {
+  const parts: Array<{ code: boolean; text: string }> = [];
+  let last = 0;
+  for (const m of text.matchAll(/`([^`]+)`/g)) {
+    const idx = m.index ?? 0;
+    if (idx > last) parts.push({ code: false, text: text.slice(last, idx) });
+    parts.push({ code: true, text: m[1] });
+    last = idx + m[0].length;
+  }
+  if (last < text.length) parts.push({ code: false, text: text.slice(last) });
+  return parts;
+}
+
+const { locale } = Astro.props;
+const copy = locale === 'en' ? en : ptBr;
+const c = copy.changelog;
+const releases = locale === 'en' ? changelog : changelogPtBr;
+---
+<BaseLayout
+  locale={locale}
+  page="changelog"
+  title={copy.meta.changelogTitle}
+  description={copy.meta.changelogDescription}
+>
+  <div class="ph">
+    <div class="wrap">
+      <h1>{c.title}</h1>
+      <p>{c.intro}</p>
+    </div>
+  </div>
+
+  <div class="wrap chg">
+    {releases.map((release) => (
+      <article class="rel" id={release.version}>
+        <div class="rel-h">
+          <h2>{release.version}</h2>
+          <time datetime={release.date}>{release.date}</time>
+        </div>
+        <p class="rel-s">{c.schemaPrefix}: {release.schema}</p>
+
+        <h3>{c.changesHeading}</h3>
+        <ul>
+          {release.changes.map((item) => <li>{inlineParts(item).map((p) => (p.code ? <code>{p.text}</code> : p.text))}</li>)}
+        </ul>
+
+        <h3>{c.upgradeHeading}</h3>
+        <ul>
+          {release.upgradeNotes.map((item) => <li>{inlineParts(item).map((p) => (p.code ? <code>{p.text}</code> : p.text))}</li>)}
+        </ul>
+      </article>
+    ))}
+
+    <div class="chg-l">
+      <a class="link-plain" href={`${pageHref('changelog', locale, 'docs')}#upgrade`}>{c.docsLink}</a>
+      <a class="link-plain" href="https://github.com/1cadumagalhaes/olorin/blob/main/CHANGELOG.md">{c.sourceLink}</a>
+    </div>
+  </div>
+</BaseLayout>

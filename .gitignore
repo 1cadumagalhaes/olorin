@@ -17,3 +17,11 @@
 # Secrets never belong here
 .env
 .env.*
+
+# Astro static site and synced asset copies
+/site/node_modules/
+/site/dist/
+/site/.astro/
+/site/public/assets/brand/
+/site/public/llms.txt
+/site/public/.nojekyll

@@ -1,0 +1,116 @@
+---
+import type { SiteCopy } from '../i18n/en';
+
+interface Props {
+  copy: SiteCopy['home']['inspector'];
+}
+
+const { copy } = Astro.props;
+const defaultTab = 'transitions';
+const defaultMode = 'valid';
+const cellClass = (s: 'pass' | 'fail' | 'skip') => (s === 'pass' ? 'ok' : s === 'fail' ? 'err' : 'skip');
+---
+<section class="band alt" id="what-olorin-does">
+  <div class="wrap lp" data-ledger-inspector data-tab={defaultTab} data-mode={defaultMode}>
+    <div class="ih">
+      <h2 class="h2">{copy.heading}</h2>
+      <p class="lead">{copy.lead}</p>
+    </div>
+
+    <div class="ig">
+      <div class="snav" role="tablist" aria-label={copy.tabsAria} aria-orientation="vertical">
+        {copy.tabs.map((tab) => (
+          <button
+            type="button"
+            class="stab"
+            id={`tab-${tab.id}`}
+            role="tab"
+            data-tab-btn={tab.id}
+            aria-controls={`panel-${tab.id}`}
+            aria-selected={tab.id === defaultTab ? 'true' : 'false'}
+            tabindex={tab.id === defaultTab ? '0' : '-1'}
+          >
+            <h3>{tab.title}</h3>
+            <p>{tab.body}</p>
+          </button>
+        ))}
+      </div>
+
+      <div>
+        <div class="irb">
+          <div class="msw" role="radiogroup" aria-label={copy.modeAria}>
+            {copy.outcomes.map((outcome) => (
+              <button
+                type="button"
+                class="mbtn"
+                role="radio"
+                data-mode-btn={outcome.id}
+                aria-checked={outcome.id === defaultMode ? 'true' : 'false'}
+                tabindex={outcome.id === defaultMode ? '0' : '-1'}
+              >
+                <span>{outcome.label}</span>
+                <span class={outcome.id === 'valid' ? 'tok' : 'terr'}>{outcome.exitBadge}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div class="art">
+          {copy.outcomes.map((outcome) => (
+            <div data-mode-block={outcome.id}>
+              <p class="oc">{outcome.label}, {outcome.exitBadge}</p>
+              <pre class="ac"><code>{outcome.command}</code></pre>
+            </div>
+          ))}
+
+          <div data-pane="facts" id="panel-facts" role="tabpanel" aria-labelledby="tab-facts">
+            <h4 class="nj">{copy.tabs[0].title}</h4>
+            {copy.outcomes.map((outcome) => (
+              <div data-mode-block={outcome.id}>
+                <p class="al">{outcome.factsSummary}</p>
+                <table class="ctbl">
+                  <thead><tr>{copy.tableHeaders.facts.map((h) => <th>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {outcome.factsRows.map((row) => (
+                      <tr><td>{row.table}</td><td>{row.key}</td><td class={cellClass(row.status)}>{row.effect}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div class="txf"><span>olorin.sqlite3</span><code>{outcome.factsFoot}</code></div>
+              </div>
+            ))}
+          </div>
+
+          <div data-pane="transitions" id="panel-transitions" role="tabpanel" aria-labelledby="tab-transitions">
+            <h4 class="nj">{copy.tabs[1].title}</h4>
+            {copy.outcomes.map((outcome) => (
+              <div data-mode-block={outcome.id}>
+                <p class="al">{outcome.guardsSummary}</p>
+                <table class="ctbl">
+                  <thead><tr>{copy.tableHeaders.transitions.map((h) => <th>{h}</th>)}</tr></thead>
+                  <tbody>
+                    {outcome.guardsRows.map((row) => (
+                      <tr><td>{row.guard}</td><td>{row.check}</td><td class={cellClass(row.status)}>{row.result}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div class="txf"><span>BEGIN IMMEDIATE</span><code>{outcome.guardsFoot}</code></div>
+              </div>
+            ))}
+          </div>
+
+          <div data-pane="json" id="panel-json" role="tabpanel" aria-labelledby="tab-json">
+            <h4 class="nj">{copy.tabs[2].title}</h4>
+            {copy.outcomes.map((outcome) => (
+              <div data-mode-block={outcome.id}>
+                <p class="al">{outcome.jsonSummary}</p>
+                <pre class="aj"><code>{outcome.jsonStdout}</code></pre>
+                <div class="txf"><span>stdout</span><code>{outcome.jsonFoot}</code></div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

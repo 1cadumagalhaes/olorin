@@ -1,0 +1,79 @@
+---
+import '../styles/global.css';
+import { alternates, assetHref, llmsHref, pageHref, type Locale, type Page } from '../lib/paths';
+import { en } from '../i18n/en';
+import { ptBr } from '../i18n/pt-br';
+
+interface Props {
+  locale: Locale;
+  page: Page;
+  title: string;
+  description: string;
+  withJsGate?: boolean;
+}
+
+const { locale, page, title, description, withJsGate = false } = Astro.props;
+const copy = locale === 'en' ? en : ptBr;
+const siteUrl = Astro.site?.href ?? 'https://1cadumagalhaes.github.io/olorin/';
+const urls = alternates(siteUrl, page);
+const counterpart: Locale = locale === 'en' ? 'pt-br' : 'en';
+const github = 'https://github.com/1cadumagalhaes/olorin';
+---
+<!doctype html>
+<html lang={locale === 'en' ? 'en' : 'pt-BR'}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <meta name="color-scheme" content="light dark" />
+    <title>{title}</title>
+    <link rel="canonical" href={locale === 'en' ? urls.en : urls.ptBR} />
+    <link rel="alternate" hreflang="en" href={urls.en} />
+    <link rel="alternate" hreflang="pt-BR" href={urls.ptBR} />
+    <link rel="alternate" hreflang="x-default" href={urls.xDefault} />
+    <link rel="icon" type="image/svg+xml" href={assetHref(page, locale, 'assets/brand/olorin-tile.svg')} />
+    {withJsGate && <script is:inline>document.documentElement.classList.add('js');</script>}
+  </head>
+  <body>
+    <a class="skip-link" href="#main">{copy.skipToContent}</a>
+    <header class="site-header">
+      <div class="wrap nav-row">
+        <a
+          class="brand-link"
+          href={pageHref(page, locale, 'home')}
+          aria-current={page === 'home' ? 'page' : undefined}
+        >
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset={assetHref(page, locale, 'assets/brand/olorin-lockup-inverse.svg')} />
+            <img src={assetHref(page, locale, 'assets/brand/olorin-lockup.svg')} width="146" height="40" alt="Olorin" />
+          </picture>
+        </a>
+        <nav class="nav-links" aria-label={copy.nav.ariaLabel}>
+          <a href={pageHref(page, locale, 'docs')} aria-current={page === 'docs' ? 'page' : undefined}>{copy.nav.docs}</a>
+          <a href={pageHref(page, locale, 'changelog')} aria-current={page === 'changelog' ? 'page' : undefined}>{copy.nav.changelog}</a>
+          <a href={llmsHref(page, locale)}>{copy.nav.llms}</a>
+          <a href={github}>{copy.nav.github}</a>
+          <a
+            class="lang-link"
+            href={pageHref(page, locale, page, counterpart)}
+            hreflang={counterpart === 'en' ? 'en' : 'pt-BR'}
+            lang={counterpart === 'en' ? 'en' : 'pt-BR'}
+            aria-label={copy.nav.switchAria}
+          >{copy.nav.locale}</a>
+        </nav>
+      </div>
+    </header>
+    <main id="main"><slot /></main>
+    <footer class="site-footer">
+      <div class="wrap foot-row">
+        <p class="foot-copy">{copy.footer.line}</p>
+        <nav class="foot-links" aria-label={copy.footer.ariaLabel}>
+          <a href={pageHref(page, locale, 'docs')}>{copy.nav.docs}</a>
+          <a href={pageHref(page, locale, 'changelog')}>{copy.nav.changelog}</a>
+          <a href={llmsHref(page, locale)}>{copy.nav.llms}</a>
+          <a href={github}>{copy.nav.github}</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

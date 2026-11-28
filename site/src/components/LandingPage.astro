@@ -1,0 +1,88 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import HeroGraph from './HeroGraph.astro';
+import LedgerInspector from './LedgerInspector.astro';
+import { en } from '../i18n/en';
+import { ptBr } from '../i18n/pt-br';
+import { assetHref, llmsHref, pageHref, type Locale } from '../lib/paths';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const copy = locale === 'en' ? en : ptBr;
+const github = 'https://github.com/1cadumagalhaes/olorin';
+---
+<BaseLayout
+  locale={locale}
+  page="home"
+  title={copy.meta.homeTitle}
+  description={copy.meta.homeDescription}
+  withJsGate={true}
+>
+  <section class="wrap hero">
+    <div class="hero-copy">
+      <h1>
+        <span>{copy.home.hero.title[0]}</span>
+        <span>{copy.home.hero.title[1]}</span>
+      </h1>
+      <p class="hero-sub">{copy.home.hero.lead}</p>
+      <div class="hero-actions">
+        <a class="btn-primary" href={pageHref('home', locale, 'docs')}>{copy.home.hero.cta}</a>
+        <a class="link-plain" href={github}>{copy.nav.github}</a>
+        <a class="link-plain" href={llmsHref('home', locale)}>{copy.nav.llms}</a>
+      </div>
+      <p class="hero-cmd">
+        {copy.home.hero.commandPrefix}{' '}
+        <strong>{copy.home.hero.commandA}</strong>{' '}
+        {copy.home.hero.commandJoin}{' '}
+        <strong>{copy.home.hero.commandB}</strong>
+      </p>
+    </div>
+
+    <HeroGraph
+      nodes={copy.home.hero.nodes}
+      ariaLabel={copy.home.hero.graphAriaLabel}
+      hint={copy.home.hero.graphHint}
+    />
+  </section>
+
+  <LedgerInspector copy={copy.home.inspector} />
+
+  <section class="band" id="what-it-is-not">
+    <div class="wrap split">
+      <div>
+        <h2 class="h2">{copy.home.notList.heading}</h2>
+        <p class="lead">{copy.home.notList.lead}</p>
+      </div>
+      <ul class="refs">
+        {copy.home.notList.items.map((item) => (
+          <li>
+            <strong>{item.lead}</strong> {item.body}
+          </li>
+        ))}
+      </ul>
+    </div>
+  </section>
+
+  <section class="band alt" id="build-from-source">
+    <div class="wrap split">
+      <div>
+        <h2 class="h2">{copy.home.build.heading}</h2>
+        <p class="lead">{copy.home.build.lead}</p>
+        <div class="ilinks">
+          <a class="btn-primary" href={pageHref('home', locale, 'docs')}>{copy.home.build.docsCta}</a>
+          <a class="link-plain" href={pageHref('home', locale, 'changelog')}>{copy.nav.changelog}</a>
+          <a class="link-plain" href={llmsHref('home', locale)}>{copy.nav.llms}</a>
+          <a class="link-plain" href={github}>{copy.nav.github}</a>
+        </div>
+      </div>
+
+      <pre class="cbare"><code>{copy.home.build.snippet}</code></pre>
+    </div>
+  </section>
+
+  <script is:inline defer src={assetHref('home', locale, 'hero-graph.js')}></script>
+  <script is:inline defer src={assetHref('home', locale, 'ledger-inspector.js')}></script>
+</BaseLayout>

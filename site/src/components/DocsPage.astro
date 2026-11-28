@@ -1,0 +1,137 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { en } from '../i18n/en';
+import { ptBr } from '../i18n/pt-br';
+import { llmsHref, type Locale } from '../lib/paths';
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const copy = locale === 'en' ? en : ptBr;
+const d = copy.docs;
+const repoBlob = 'https://github.com/1cadumagalhaes/olorin/blob/main/';
+---
+<BaseLayout
+  locale={locale}
+  page="docs"
+  title={copy.meta.docsTitle}
+  description={copy.meta.docsDescription}
+>
+  <div class="ph">
+    <div class="wrap">
+      <h1>{d.title}</h1>
+      <p>{d.intro}</p>
+    </div>
+  </div>
+
+  <div class="wrap dsh">
+    <nav class="dtoc" aria-label={d.tocAria}>
+      {d.toc.map((item) => <a href={`#${item.id}`}>{item.label}</a>)}
+    </nav>
+
+    <div class="dbd">
+      <section class="dsec" id="install">
+        <h2>{d.install.heading}</h2>
+        <p>{d.install.intro}</p>
+        <pre><code>{d.install.command}</code></pre>
+        <p>{d.install.pathIntro}</p>
+        <table class="dtbl">
+          <thead>
+            <tr>
+              {d.install.pathHeaders.map((header) => <th>{header}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {d.install.pathRows.map((row) => (
+              <tr>
+                <td>{row[0]}</td>
+                <td><code>{row[1]}</code></td>
+                <td><code>{row[2]}</code></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <p><a class="link-plain" href={`${repoBlob}docs/installation.md`}>{d.install.moreLabel}</a></p>
+      </section>
+
+      <section class="dsec" id="upgrade">
+        <h2>{d.upgrade.heading}</h2>
+        <p>{d.upgrade.intro}</p>
+        <pre><code>{d.upgrade.command}</code></pre>
+        <ul>
+          {d.upgrade.bullets.map((bullet) => <li>{bullet}</li>)}
+        </ul>
+      </section>
+
+      <section class="dsec" id="scope">
+        <h2>{d.scope.heading}</h2>
+        <p>{d.scope.intro}</p>
+        <pre><code>{d.scope.command}</code></pre>
+        <ul>
+          {d.scope.bullets.map((bullet) => <li>{bullet}</li>)}
+        </ul>
+      </section>
+
+      <section class="dsec" id="contract">
+        <h2>{d.contract.heading}</h2>
+        <p>{d.contract.intro}</p>
+        <pre><code>{d.contract.command}</code></pre>
+        <table class="dtbl">
+          <thead>
+            <tr>
+              {d.contract.headers.map((header) => <th>{header}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {d.contract.rows.map((row) => (
+              <tr>
+                <td><code>{row[0]}</code></td>
+                <td><code>{row[1]}</code></td>
+                <td>{row[2]}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+
+      <section class="dsec" id="precedence">
+        <h2>{d.precedence.heading}</h2>
+        <p>{d.precedence.intro}</p>
+        <ol class="pr-list">
+          {d.precedence.rules.map((rule) => (
+            <li class="pr-item" tabindex="0" data-eligible={rule.eligible ? 'true' : 'false'}>
+              <span class="pr-n">{rule.rank}</span>
+              <span class="pr-c">{rule.condition}</span>
+              <code class="pr-s">{rule.state}</code>
+            </li>
+          ))}
+        </ol>
+      </section>
+
+      <section class="dsec" id="telemetry">
+        <h2>{d.telemetry.heading}</h2>
+        <p>{d.telemetry.intro}</p>
+        <pre><code>{d.telemetry.command}</code></pre>
+      </section>
+
+      <section class="dsec" id="references">
+        <h2>{d.references.heading}</h2>
+        <p>{d.references.intro}</p>
+        <ul class="rlist">
+          <li>
+            <a href={llmsHref('docs', locale)}>{d.references.llmsLabel}</a>
+            <span>{d.references.llmsNote}</span>
+          </li>
+          {d.references.items.map((item) => (
+            <li>
+              <a href={`${repoBlob}${item.path}`}>{item.label}</a>
+              <span>{item.note}</span>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </div>
+  </div>
+</BaseLayout>
