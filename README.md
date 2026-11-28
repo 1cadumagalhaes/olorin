@@ -39,14 +39,15 @@ Olorin is a local execution ledger for coding agents. It records what was decide
 ## Install
 
 ```sh
-make install          # cargo install --path . --locked, then olor migrate
+cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked
+olor migrate          # upgrades an existing state file; no-op when absent
 olor --version        # olor 0.2.0
 olor status --path .  # read-only; prints state, never creates it
 ```
 
-`make install` upgrades an existing state file in place. On a machine with no database, `olor migrate` answers `storage_not_initialized` and creates nothing.
+From a local checkout, run `cargo install --path . --locked` followed by `olor migrate`. On a machine with no database, `olor migrate` answers `storage_not_initialized` and creates nothing.
 
-Olorin is not published to crates.io (`publish = false`); the source tree is the distribution.
+Olorin is not yet published to crates.io (`publish = false`); install with `cargo install --git` or from a local checkout.
 
 ## Usage
 
@@ -167,7 +168,7 @@ every row and idempotency receipt. Reads never migrate: an older file is
 ## Upgrading from 0.1.0
 
 ```sh
-olor migrate    # {applied: true, from: 4, to: 5}   — or just run make install
+olor migrate    # {applied: true, from: 4, to: 5} after cargo install
 ```
 
 `migrate` is idempotent: on a current file it answers `{applied: false, from: 5, to: 5}`.
@@ -229,7 +230,7 @@ which also has `jq` recipes for reading it.
 ```sh
 make check      # fmt --check, clippy -D warnings, cargo test, llms-check
 make release    # cargo build --workspace --release
-make install    # cargo install --path . --locked, then olor migrate
+cargo install --path . --locked && olor migrate
 ./target/release/olor --help
 ```
 

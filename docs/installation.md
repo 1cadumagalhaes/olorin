@@ -20,44 +20,45 @@ only to read ids out of JSON by hand).
 
 ---
 
-## Building from source
+## Installing with Cargo
+
+Install directly from Git without cloning manually, then run `olor migrate` once so
+any existing v4 database is upgraded in place:
 
 ```sh
-git clone <repository> olorin
-cd olorin
-
-# Debug build + the binary under test.
-cargo build
-./target/debug/olor --help
-./target/debug/olor --version
-
-# Optimised binary at target/release/olor.
-cargo build --release
-
-# The Makefile wraps the same commands.
-make build      # cargo build --workspace
-make release    # cargo build --workspace --release
-make install    # cargo install --path . --locked, then olor migrate
-make check      # fmt --check + clippy -D warnings + the whole test suite
-```
-
-Install into `~/.cargo/bin` (or `$CARGO_HOME/bin`) either through the Makefile or
-directly:
-
-```sh
-make install
-# equivalent to
-cargo install --path . --locked
+cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked
 olor migrate
 
 which olor
 olor --version
 ```
 
-`make install` runs `olor migrate` after `cargo install` succeeds so an existing
-v4 (or earlier) state database is upgraded in place once during installation. On
-a fresh machine with no database yet, `olor migrate` exits `0` with
+On a fresh machine with no database yet, `olor migrate` exits `0` with
 `reason: "storage_not_initialized"` without creating a file.
+
+---
+
+## Building from a local checkout
+
+```sh
+git clone https://github.com/1cadumagalhaes/olorin.git
+cd olorin
+
+# Install into ~/.cargo/bin (or $CARGO_HOME/bin).
+cargo install --path . --locked
+olor migrate
+
+# Debug and release workspace builds.
+cargo build
+./target/debug/olor --help
+./target/debug/olor --version
+cargo build --release
+
+# Makefile shortcuts (make install runs cargo install --path . --locked && olor migrate).
+make check
+make build
+make release
+```
 
 To stage the binary somewhere else without installing:
 
@@ -152,8 +153,8 @@ tables and indexes and never `ALTER` or rewrite an earlier object.
 
 ### Migration happens on `olor migrate` or the first write
 
-Installing with `make install` runs `olor migrate` automatically so existing
-v4 state files are upgraded in place once. Opening a database for writing
+Running `olor migrate` after `cargo install` (or `make install` from a checkout) upgrades
+existing v4 state files in place once. Opening a database for writing
 (`olor migrate`, `repo register`, or any write verb) compares the stored version
 with the binary's:
 
