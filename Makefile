@@ -1,6 +1,6 @@
 CARGO ?= cargo
 
-.PHONY: all check fmt fmt-check clippy test build release install clean llms-check
+.PHONY: all check fmt fmt-check clippy test build release install clean llms-check site site-check
 
 all: check
 
@@ -32,6 +32,14 @@ install:
 ## llms-check: fail when llms.txt drifts from `olor --help` or links to a missing file
 llms-check: build
 	sh scripts/check-llms.sh
+
+## site: build the Astro landing and docs site into site/dist
+site:
+	pnpm --dir site build
+
+## site-check: build and verify static routes, links, unslop, and weight budgets
+site-check: site
+	node scripts/check-site.mjs
 
 clean:
 	$(CARGO) clean

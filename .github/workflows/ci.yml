@@ -31,6 +31,23 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --workspace --release
 
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: site/pnpm-lock.yaml
+      - name: Install site dependencies
+        run: pnpm --dir site install --frozen-lockfile
+      - name: Build and verify static site
+        run: make site-check
+
   # Everything must still compile and lint on the other two platforms, tests
   # included: that catches real cross-platform breakage without asserting an
   # unverified runtime behaviour.
