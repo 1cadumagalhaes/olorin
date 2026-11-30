@@ -117,6 +117,13 @@ olor gate --path . --explain | jq -r '.result.gate.explanation'
 # A stale claim is runnable and names who left it: recover it or release it.
 olor gate --path . | jq '.result.gate.runnable[] | select(.state == "stale")'
 
+# A live claim is different. Held by you, it refuses the stop: settling it is
+# yours to do. Held by a peer, it is reported under `blocked` and the turn may
+# end — a turn that cannot act on someone else's lease gains nothing by staying.
+OLOR_ACTOR=worker-me olor gate --path . --actor worker-me
+# {"can_stop":false,…,"reason":"you hold a live claim on 1 stage: renew, release or submit it"}
+olor gate --path . --actor worker-me   # peer holds it → can_stop true, blocked[0].holder set
+
 # Nothing tracked here: no state file, no Git, or an unregistered repository
 # all answer can_stop: true, exit 0, and create nothing.
 olor gate --db-path /tmp/olorin-absent.sqlite3 --path .
@@ -581,7 +588,7 @@ safe: the original outcome is replayed instead of applied twice.
 
 ```text
 olor status                [--path PATH] [--work WORK_ID] [--owner ACTOR]
-olor gate                  [--path PATH] [--explain]      # exit 10 while work remains
+olor gate                  [--path PATH] [--explain] [--actor NAME]   # exit 10 while work remains
 olor migrate               [--path PATH]
 olor repo register         --idempotency-key KEY --actor NAME [--path PATH]
 olor repo list

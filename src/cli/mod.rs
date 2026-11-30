@@ -289,6 +289,9 @@ pub enum Command {
         /// Include the human summary under `result.gate.explanation`.
         #[arg(long)]
         explain: bool,
+        /// Acting identity: a live claim held by this actor holds the turn.
+        #[arg(long, value_name = "NAME", env = "OLOR_ACTOR")]
+        actor: Option<String>,
     },
     /// Upgrade an existing state database to the current schema.
     ///
@@ -2198,10 +2201,14 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
             )?;
             Ok(emit_success(COMMAND_STATUS, &report))
         }
-        Command::Gate { path, explain } => {
+        Command::Gate {
+            path,
+            explain,
+            actor,
+        } => {
             let db_path = resolve_db_path(db_path.as_deref())?;
             let target = resolve_path(path)?;
-            let decision = status::gate(&db_path, &target, explain)?;
+            let decision = status::gate(&db_path, &target, explain, actor.as_deref())?;
             Ok(emit_gate(&decision))
         }
         Command::Migrate { path } => {

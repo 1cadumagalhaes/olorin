@@ -142,7 +142,12 @@ pub fn report_filtered(
 /// The gate never creates, migrates or writes storage. A missing database, a
 /// path outside Git, or an unregistered repository all answer `can_stop: true`:
 /// the gate speaks only for registered work.
-pub fn gate(db_path: &Path, path: &Path, explain: bool) -> Result<GateDecision, OlorError> {
+pub fn gate(
+    db_path: &Path,
+    path: &Path,
+    explain: bool,
+    actor: Option<&str>,
+) -> Result<GateDecision, OlorError> {
     let git = discovery::inspect(path)?;
     if git.git_common_dir().is_none() {
         return Ok(allowed(GATE_REASON_NOT_A_GIT_REPOSITORY, explain));
@@ -172,7 +177,7 @@ pub fn gate(db_path: &Path, path: &Path, explain: bool) -> Result<GateDecision, 
     })?;
 
     Ok(match context {
-        ContextResolution::Registered { .. } => decide(records, explain),
+        ContextResolution::Registered { .. } => decide(records, explain, actor),
         ContextResolution::Unregistered => allowed(GATE_REASON_UNREGISTERED, explain),
         ContextResolution::NeedsSelection { .. } => allowed(GATE_REASON_AMBIGUOUS, explain),
         ContextResolution::Unavailable { .. } => allowed(GATE_REASON_NOT_A_GIT_REPOSITORY, explain),
@@ -191,14 +196,17 @@ fn allowed(reason: &str, explain: bool) -> GateDecision {
 }
 
 /// Classify every open stage and build the decision and its reasons.
-fn decide(records: Vec<GateStageRecord>, explain: bool) -> GateDecision {
+fn decide(records: Vec<GateStageRecord>, explain: bool, actor: Option<&str>) -> GateDecision {
     let mut runnable: Vec<GateStage> = Vec::new();
     let mut blocked: Vec<GateStage> = Vec::new();
     let mut open_stages = 0usize;
     // `unsettled`: nothing here can run and nothing names how it comes back.
-    // `held`: a live lease is working the stage; only ending the claim releases it.
+    // `held`: the caller's own live lease; settling is the caller's to do.
+    // `elsewhere`: a live lease held by someone else. Reported, never enforced:
+    // waiting on a peer is done by ending the turn, not by spinning on it.
     let mut unsettled = 0usize;
     let mut held = 0usize;
+    let mut elsewhere = 0usize;
 
     for record in records {
         open_stages += 1;
@@ -219,7 +227,15 @@ fn decide(records: Vec<GateStageRecord>, explain: bool) -> GateDecision {
                 blocked.push(record.stage);
             }
             StageExecutionState::Claimed => {
-                held += 1;
+                // Without an actor the gate cannot tell its own claim from a
+                // peer's, so it reports instead of refusing: a turn that cannot
+                // act on a stage has no reason to be held open by it.
+                let mine = actor.is_some_and(|who| record.stage.holder.as_deref() == Some(who));
+                if mine {
+                    held += 1;
+                } else {
+                    elsewhere += 1;
+                }
                 blocked.push(record.stage);
             }
             // A dependency chain ends in an open stage, and every open stage
@@ -237,7 +253,7 @@ fn decide(records: Vec<GateStageRecord>, explain: bool) -> GateDecision {
     let reason = if open_stages == 0 {
         "no open stages for this repository: nothing holds the turn".to_owned()
     } else {
-        gate_reason(&runnable, unsettled, held)
+        gate_reason(&runnable, unsettled, held, elsewhere)
     };
     let explanation = explain.then(|| gate_explanation(can_stop, &runnable, &blocked, &reason));
     GateDecision {
@@ -249,8 +265,8 @@ fn decide(records: Vec<GateStageRecord>, explain: bool) -> GateDecision {
     }
 }
 
-fn gate_reason(runnable: &[GateStage], unsettled: usize, held: usize) -> String {
-    if runnable.is_empty() && unsettled == 0 && held == 0 {
+fn gate_reason(runnable: &[GateStage], unsettled: usize, held: usize, elsewhere: usize) -> String {
+    if runnable.is_empty() && unsettled == 0 && held == 0 && elsewhere == 0 {
         return "no runnable work: every open stage is deferred with a deadline, \
                 blocked with an unblock action, or already accepted"
             .to_owned();
@@ -274,9 +290,16 @@ fn gate_reason(runnable: &[GateStage], unsettled: usize, held: usize) -> String 
     }
     if held != 0 {
         clauses.push(format!(
-            "{held} stage{} held by a live claim: renew, release or submit {}",
+            "you hold a live claim on {held} stage{}: renew, release or submit {}",
             if held == 1 { "" } else { "s" },
             if held == 1 { "it" } else { "them" },
+        ));
+    }
+    if elsewhere != 0 {
+        clauses.push(format!(
+            "{elsewhere} stage{} held by another actor; recover or transfer {} once the lease expires",
+            if elsewhere == 1 { "" } else { "s" },
+            if elsewhere == 1 { "it" } else { "them" },
         ));
     }
     clauses.join("; ")

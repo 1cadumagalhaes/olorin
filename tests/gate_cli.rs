@@ -432,6 +432,69 @@ fn gate_refuses_with_a_stale_claim_and_names_the_holder() {
 }
 
 #[test]
+fn gate_holds_when_the_caller_holds_a_live_claim() {
+    let sandbox = Sandbox::new("own-claim");
+    let repo = sandbox.repo("repo");
+    let mut db = sandbox.open();
+    let repository = register(&mut db, &repo, "register");
+    let work = make_work(&mut db, repository, "work");
+    let task = make_task(&mut db, work, "live task", "task");
+    let stage = add_stage(&mut db, &task, "mine", true, Version::INITIAL, "stage")
+        .stage
+        .expect("stage");
+    claim_request(
+        &mut db,
+        stage.id,
+        Some(LeaseDuration::from_millis(3_600_000).expect("lease")),
+        "worker-me",
+    );
+    drop(db);
+
+    let (code, value) = sandbox.run(&repo, &["--actor", "worker-me"]);
+    assert_eq!(code, 10, "{value}");
+    assert_eq!(gate(&value)["can_stop"], json!(false));
+    assert_eq!(
+        gate(&value)["runnable"].as_array().expect("runnable").len(),
+        0
+    );
+    let reason = gate(&value)["reason"].as_str().expect("reason");
+    assert!(reason.contains("you hold a live claim"), "{reason}");
+}
+
+#[test]
+fn gate_reports_a_peer_claim_without_holding_the_turn() {
+    let sandbox = Sandbox::new("peer-claim");
+    let repo = sandbox.repo("repo");
+    let mut db = sandbox.open();
+    let repository = register(&mut db, &repo, "register");
+    let work = make_work(&mut db, repository, "work");
+    let task = make_task(&mut db, work, "peer task", "task");
+    let stage = add_stage(&mut db, &task, "theirs", true, Version::INITIAL, "stage")
+        .stage
+        .expect("stage");
+    claim_request(
+        &mut db,
+        stage.id,
+        Some(LeaseDuration::from_millis(3_600_000).expect("lease")),
+        "worker-peer",
+    );
+    drop(db);
+
+    // A turn that cannot act on someone else's live claim has no reason to be
+    // held open by it: the stage is reported, and the turn may end.
+    for extra in [&["--actor", "worker-me"][..], &[][..]] {
+        let (code, value) = sandbox.run(&repo, extra);
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(gate(&value)["can_stop"], json!(true), "{value}");
+        let blocked = gate(&value)["blocked"].as_array().expect("blocked");
+        assert_eq!(blocked.len(), 1, "{value}");
+        assert_eq!(blocked[0]["holder"], json!("worker-peer"));
+        let reason = gate(&value)["reason"].as_str().expect("reason");
+        assert!(reason.contains("held by another actor"), "{reason}");
+    }
+}
+
+#[test]
 fn gate_is_read_only_and_never_creates_state() {
     let sandbox = Sandbox::new("readonly");
     let unregistered = sandbox.repo("unregistered");

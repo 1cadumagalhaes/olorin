@@ -78,3 +78,17 @@ one loops forever. Two attempts is enough for a model that intends to work the
 stage; a third would only burn tokens. When the cap is reached the turn settles
 with the decision visible in telemetry (`gate` exits 10, then `agent_settled`),
 which is exactly the failure mode the extension exists to make measurable.
+
+## Acting identity
+
+The extension passes `--actor` from `OLOR_ACTOR` when it is set. That is what
+lets the gate distinguish two situations that look identical from the outside:
+
+- **you** still hold a live claim — the turn is refused, because settling it is
+  yours to do;
+- **a peer** holds it — the stage is reported under `blocked` and the turn may
+  end, since nothing you can run would change it. Recovering that claim is a
+  peer or owner action once the lease expires.
+
+Without `OLOR_ACTOR` the gate cannot tell the two apart and always takes the
+second path: it reports, and never refuses on a live claim.

@@ -111,11 +111,17 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_before_settle", async (event, ctx) => {
     try {
       if (continuations >= MAX_CONTINUATIONS) return;
-      const run = await pi.exec(
-        GATE_BINARY,
-        ["gate", "--path", ctx.cwd],
-        { cwd: ctx.cwd, timeout: GATE_TIMEOUT_MS },
-      );
+      // The acting identity is what lets the gate tell "I still hold a claim"
+      // from "a peer is working". Without it the gate reports a live claim
+      // instead of refusing, which is the right answer for a turn that cannot
+      // act on someone else's lease.
+      const actor = process.env.OLOR_ACTOR;
+      const args = ["gate", "--path", ctx.cwd];
+      if (actor) args.push("--actor", actor);
+      const run = await pi.exec(GATE_BINARY, args, {
+        cwd: ctx.cwd,
+        timeout: GATE_TIMEOUT_MS,
+      });
       const gate = decide({ code: run.code, stdout: run.stdout, killed: run.killed });
       if (!gate) return;
 
