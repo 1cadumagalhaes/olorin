@@ -2,7 +2,7 @@
 
 > `olor` records durable execution state for coding agents: work items, task and stage DAGs, claims, attempts, reviews and findings. It validates every transition and reports state as one JSON document on stdout.
 
-Version 0.2.0 | storage schema v6 | JSON envelope `schema_version` 1 | Rust 1.100+ | AGPL-3.0-or-later. This file is an index for machine readers: it decides whether Olorin fits the job, and points at the authoritative details. If you are an agent in a tracked repository, the first command is always the read-only `olor status --path .`.
+Version 0.3.0 | storage schema v6 | JSON envelope `schema_version` 1 | Rust 1.100+ | AGPL-3.0-or-later. This file is an index for machine readers: it decides whether Olorin fits the job, and points at the authoritative details. If you are an agent in a tracked repository, the first command is always the read-only `olor status --path .`.
 
 ## What Olorin is and is not
 

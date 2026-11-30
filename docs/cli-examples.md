@@ -129,20 +129,20 @@ olor gate --path . --actor worker-me   # peer holds it → can_stop true, blocke
 olor gate --db-path /tmp/olorin-absent.sqlite3 --path .
 ```
 
-### Upgrading an older state database (`v4 → v5`)
+### Upgrading an older state database (`v5 → v6`)
 
-When an older database exists (for example, a v4 store after upgrading the
+When an older database exists (for example, a v5 store after upgrading the
 binary), reads refuse with `migration_required` (exit 6) until an explicit
-migration runs. `olor migrate` upgrades the schema in place without creating
+migration runs. A v4 file goes straight to v6 in the same call. `olor migrate` upgrades the schema in place without creating
 new ledger entries:
 
 ```sh
 olor migrate --db-path "$XDG_STATE_HOME/olorin/olorin.sqlite3"
-# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":true,"from":4,"to":5,"reason":null}}
+# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":true,"from":5,"to":6,"reason":null}}
 
 # Running it again (or on a fresh machine with no database yet) is an idempotent no-op:
 olor migrate --db-path "$XDG_STATE_HOME/olorin/olorin.sqlite3"
-# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":false,"from":5,"to":5,"reason":null}}
+# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":false,"from":6,"to":6,"reason":null}}
 ```
 
 ---

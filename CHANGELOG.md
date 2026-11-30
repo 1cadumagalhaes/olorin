@@ -2,10 +2,12 @@
 
 Release history for Olorin, with the storage schema version and the upgrade path for each release.
 
-## Unreleased — schema v6
+## v0.3.0 (2026-11-30)
 
-Schema: v6 (from v5, additive: three side tables, no row rewritten)
-Upgrade: `olor migrate` (or `make install`, which runs it)
+Schema: v6, envelope v1
+
+Upgrade: `olor migrate` (or `make install`, which runs it). Additive from v5:
+three side tables, no `ALTER TABLE`, no row rewritten.
 
 ### Behavior changes
 

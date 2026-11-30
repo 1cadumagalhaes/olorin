@@ -62,7 +62,7 @@ From source:
 ```sh
 cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked
 olor migrate          # upgrades an existing state file; no-op when absent
-olor --version        # olor 0.2.0
+olor --version        # olor 0.3.0
 olor status --path .  # read-only; prints state, never creates it
 ```
 
@@ -179,28 +179,29 @@ Two version numbers, both additive-only:
 
 | | value | meaning |
 |---|---|---|
-| storage schema | **5** | SQLite `user_version`; 0.2.0 writes v5, 0.1.0 wrote v4 |
+| storage schema | **6** | SQLite `user_version`; 0.3.0 writes v6, 0.2.0 wrote v5, 0.1.0 wrote v4 |
 | envelope | **1** | `schema_version` on every JSON document |
 
 A v1–v4 database is upgraded to v5 additively, inside one transaction, preserving
 every row and idempotency receipt. Reads never migrate: an older file is
 `migration_required` (exit 6) until `olor migrate` runs.
 
-## Upgrading from 0.1.0
+## Upgrading from an older release
 
 ```sh
-olor migrate    # {applied: true, from: 4, to: 5} after the upgrade
+olor migrate    # {applied: true, from: 5, to: 6} after the upgrade
 ```
 
-Either path upgrades an existing v4 state file in place: the install script runs
+Either path upgrades an existing state file in place: the install script runs
 `olor migrate` at the end, and a `cargo install` (or `cargo install --path .`)
-needs only an explicit `olor migrate` afterwards. The migration is atomic and
-keeps every row and idempotency receipt.
+needs only an explicit `olor migrate` afterwards. A v4 file from 0.1.0 goes
+straight to v6 in one call. The migration is atomic and keeps every row and
+idempotency receipt.
 
-`migrate` is idempotent: on a current file it answers `{applied: false, from: 5, to: 5}`.
-The upgrade is one-way — v0.1.0 cannot read a v5 file — so copy the state file
-first if you may need to go back. `olor status` on a v4 file still refuses with
-`migration_required`, by design.
+`migrate` is idempotent: on a current file it answers `{applied: false, from: 6, to: 6}`.
+The upgrade is one-way — an older binary cannot read a newer schema — so copy
+the state file first if you may need to go back. `olor status` on an older file
+still refuses with `migration_required`, by design.
 
 ## Design principles
 
