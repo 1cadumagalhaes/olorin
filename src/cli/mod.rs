@@ -146,7 +146,8 @@
 //! an explicit write verb, never from naming a database path.
 //!
 //! Exactly one JSON document is written to stdout per invocation; the process
-//! exit code carries the error class.
+//! exit code carries the error class. `olor gate` adds one deliberate exception:
+//! it keeps the success envelope and exits 10 while runnable work remains.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -191,6 +192,7 @@ use crate::version::{Generation, Version};
 
 /// Frozen `command` ids used in the JSON envelope.
 pub const COMMAND_STATUS: &str = "status";
+pub const COMMAND_GATE: &str = "gate";
 pub const COMMAND_MIGRATE: &str = "migrate";
 pub const COMMAND_REPO_REGISTER: &str = "repo.register";
 pub const COMMAND_REPO_LIST: &str = "repo.list";
@@ -274,6 +276,19 @@ pub enum Command {
         /// Restrict workflow status to tasks owned by this actor.
         #[arg(long, value_name = "ACTOR")]
         owner: Option<String>,
+    },
+    /// Read-only pre-stop decision: may this turn stop?
+    ///
+    /// Exits 0 when nothing is runnable, and 10 when runnable work remains — a
+    /// decision, not an error. A missing state file, a path outside Git, or an
+    /// unregistered repository exits 0: the gate never creates state.
+    Gate {
+        /// Path to inspect; defaults to the current directory.
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Include the human summary under `result.gate.explanation`.
+        #[arg(long)]
+        explain: bool,
     },
     /// Upgrade an existing state database to the current schema.
     ///
@@ -1726,23 +1741,24 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         return exit_code;
     }
     match dispatch(cli) {
-        Ok(exit_code) => {
-            let recorded_exit = exit_code_number(exit_code);
+        Ok(success) => {
+            let recorded_exit = success.0;
             let mut event =
                 TelemetryEvent::new(TelemetryKind::Command, telemetry::elapsed_ms(started));
             event.command = Some(command_id);
             event.ok = recorded_exit == 0;
             event.exit_code = recorded_exit;
-            if recorded_exit != 0 {
-                // The only non-zero `Ok` is the envelope-render fallback inside
-                // `emit_success`, and that failure is always `internal`.
+            if recorded_exit != 0 && recorded_exit != GATE_EXIT_WORK_REMAINS {
+                // A non-zero `Ok` that is not the gate refusing a stop is the
+                // envelope-render fallback inside `emit_success`, and that
+                // failure is always `internal`.
                 event.error_code = Some(ErrorCode::Internal.as_str());
             }
             event.actor = attribution.0.as_deref();
             event.session = attribution.1.as_deref();
             event.harness = attribution.2.as_deref();
             telemetry::record(&event);
-            exit_code
+            ExitCode::from(recorded_exit)
         }
         Err(error) => {
             let (exit_code, render_failed) = emit_error(Some(command_id), &error);
@@ -1804,18 +1820,12 @@ fn owned_attribution(command: &Command) -> (Option<String>, Option<String>, Opti
     )
 }
 
-/// Numeric value of the exit code `dispatch` already produced, for telemetry.
+/// Exit status of a command that already emitted its success document.
 ///
-/// A successful command reports `0`. The single way `Ok` can be non-zero is the
-/// render fallback in [`emit_success`], whose `ExitCode` carries no readable
-/// number; that failure is an `internal` one, so that is what gets recorded.
-fn exit_code_number(exit_code: ExitCode) -> u8 {
-    if exit_code == ExitCode::SUCCESS {
-        0
-    } else {
-        ErrorCode::Internal.exit_code()
-    }
-}
+/// The number is kept instead of an [`ExitCode`] because `ExitCode` cannot be
+/// read back, and `olor gate` exits non-zero while still succeeding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SuccessExit(u8);
 
 /// Stable `error.details.reason` token of a failure, never the message.
 fn error_reason(error: &OlorError) -> Option<&str> {
@@ -1831,7 +1841,9 @@ fn error_reason(error: &OlorError) -> Option<&str> {
 /// trio, resolved by clap from explicit flags or the corresponding environment.
 fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option<&str>) {
     match command {
-        Command::Status { .. } | Command::Migrate { .. } => (None, None, None),
+        Command::Status { .. } | Command::Gate { .. } | Command::Migrate { .. } => {
+            (None, None, None)
+        }
         Command::Repo { command } => match command {
             RepoCommand::Register {
                 actor,
@@ -2089,6 +2101,7 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
 fn command_id(command: &Command) -> &'static str {
     match command {
         Command::Status { .. } => COMMAND_STATUS,
+        Command::Gate { .. } => COMMAND_GATE,
         Command::Migrate { .. } => COMMAND_MIGRATE,
         Command::Repo { command } => match command {
             RepoCommand::Register { .. } => COMMAND_REPO_REGISTER,
@@ -2165,8 +2178,8 @@ fn command_id(command: &Command) -> &'static str {
     }
 }
 
-/// Run one command. `Ok` carries the exit code of an already-emitted success.
-fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
+/// Run one command. `Ok` carries the exit status of an already-emitted success.
+fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
     let Cli { db_path, command } = cli;
 
     match command {
@@ -2184,6 +2197,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 },
             )?;
             Ok(emit_success(COMMAND_STATUS, &report))
+        }
+        Command::Gate { path, explain } => {
+            let db_path = resolve_db_path(db_path.as_deref())?;
+            let target = resolve_path(path)?;
+            let decision = status::gate(&db_path, &target, explain)?;
+            Ok(emit_gate(&decision))
         }
         Command::Migrate { path } => {
             if let Some(path) = path {
@@ -4110,7 +4129,7 @@ struct CloseTaskArgs {
 /// Only the outcome and the frozen envelope id differ. The reason rules are
 /// validated before the database is opened, so a bad invocation never mutates
 /// storage.
-fn close_task(kind: TaskClosureOutcomeKind, args: CloseTaskArgs) -> Result<ExitCode, OlorError> {
+fn close_task(kind: TaskClosureOutcomeKind, args: CloseTaskArgs) -> Result<SuccessExit, OlorError> {
     let task_id = parse_task_id(&args.task)?;
     let expected_version = parse_expected_version(args.expected_version)?;
     let idempotency_key = parse_idempotency_key(&args.idempotency_key)?;
@@ -4396,14 +4415,36 @@ fn emit_parse_failure(
     }
 }
 
-fn emit_success<T: Serialize>(command: &str, result: &T) -> ExitCode {
+fn emit_success<T: Serialize>(command: &str, result: &T) -> SuccessExit {
+    emit_success_with_exit(command, result, 0)
+}
+
+/// Exit code of `olor gate` when runnable work remains: a decision, not an
+/// error. Additive to the frozen table in [`ErrorCode::exit_code`].
+const GATE_EXIT_WORK_REMAINS: u8 = 10;
+
+/// Emit the gate decision and carry its exit status: 0 may stop, 10 may not.
+fn emit_gate(decision: &crate::models::GateDecision) -> SuccessExit {
+    let code = if decision.can_stop {
+        0
+    } else {
+        GATE_EXIT_WORK_REMAINS
+    };
+    emit_success_with_exit(COMMAND_GATE, &json!({ "gate": decision }), code)
+}
+
+fn emit_success_with_exit<T: Serialize>(command: &str, result: &T, exit: u8) -> SuccessExit {
     let document = SuccessDocument::new(command, result);
     match render(&document) {
         Ok(text) => {
             println!("{text}");
-            ExitCode::SUCCESS
+            SuccessExit(exit)
         }
-        Err(error) => emit_error(Some(command), &error).0,
+        // A render failure has already been reported as an `internal` error.
+        Err(error) => {
+            let _ = emit_error(Some(command), &error);
+            SuccessExit(ErrorCode::Internal.exit_code())
+        }
     }
 }
 

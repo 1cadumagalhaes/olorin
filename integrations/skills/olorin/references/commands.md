@@ -1,4 +1,4 @@
-# `olor` CLI reference — all 50 leaf subcommands
+# `olor` CLI reference — all 51 leaf subcommands
 
 Verified against `olor 0.2.0`. If this file and `olor <cmd> --help` disagree,
 the binary is right and this file is a bug.
@@ -15,7 +15,7 @@ the binary is right and this file is a bug.
   `OLOR_ACTOR`, `OLOR_SESSION`, and `OLOR_HARNESS`; explicit flags take precedence,
   and every write is refused if any resolved value is blank.
 - `--db-path <PATH>` is global: it may appear before or after the subcommand.
-- Read verbs (`status`, `inspect`, `list`, `show`) take no key, no actor, and
+- Read verbs (`status`, `gate`, `inspect`, `list`, `show`) take no key, no actor, and
   never write.
 
 ## Envelope
@@ -54,6 +54,7 @@ Failure:
 | `storage`, `migration_required`, `schema_too_new`, `invalid_persisted_data` | 6 |
 | `not_implemented` | 7 |
 | `internal` | 8 |
+| success with `can_stop: false` (`olor gate` only) | 10 |
 
 `status` and `repo inspect` report `context.state = "unavailable"` with reason
 `storage_not_initialized` or `not_a_git_repository` as a **success** (exit 0),
@@ -102,6 +103,24 @@ stages with `stage_id`, `title`, `required`, `state`, `assignee`,
 `effective_approver`, `blocker_reason`, `blocker_class`, `unblock_action`, `deferral`). Blocker fields are null outside `externally_blocked` and for legacy v5 attempts. `--work` restricts to one
 work item; `--owner` restricts `active_tasks` (and `stage_counts`) to tasks
 owned by that actor.
+
+## gate (1)
+
+```text
+olor gate [--path <PATH>] [--explain]                                          # read-only decision, exit 10 while work remains
+```
+
+`result.gate`: `can_stop`, `runnable`, `blocked`, `reason`, and (`--explain`
+only) `explanation`. Both stage lists carry `stage_id`, `task_id`, `title`,
+`required`, `state`, `assignee`, `holder`, `claim_age_ms`. `runnable` is
+`eligible`, `submitted` awaiting review, or `stale`; `blocked` is every other
+open stage (`deferred`, `externally_blocked`, `blocked_by_dependencies`, a live
+`claimed`). `can_stop` is true only when every open stage is deferred with an
+`until_ms`, externally blocked with an `unblock_action`, transitively blocked by
+one of those, or accepted. Exit **10** when `can_stop` is false, exit 0 when it
+is true: 10 is a decision inside the success envelope, never an `error.code`. A
+missing state file, a non-Git path, and an unregistered repository all answer
+`can_stop: true`, exit 0; the gate never creates or migrates storage.
 
 ## migrate (1)
 

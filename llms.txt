@@ -31,6 +31,7 @@ Version 0.2.0 | storage schema v6 | JSON envelope `schema_version` 1 | Rust 1.10
 - **Submit, then accept or reject.** `stage submit` records the attempt outcome under the fence (`succeeded`, `failed`, `blocked`); blocked submissions require `--blocker-class external` and a distinct `--unblock-action`. A `succeeded` attempt awaits review until the approver runs `stage accept` or `stage reject`.
 - **Deferral is explicit.** `task defer` / `stage defer` record a reason and a deadline (`--snooze-ms` or `--until`); `stage defer` requires one. `stage claim --resume-deferred` lifts an active *stage* deferral only; an active *task* deferral still refuses the claim with `task_deferred` (exit 5).
 - **Closure is explicit.** Stages never close a task. `task complete`, `task fail` and `task cancel` are separate owner-only verbs, refused while required stages are outstanding.
+- **The pre-stop gate is a decision, not a report.** `olor gate --path .` exits **10** while any open stage is `eligible`, `submitted` or `stale`, and exits 0 only when every open stage is `deferred` with a deadline, `externally_blocked` with an unblock action, or already `accepted`. It never writes, never creates state, and answers 0 for an unregistered repository.
 - **Only eligible stages are claimable.** `task show` and `status` publish `eligible_stage_ids`; anything else is `dependencies_unmet` or already claimed.
 - [docs/state-machine.md](docs/state-machine.md): derived stage states and their precedence, version boundaries, lease and fencing semantics, roles, and the full `details.reason` table.
 - [docs/phase-6-contract.md](docs/phase-6-contract.md): additive schema-v6 DDL for blocker and reserved evidence metadata tables. Read it before writing a transition you are not sure about.
@@ -39,7 +40,7 @@ Version 0.2.0 | storage schema v6 | JSON envelope `schema_version` 1 | Rust 1.10
 
 Grouped by family; run `olor <family> --help` for flags, and [docs/cli-examples.md](docs/cli-examples.md) for copy-pasteable workflows. Every write verb requires `--idempotency-key` and `--actor`, and accepts the optional advisory `--session` and `--harness`.
 
-- **inspect (read-only)**: `olor status`, `olor repo list`, `olor repo show`, `olor repo inspect`, `olor worktree inspect`, `olor work list`, `olor work show`, `olor task list`, `olor task show`, `olor stage show`, `olor finding list`, `olor finding show`, `olor evidence list`, `olor ref list`. Start here: Git context, registry resolution and storage state.
+- **inspect (read-only)**: `olor status`, `olor gate`, `olor repo list`, `olor repo show`, `olor repo inspect`, `olor worktree inspect`, `olor work list`, `olor work show`, `olor task list`, `olor task show`, `olor stage show`, `olor finding list`, `olor finding show`, `olor evidence list`, `olor ref list`. Start here: Git context, registry resolution and storage state.
 - **author the graph**: `olor repo register`, `olor work create`, `olor task create`, `olor task editors set`, `olor task approver set`, `olor stage add`, `olor stage graph apply`, `olor stage edit`, `olor stage approver set`, `olor stage depends add`, `olor stage depends remove`, `olor stage remove`, `olor stage assign`, `olor stage supersede`, `olor worktree bind`, `olor worktree unbind`. Graph edits advance the task version; definition edits advance the stage version.
 - **defer**: `olor task defer`, `olor task resume`, `olor stage defer`, `olor stage resume`.
 - **claim and submit**: `olor stage claim`, `olor stage renew`, `olor stage release`, `olor stage recover`, `olor stage transfer`, `olor stage submit`.
@@ -52,10 +53,10 @@ Grouped by family; run `olor <family> --help` for flags, and [docs/cli-examples.
 
 - One JSON document on stdout per invocation. Success: `{"schema_version":1,"ok":true,"command":"<id>","result":{...}}`. The payload key is **`.result`**, never `.data`.
 - Failure: `{"schema_version":1,"ok":false,"command":"<id>","error":{"code":...,"message":...,"details":{...},"next_actions":[...]}}`. `next_actions` is a list of `{code,hint}` objects: read it before retrying, and use `details.reason` for the machine-readable cause.
-- Exit codes: `0` success, `2` usage, `3` not found, `4` conflict or ambiguous, `5` invalid transition, `6` storage, migration, schema or persisted-data failure, `7` not implemented, `8` internal. Retry `4` only after re-reading state; never retry `claim_fenced` blindly.
+- Exit codes: `0` success, `2` usage, `3` not found, `4` conflict or ambiguous, `5` invalid transition, `6` storage, migration, schema or persisted-data failure, `7` not implemented, `8` internal, `10` runnable work remains (`olor gate` only: a decision inside a successful envelope, not an error). Retry `4` only after re-reading state; never retry `claim_fenced` blindly.
 - Idempotency: retrying the same `--idempotency-key` with the same request replays the stored result byte for byte; different request bytes under the same key is `conflict` (exit 4).
 - Ids are positional and typed (`work_`, `task_`, `stage_`, `claim_`, `att_`, `find_`, `ev_`, `ref_` prefixes over UUIDv7); everything else is a flag.
-- [integrations/skills/olorin/references/commands.md](integrations/skills/olorin/references/commands.md): exact flag parity, payload fields and exit codes for all 50 leaf subcommands.
+- [integrations/skills/olorin/references/commands.md](integrations/skills/olorin/references/commands.md): exact flag parity, payload fields and exit codes for all 51 leaf subcommands.
 - [docs/state-machine.md](docs/state-machine.md): the state machine itself, error codes -> exit codes, and the `details.reason` reference.
 
 ## Read scope and pagination

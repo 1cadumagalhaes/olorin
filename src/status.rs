@@ -30,9 +30,9 @@ use crate::discovery;
 use crate::error::OlorError;
 use crate::ids::RepositoryId;
 use crate::models::{
-    ContextCandidate, ContextResolution, PhysicalGitContext, RepositoryInspection,
-    RepositoryRecord, StatusReport, StatusWorkflowFilter, StorageStatus, WorkflowStatus,
-    path_to_text,
+    ContextCandidate, ContextResolution, GateDecision, GateStage, GateStageRecord,
+    PhysicalGitContext, RepositoryInspection, RepositoryRecord, StageExecutionState, StatusReport,
+    StatusWorkflowFilter, StorageStatus, WorkflowStatus, path_to_text,
 };
 use crate::storage::{Database, DatabasePresence, SCHEMA_VERSION, SchemaState, database_presence};
 use crate::time::Timestamp;
@@ -41,6 +41,16 @@ use crate::time::Timestamp;
 const REASON_NOT_A_GIT_REPOSITORY: &str = "not_a_git_repository";
 /// `reason` code used when no database file exists yet.
 const REASON_STORAGE_NOT_INITIALIZED: &str = "storage_not_initialized";
+/// `reason` code used when the inspected path is not inside any Git repository.
+const GATE_REASON_NOT_A_GIT_REPOSITORY: &str =
+    "not a git repository: the gate speaks only for registered work";
+/// `reason` code used when no database file exists yet.
+const GATE_REASON_NO_STATE: &str = "no state file: nothing is tracked here";
+/// `reason` code used when the repository is not registered.
+const GATE_REASON_UNREGISTERED: &str = "repository is not registered";
+/// `reason` code used when remote hints match more than one repository.
+const GATE_REASON_AMBIGUOUS: &str =
+    "repository is not uniquely registered; choose one with `repo show`";
 
 /// Read-only status: Git context, registry resolution and storage state.
 ///
@@ -119,6 +129,196 @@ pub fn report_filtered(
             summary: workflow_summary,
         },
     })
+}
+
+/// Read-only pre-stop decision: may the calling turn stop?
+///
+/// It answers with a decision, not a report: [`GateDecision::can_stop`] is
+/// true exactly when every open stage of this repository's tasks is deferred
+/// with a deadline, externally blocked with an unblock action, blocked by
+/// dependencies of such a stage, or already accepted. Runnable means a stage is
+/// `eligible`, `submitted` awaiting review, or `stale`.
+///
+/// The gate never creates, migrates or writes storage. A missing database, a
+/// path outside Git, or an unregistered repository all answer `can_stop: true`:
+/// the gate speaks only for registered work.
+pub fn gate(db_path: &Path, path: &Path, explain: bool) -> Result<GateDecision, OlorError> {
+    let git = discovery::inspect(path)?;
+    if git.git_common_dir().is_none() {
+        return Ok(allowed(GATE_REASON_NOT_A_GIT_REPOSITORY, explain));
+    }
+    if database_presence(db_path)? == DatabasePresence::Missing {
+        return Ok(allowed(GATE_REASON_NO_STATE, explain));
+    }
+
+    let database = open_read_only_current(db_path)?;
+    let (context, records) = database.read_snapshot(|database| {
+        let context = resolve_context(database, &git)?;
+        let records = match &context {
+            ContextResolution::Registered {
+                repository,
+                worktree,
+                ..
+            } => database.repository_gate_stages(
+                repository.id,
+                worktree.as_ref().map(|worktree| worktree.id),
+                Timestamp::now()?,
+            )?,
+            ContextResolution::Unavailable { .. }
+            | ContextResolution::Unregistered
+            | ContextResolution::NeedsSelection { .. } => Vec::new(),
+        };
+        Ok((context, records))
+    })?;
+
+    Ok(match context {
+        ContextResolution::Registered { .. } => decide(records, explain),
+        ContextResolution::Unregistered => allowed(GATE_REASON_UNREGISTERED, explain),
+        ContextResolution::NeedsSelection { .. } => allowed(GATE_REASON_AMBIGUOUS, explain),
+        ContextResolution::Unavailable { .. } => allowed(GATE_REASON_NOT_A_GIT_REPOSITORY, explain),
+    })
+}
+
+/// Allow a stop with no stage list and a stated reason.
+fn allowed(reason: &str, explain: bool) -> GateDecision {
+    GateDecision {
+        can_stop: true,
+        runnable: Vec::new(),
+        blocked: Vec::new(),
+        reason: reason.to_owned(),
+        explanation: explain.then(|| format!("olor gate: you may stop ({reason}).")),
+    }
+}
+
+/// Classify every open stage and build the decision and its reasons.
+fn decide(records: Vec<GateStageRecord>, explain: bool) -> GateDecision {
+    let mut runnable: Vec<GateStage> = Vec::new();
+    let mut blocked: Vec<GateStage> = Vec::new();
+    let mut open_stages = 0usize;
+    // `unsettled`: nothing here can run and nothing names how it comes back.
+    // `held`: a live lease is working the stage; only ending the claim releases it.
+    let mut unsettled = 0usize;
+    let mut held = 0usize;
+
+    for record in records {
+        open_stages += 1;
+        match record.stage.state {
+            StageExecutionState::Eligible
+            | StageExecutionState::Submitted
+            | StageExecutionState::Stale => runnable.push(record.stage),
+            StageExecutionState::Deferred => {
+                if record.deferred_until_ms.is_none() {
+                    unsettled += 1;
+                }
+                blocked.push(record.stage);
+            }
+            StageExecutionState::ExternallyBlocked => {
+                if record.unblock_action.is_none() {
+                    unsettled += 1;
+                }
+                blocked.push(record.stage);
+            }
+            StageExecutionState::Claimed => {
+                held += 1;
+                blocked.push(record.stage);
+            }
+            // A dependency chain ends in an open stage, and every open stage
+            // that is not classed already refuses on its own; a chain that ends
+            // in a superseded predecessor can never become runnable, so it does
+            // not hold the gate forever.
+            StageExecutionState::BlockedByDependencies => blocked.push(record.stage),
+            StageExecutionState::Accepted
+            | StageExecutionState::Superseded
+            | StageExecutionState::TaskClosed => {}
+        }
+    }
+
+    let can_stop = runnable.is_empty() && unsettled == 0 && held == 0;
+    let reason = if open_stages == 0 {
+        "no open stages for this repository: nothing holds the turn".to_owned()
+    } else {
+        gate_reason(&runnable, unsettled, held)
+    };
+    let explanation = explain.then(|| gate_explanation(can_stop, &runnable, &blocked, &reason));
+    GateDecision {
+        can_stop,
+        runnable,
+        blocked,
+        reason,
+        explanation,
+    }
+}
+
+fn gate_reason(runnable: &[GateStage], unsettled: usize, held: usize) -> String {
+    if runnable.is_empty() && unsettled == 0 && held == 0 {
+        return "no runnable work: every open stage is deferred with a deadline, \
+                blocked with an unblock action, or already accepted"
+            .to_owned();
+    }
+    let mut clauses = Vec::new();
+    if !runnable.is_empty() {
+        let required = runnable.iter().filter(|stage| stage.required).count();
+        clauses.push(format!(
+            "{} runnable stage{} ({required} required): work, defer or class {} before stopping",
+            runnable.len(),
+            if runnable.len() == 1 { "" } else { "s" },
+            if runnable.len() == 1 { "it" } else { "them" },
+        ));
+    }
+    if unsettled != 0 {
+        clauses.push(format!(
+            "{unsettled} open stage{} with no deadline or unblock action; \
+             defer with --until or submit --outcome blocked --blocker-class external",
+            if unsettled == 1 { "" } else { "s" },
+        ));
+    }
+    if held != 0 {
+        clauses.push(format!(
+            "{held} stage{} held by a live claim: renew, release or submit {}",
+            if held == 1 { "" } else { "s" },
+            if held == 1 { "it" } else { "them" },
+        ));
+    }
+    clauses.join("; ")
+}
+
+fn gate_explanation(
+    can_stop: bool,
+    runnable: &[GateStage],
+    blocked: &[GateStage],
+    reason: &str,
+) -> String {
+    let mut out = String::new();
+    if can_stop {
+        out.push_str("olor gate: you may stop.");
+    } else {
+        out.push_str("olor gate: this turn may not stop yet.");
+    }
+    out.push('\n');
+    out.push_str("reason: ");
+    out.push_str(reason);
+    for (label, stages) in [("runnable", runnable), ("not runnable", blocked)] {
+        for stage in stages {
+            out.push_str(&format!(
+                "\n- {label}: {} [{}] {} ({})",
+                stage.stage_id,
+                stage.state.as_str(),
+                stage.title,
+                if stage.required {
+                    "required"
+                } else {
+                    "optional"
+                },
+            ));
+            if let Some(holder) = stage.holder.as_deref() {
+                out.push_str(&format!(
+                    ", held by {holder} for {} ms",
+                    stage.claim_age_ms.unwrap_or(0)
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Resolve a physical context against the registry. Never writes.

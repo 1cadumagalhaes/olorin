@@ -92,6 +92,36 @@ olor status --path . | jq '.result.workflow.summary.active_tasks[].stages[] | se
 #  "claim_age_ms":18432,"claim_expires_at_ms":1795815820506}
 ```
 
+### Asking whether the turn may stop
+
+`gate` reads the same snapshot as `status` and answers a decision instead of a
+report: `result.gate.can_stop`, plus the stages that are runnable now and the
+ones that are not. Exit **10** means runnable work remains; exit 0 means the turn
+may stop. It is read-only like `status`: it never creates state.
+
+```sh
+olor gate --path .
+# {"schema_version":1,"ok":true,"command":"gate","result":{"gate":{
+#  "can_stop":false,
+#  "runnable":[{"stage_id":"stage_…","task_id":"task_…",
+#               "title":"Write the parser","required":true,"state":"eligible",
+#               "assignee":null,"holder":null,"claim_age_ms":null}],
+#  "blocked":[],
+#  "reason":"1 runnable stage (1 required): work, defer or class it before stopping"}}}
+# exit 10 with that decision; exit 0 once every open stage is deferred with an
+# --until deadline, externally blocked with an --unblock-action, or accepted.
+
+# The human summary, still JSON on stdout.
+olor gate --path . --explain | jq -r '.result.gate.explanation'
+
+# A stale claim is runnable and names who left it: recover it or release it.
+olor gate --path . | jq '.result.gate.runnable[] | select(.state == "stale")'
+
+# Nothing tracked here: no state file, no Git, or an unregistered repository
+# all answer can_stop: true, exit 0, and create nothing.
+olor gate --db-path /tmp/olorin-absent.sqlite3 --path .
+```
+
 ### Upgrading an older state database (`v4 → v5`)
 
 When an older database exists (for example, a v4 store after upgrading the
@@ -551,6 +581,7 @@ safe: the original outcome is replayed instead of applied twice.
 
 ```text
 olor status                [--path PATH] [--work WORK_ID] [--owner ACTOR]
+olor gate                  [--path PATH] [--explain]      # exit 10 while work remains
 olor migrate               [--path PATH]
 olor repo register         --idempotency-key KEY --actor NAME [--path PATH]
 olor repo list

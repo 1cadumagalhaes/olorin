@@ -72,6 +72,10 @@ impl ErrorCode {
     /// | 6 | `storage`, `migration_required`, `schema_too_new`, `invalid_persisted_data` |
     /// | 7 | `not_implemented` |
     /// | 8 | `internal` |
+    /// | 10 | `olor gate` with runnable work remaining (a decision, not an error) |
+    ///
+    /// Exit 10 is not an `ErrorCode`: it keeps the success envelope and only
+    /// says that a turn must not stop yet. Nothing else produces it.
     pub const fn exit_code(self) -> u8 {
         match self {
             ErrorCode::Usage => 2,

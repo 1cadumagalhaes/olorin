@@ -439,7 +439,39 @@ bound to their resolved scope (`usage` / exit 2 on mismatch).
 | `internal` | 8 | a bug or an unexpected invariant violation |
 
 `src/error.rs::ErrorCode::exit_code` defines exactly these mappings; the binary
-produces no other exit codes.
+produces no other exit codes except exit **10** from `olor gate`, described
+below.
+
+### The pre-stop gate and exit 10
+
+`olor gate --path PATH [--explain]` is a read verb that answers a decision
+instead of a report: `result.gate` carries `can_stop`, `runnable`, `blocked`,
+`reason`, and (with `--explain`) `explanation`.
+
+* `runnable` holds every open stage whose derived state is `eligible`,
+  `submitted` (awaiting review), or `stale` (an expired claim to recover).
+* `blocked` holds every other open stage: `deferred`, `externally_blocked`,
+  `blocked_by_dependencies`, and `claimed` (a live lease). Both lists use the
+  same shape: `stage_id`, `task_id`, `title`, `required`, `state`, `assignee`,
+  `holder`, `claim_age_ms`.
+* `can_stop` is true exactly when every open stage is `deferred` with an
+  `until_ms`, `externally_blocked` with a recorded `unblock_action`,
+  `blocked_by_dependencies` of such a stage, or `accepted`. A deferred stage and
+  an externally blocked stage are therefore classed only when they say how they
+  come back: a deferral without a deadline, an external block without an
+  unblock action (including every pre-v6 blocked attempt), and a live claim are
+  not classed and hold the gate until the stage is resumed, re-submitted, or
+  released.
+* `blocked_by_dependencies` never holds the gate by itself: a dependency chain
+  ends in an open stage, and any open stage that is not classed already refuses
+  on its own. A chain ending in a superseded predecessor can never become
+  runnable, so it does not hold the gate forever.
+* Exit 0 when `can_stop`, exit **10** when it is false. Exit 10 is additive to
+  the table above, is not an `error.code`, and keeps the success envelope
+  (`ok: true`).
+* A missing database file, a path outside Git, and an unregistered or ambiguous
+  repository all answer `can_stop: true`, exit 0: the gate speaks only for
+  registered work. It never creates, migrates or writes storage.
 
 ### `details.reason` reference
 

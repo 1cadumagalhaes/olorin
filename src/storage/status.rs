@@ -10,8 +10,8 @@ use crate::error::OlorError;
 use crate::execution::evaluate_task_eligibility;
 use crate::ids::{RepositoryId, WorkItemId, WorktreeId};
 use crate::models::{
-    ActiveTaskSummary, RepositoryWorkflowSummary, StageExecutionState, StatusStageItem,
-    StatusWorkflowFilter, TaskRecord, TaskStatus, WorkflowStageCounts,
+    ActiveTaskSummary, GateStage, GateStageRecord, RepositoryWorkflowSummary, StageExecutionState,
+    StatusStageItem, StatusWorkflowFilter, TaskRecord, TaskStatus, WorkflowStageCounts,
 };
 use crate::time::Timestamp;
 
@@ -54,39 +54,13 @@ impl Database {
         now: Timestamp,
     ) -> Result<RepositoryWorkflowSummary, OlorError> {
         self.read_snapshot(|database| {
-            let bound_work_item_id = match worktree_id {
-                Some(worktree_id) => query_optional_id(
-                    &database.conn,
-                    &database.db_path,
-                    SQL_BOUND_WORK_ITEM,
-                    worktree_id.to_blob().to_vec(),
-                    "worktree_work_item_bindings",
-                    "work_item_id",
-                    codec::work_item_id,
-                )?,
-                None => None,
-            };
-
-            let mut relevant_work_items = query_ids(
+            let (bound_work_item_id, relevant_work_items) = relevant_work_items(
                 &database.conn,
                 &database.db_path,
-                SQL_REPOSITORY_WORK_ITEMS,
-                repository_id.to_blob().to_vec(),
-                "work_item_repositories",
-                "work_item_id",
-                codec::work_item_id,
+                repository_id,
+                worktree_id,
+                filter,
             )?;
-            if let Some(work_item_id) = bound_work_item_id {
-                relevant_work_items.insert(work_item_id);
-            }
-            if let Some(work_id) = filter.work_item_id {
-                if relevant_work_items.contains(&work_id) {
-                    relevant_work_items.clear();
-                    relevant_work_items.insert(work_id);
-                } else {
-                    relevant_work_items.clear();
-                }
-            }
 
             let unresolved_findings: i64 = database
                 .conn
@@ -303,6 +277,151 @@ impl Database {
             })
         })
     }
+
+    /// Every open stage of the tasks relevant to `repository_id`, without
+    /// paging.
+    ///
+    /// `status` truncates `active_tasks` to one page because it is a report; the
+    /// gate cannot, because a decision taken on a partial page would let a turn
+    /// stop while runnable work waits just past the page boundary. The stages
+    /// are returned in task creation order, then definition order, so the
+    /// decision is deterministic.
+    pub fn repository_gate_stages(
+        &self,
+        repository_id: RepositoryId,
+        worktree_id: Option<WorktreeId>,
+        now: Timestamp,
+    ) -> Result<Vec<GateStageRecord>, OlorError> {
+        self.read_snapshot(|database| {
+            let (_, relevant_work_items) = relevant_work_items(
+                &database.conn,
+                &database.db_path,
+                repository_id,
+                worktree_id,
+                &StatusWorkflowFilter::default(),
+            )?;
+            let mut tasks =
+                load_open_tasks(&database.conn, &database.db_path, &relevant_work_items)?;
+            tasks.sort_by_key(|task| (task.created_at_ms, task.id));
+
+            let mut records = Vec::new();
+            for task_batch in tasks.chunks(super::MAX_PAGE_LIMIT as usize) {
+                let batch = super::task::load_task_summary_data(
+                    &database.conn,
+                    &database.db_path,
+                    task_batch,
+                    now,
+                )?;
+                for task in task_batch.iter().cloned() {
+                    let stages = batch.stages.get(&task.id).cloned().unwrap_or_default();
+                    let dependencies = batch
+                        .dependencies
+                        .get(&task.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let assignments = batch.assignments.get(&task.id).cloned().unwrap_or_default();
+                    let supersessions = batch
+                        .supersessions
+                        .get(&task.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let open_claims = batch.open_claims.get(&task.id).cloned().unwrap_or_default();
+                    let attempts = batch.attempts.get(&task.id).cloned().unwrap_or_default();
+                    let task_deferral = batch.task_deferrals.get(&task.id).cloned();
+                    let stage_deferrals = batch
+                        .stage_deferrals
+                        .get(&task.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let (_, stage_states) = evaluate_task_eligibility(
+                        &TaskStatus::Open,
+                        &stages,
+                        &dependencies,
+                        &assignments,
+                        &supersessions,
+                        &open_claims,
+                        &attempts,
+                        task_deferral.as_ref(),
+                        &stage_deferrals,
+                        now,
+                    );
+
+                    for (stage, state) in stages.iter().zip(stage_states) {
+                        if matches!(
+                            state.state,
+                            StageExecutionState::Accepted
+                                | StageExecutionState::Superseded
+                                | StageExecutionState::TaskClosed
+                        ) {
+                            continue;
+                        }
+                        let open_claim = open_claims.get(&stage.id);
+                        records.push(GateStageRecord {
+                            stage: GateStage {
+                                stage_id: stage.id,
+                                task_id: task.id,
+                                title: stage.title.clone(),
+                                required: stage.required,
+                                state: state.state,
+                                assignee: state.assignee,
+                                holder: open_claim.map(|claim| claim.holder.actor.clone()),
+                                claim_age_ms: open_claim.map(|claim| {
+                                    now.unix_millis()
+                                        .saturating_sub(claim.acquired_at_ms.unix_millis())
+                                }),
+                            },
+                            deferred_until_ms: state.deferral.as_ref().and_then(|d| d.until_ms),
+                            unblock_action: state
+                                .latest_attempt
+                                .as_ref()
+                                .and_then(|attempt| attempt.blocker.as_ref())
+                                .map(|blocker| blocker.unblock_action.clone()),
+                        });
+                    }
+                }
+            }
+            Ok(records)
+        })
+    }
+}
+
+/// Resolve which work items the repository summary and the gate both speak for.
+fn relevant_work_items(
+    conn: &Connection,
+    db_path: &Path,
+    repository_id: RepositoryId,
+    worktree_id: Option<WorktreeId>,
+    filter: &StatusWorkflowFilter,
+) -> Result<(Option<WorkItemId>, BTreeSet<WorkItemId>), OlorError> {
+    let bound_work_item_id = match worktree_id {
+        Some(worktree_id) => query_optional_id(
+            conn,
+            db_path,
+            SQL_BOUND_WORK_ITEM,
+            worktree_id.to_blob().to_vec(),
+            "worktree_work_item_bindings",
+            "work_item_id",
+            codec::work_item_id,
+        )?,
+        None => None,
+    };
+
+    let mut relevant = query_ids(
+        conn,
+        db_path,
+        SQL_REPOSITORY_WORK_ITEMS,
+        repository_id.to_blob().to_vec(),
+        "work_item_repositories",
+        "work_item_id",
+        codec::work_item_id,
+    )?;
+    if let Some(work_item_id) = bound_work_item_id {
+        relevant.insert(work_item_id);
+    }
+    if let Some(work_id) = filter.work_item_id {
+        relevant.retain(|id| *id == work_id);
+    }
+    Ok((bound_work_item_id, relevant))
 }
 
 fn count_open_tasks(

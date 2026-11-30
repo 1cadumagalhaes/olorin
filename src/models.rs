@@ -1285,6 +1285,24 @@ pub enum StageExecutionState {
     ExternallyBlocked,
 }
 
+impl StageExecutionState {
+    /// Stable wire spelling of the state, identical to its JSON form.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BlockedByDependencies => "blocked_by_dependencies",
+            Self::Eligible => "eligible",
+            Self::Claimed => "claimed",
+            Self::Stale => "stale",
+            Self::Submitted => "submitted",
+            Self::Accepted => "accepted",
+            Self::Superseded => "superseded",
+            Self::TaskClosed => "task_closed",
+            Self::Deferred => "deferred",
+            Self::ExternallyBlocked => "externally_blocked",
+        }
+    }
+}
+
 /// Per-stage execution summary embedded in `TaskDetail`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageExecutionSummary {
@@ -2107,6 +2125,49 @@ pub struct StatusStageItem {
 pub struct StatusWorkflowFilter {
     pub work_item_id: Option<WorkItemId>,
     pub owner: Option<String>,
+}
+
+/// One open stage as the `gate` decision reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateStage {
+    pub stage_id: StageId,
+    pub task_id: TaskId,
+    pub title: String,
+    pub required: bool,
+    pub state: StageExecutionState,
+    pub assignee: Option<String>,
+    pub holder: Option<String>,
+    pub claim_age_ms: Option<i64>,
+}
+
+/// One open stage plus the two facts the decision needs but the wire shape
+/// does not carry: how long a deferral lasts and what would unblock it.
+///
+/// Absent values are meaningful: a deferral without `until_ms` never comes back
+/// on its own, and a blocked attempt without an `unblock_action` names no way
+/// out, so neither satisfies the gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateStageRecord {
+    pub stage: GateStage,
+    pub deferred_until_ms: Option<Timestamp>,
+    pub unblock_action: Option<String>,
+}
+
+/// The answer `olor gate` gives: may this turn stop, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateDecision {
+    pub can_stop: bool,
+    /// Stages this turn may work now: `eligible`, `submitted` awaiting review,
+    /// or `stale` (a claim whose lease expired).
+    pub runnable: Vec<GateStage>,
+    /// Every other open stage, including one that is not runnable itself but
+    /// still holds the gate: a live claim, a deferral without a deadline, or an
+    /// external block without an unblock action.
+    pub blocked: Vec<GateStage>,
+    pub reason: String,
+    /// Human summary, present only with `--explain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
 }
 
 #[cfg(test)]
