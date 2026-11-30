@@ -868,7 +868,7 @@ fn a_stage_with_incident_edges_survives_until_the_edge_is_removed() {
 // The assembled binary
 // ---------------------------------------------------------------------------
 
-const ISOLATED_ENV: [&str; 9] = [
+const ISOLATED_ENV: [&str; 12] = [
     "XDG_STATE_HOME",
     "HOME",
     "GIT_DIR",
@@ -878,6 +878,9 @@ const ISOLATED_ENV: [&str; 9] = [
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CEILING_DIRECTORIES",
+    "OLOR_ACTOR",
+    "OLOR_SESSION",
+    "OLOR_HARNESS",
 ];
 
 #[derive(Debug)]
@@ -936,6 +939,9 @@ fn run_isolated(state: &Path, home: &Path, args: &[&str]) -> Run {
     }
     command.env("XDG_STATE_HOME", state);
     command.env("HOME", home);
+    command.env("OLOR_ACTOR", "test-agent");
+    command.env("OLOR_SESSION", "test-session");
+    command.env("OLOR_HARNESS", "test-harness");
     let output = command.output().expect("spawn the olor binary");
     assert!(
         output.stderr.is_empty(),

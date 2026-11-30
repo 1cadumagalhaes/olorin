@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use olorin::storage::SCHEMA_VERSION;
 
 /// Variables the child process must never inherit from the test session.
-const ISOLATED_ENV: [&str; 11] = [
+const ISOLATED_ENV: [&str; 14] = [
     "XDG_STATE_HOME",
     "HOME",
     "LOCALAPPDATA",
@@ -37,6 +37,9 @@ const ISOLATED_ENV: [&str; 11] = [
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CEILING_DIRECTORIES",
+    "OLOR_ACTOR",
+    "OLOR_SESSION",
+    "OLOR_HARNESS",
 ];
 
 static SANDBOX_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -102,6 +105,9 @@ impl Sandbox {
         command.env("HOME", self.home_dir());
         command.env("LOCALAPPDATA", self.state_dir());
         command.env("APPDATA", self.home_dir());
+        command.env("OLOR_ACTOR", "test-agent");
+        command.env("OLOR_SESSION", "test-session");
+        command.env("OLOR_HARNESS", "test-harness");
         for (key, value) in env {
             match value {
                 Some(value) => {
@@ -312,6 +318,7 @@ fn status_reports_the_current_schema_with_real_counts() {
                 "submitted": 0,
                 "blocked_by_dependencies": 0,
                 "externally_blocked": 0,
+                "externally_blocked_unclassified": 0,
                 "deferred": 0,
                 "accepted": 0
             },
@@ -1098,6 +1105,7 @@ fn work_create_list_and_show_use_the_frozen_envelope() {
                     "submitted": 0,
                     "blocked_by_dependencies": 0,
                     "externally_blocked": 0,
+                    "externally_blocked_unclassified": 0,
                     "deferred": 0,
                     "accepted": 0
                 },

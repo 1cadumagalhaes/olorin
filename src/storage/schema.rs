@@ -88,8 +88,8 @@ pub(crate) const V4_TABLES: [&str; 19] = [
     "worktree_work_item_bindings",
 ];
 
-/// Every table this binary owns, in creation order.
-pub(crate) const OWNED_TABLES: [&str; 21] = [
+/// Every table of v1 + v2 + v3 + v4 + v5, in creation order.
+pub(crate) const V5_TABLES: [&str; 21] = [
     "repositories",
     "repository_remotes",
     "worktrees",
@@ -111,6 +111,34 @@ pub(crate) const OWNED_TABLES: [&str; 21] = [
     "worktree_work_item_bindings",
     "stage_deferrals",
     "task_deferrals",
+];
+
+/// Every table and index this binary owns, in creation order.
+pub(crate) const OWNED_TABLES: [&str; 24] = [
+    "repositories",
+    "repository_remotes",
+    "worktrees",
+    "idempotency_keys",
+    "work_items",
+    "work_item_repositories",
+    "tasks",
+    "task_editors",
+    "stages",
+    "stage_dependencies",
+    "task_closures",
+    "stage_assignments",
+    "stage_supersessions",
+    "attempts",
+    "claims",
+    "findings",
+    "evidence",
+    "external_refs",
+    "worktree_work_item_bindings",
+    "stage_deferrals",
+    "task_deferrals",
+    "attempt_blockers",
+    "attempt_evidence_waivers",
+    "evidence_artifacts",
 ];
 
 /// Every v2 object name (tables and indexes) that a v1 database must not use.
@@ -690,6 +718,52 @@ CREATE TABLE task_deferrals (
 ) STRICT;
 "#;
 
+pub(crate) const V6_OBJECT_NAMES: [&str; 4] = [
+    "attempt_blockers",
+    "attempt_evidence_waivers",
+    "evidence_artifacts",
+    "evidence_artifacts_sha256",
+];
+
+/// Schema v6 adds typed blocker and evidence metadata side tables.
+pub(crate) const V6_DDL: &str = r#"
+CREATE TABLE attempt_blockers (
+    attempt_id BLOB NOT NULL PRIMARY KEY
+        CHECK (typeof(attempt_id)='blob' AND length(attempt_id)=16)
+        REFERENCES attempts(id) ON DELETE RESTRICT,
+    class TEXT NOT NULL CHECK (class = 'external'),
+    unblock_action TEXT NOT NULL CHECK (length(unblock_action) > 0),
+    recorded_at_ms INTEGER NOT NULL,
+    recorded_by_actor TEXT NOT NULL CHECK (length(recorded_by_actor) > 0),
+    recorded_by_session TEXT,
+    recorded_by_harness TEXT
+) STRICT;
+
+CREATE TABLE attempt_evidence_waivers (
+    attempt_id BLOB NOT NULL PRIMARY KEY
+        CHECK (typeof(attempt_id)='blob' AND length(attempt_id)=16)
+        REFERENCES attempts(id) ON DELETE RESTRICT,
+    reason TEXT NOT NULL CHECK (length(reason) > 0),
+    waived_at_ms INTEGER NOT NULL,
+    waived_by_actor TEXT NOT NULL CHECK (length(waived_by_actor) > 0),
+    waived_by_session TEXT,
+    waived_by_harness TEXT
+) STRICT;
+
+CREATE TABLE evidence_artifacts (
+    evidence_id BLOB NOT NULL PRIMARY KEY
+        CHECK (typeof(evidence_id)='blob' AND length(evidence_id)=16)
+        REFERENCES evidence(id) ON DELETE RESTRICT,
+    uri TEXT NOT NULL CHECK (length(uri) > 0),
+    sha256 TEXT NOT NULL
+        CHECK (length(sha256)=64 AND sha256=lower(sha256) AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    media_type TEXT CHECK (media_type IS NULL OR length(media_type) > 0),
+    recorded_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX evidence_artifacts_sha256 ON evidence_artifacts (sha256);
+"#;
+
 /// Read `PRAGMA user_version`; `0` means no schema has ever been applied.
 pub(crate) fn user_version(conn: &Connection, db_path: &Path) -> Result<i64, OlorError> {
     conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -746,6 +820,8 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<i64
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
+            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
         1 => {
             ensure_tables_present(&tx, db_path, &V1_TABLES)?;
@@ -757,6 +833,8 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<i64
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
+            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
         2 => {
             ensure_tables_present(&tx, db_path, &V2_TABLES)?;
@@ -766,6 +844,8 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<i64
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
+            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
         3 => {
             ensure_tables_present(&tx, db_path, &V3_TABLES)?;
@@ -773,11 +853,20 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<i64
             refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
+            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
         4 => {
             ensure_tables_present(&tx, db_path, &V4_TABLES)?;
             refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
+            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
+        }
+        5 => {
+            ensure_tables_present(&tx, db_path, &V5_TABLES)?;
+            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
         other => return Err(unsupported_version(db_path, other)),
     }
@@ -1102,6 +1191,47 @@ mod tests {
                 .iter()
                 .all(|name| tables.iter().any(|t| t == name)
                     || index_names(&conn).iter().any(|i| i == name))
+        );
+    }
+
+    #[test]
+    fn v6_ddl_is_additive_and_creates_three_tables() {
+        let conn = in_memory();
+        for ddl in [V1_DDL, V2_DDL, V3_DDL, V4_DDL, V5_DDL, V6_DDL] {
+            apply_ddl(&conn, Path::new(":memory:"), ddl, "apply schema").expect("schema applies");
+        }
+        assert_eq!(V5_TABLES.len(), 21);
+        assert_eq!(OWNED_TABLES.len(), 24);
+        assert!(!V6_DDL.to_ascii_uppercase().contains("ALTER TABLE"));
+        let tables = table_names(&conn);
+        for table in [
+            "attempt_blockers",
+            "attempt_evidence_waivers",
+            "evidence_artifacts",
+        ] {
+            assert!(tables.iter().any(|name| name == table), "missing {table}");
+        }
+        assert!(
+            index_names(&conn)
+                .iter()
+                .any(|name| name == "evidence_artifacts_sha256")
+        );
+        assert_eq!(V6_OBJECT_NAMES.len(), 4);
+    }
+
+    #[test]
+    fn attempt_blockers_rejects_a_non_external_class_at_the_storage_layer() {
+        let conn = in_memory();
+        for ddl in [V1_DDL, V2_DDL, V3_DDL, V4_DDL, V5_DDL, V6_DDL] {
+            apply_ddl(&conn, Path::new(":memory:"), ddl, "apply schema").expect("schema applies");
+        }
+        let result = conn.execute(
+            "INSERT INTO attempt_blockers (attempt_id, class, unblock_action, recorded_at_ms, recorded_by_actor) VALUES (?1, 'deprioritized', 'resume later', 1, 'actor')",
+            rusqlite::params![vec![1_u8; 16]],
+        );
+        assert!(
+            result.is_err(),
+            "non-external class must violate the table CHECK"
         );
     }
 

@@ -380,6 +380,57 @@ pub fn validate_evidence_kind(kind: &str) -> Result<String, OlorError> {
     Ok(kind.to_owned())
 }
 
+/// Validated artifact URI, digest, and media type.
+pub type ValidatedEvidenceArtifact = (Option<String>, Option<String>, Option<String>);
+
+/// Validate artifact evidence and its tier-kind pairing.
+pub fn validate_evidence_artifact(
+    kind: &str,
+    uri: Option<&str>,
+    sha256: Option<&str>,
+    media_type: Option<&str>,
+) -> Result<ValidatedEvidenceArtifact, OlorError> {
+    if uri.is_some() != sha256.is_some() {
+        return Err(
+            OlorError::usage("--artifact and --sha256 must be provided together").with_detail(
+                "field",
+                serde_json::json!(if uri.is_none() { "artifact" } else { "sha256" }),
+            ),
+        );
+    }
+    let tier = matches!(kind, "frame" | "measurement" | "artifact");
+    if tier && uri.is_none() {
+        return Err(
+            OlorError::usage("this evidence kind requires --artifact and --sha256")
+                .with_detail("field", serde_json::json!("artifact")),
+        );
+    }
+    if !tier && uri.is_some() {
+        return Err(OlorError::usage(
+            "--artifact is only valid for frame, measurement, or artifact evidence",
+        )
+        .with_detail("field", serde_json::json!("kind")));
+    }
+    let uri = uri
+        .map(|value| validate_reference("artifact", value))
+        .transpose()?;
+    let digest = sha256
+        .map(|value| {
+            if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(OlorError::usage(
+                    "sha256 must contain exactly 64 hexadecimal characters",
+                )
+                .with_detail("field", serde_json::json!("sha256")));
+            }
+            Ok(value.to_ascii_lowercase())
+        })
+        .transpose()?;
+    let media = media_type
+        .map(|v| validate_reference("media_type", v))
+        .transpose()?;
+    Ok((uri, digest, media))
+}
+
 /// Validate an external reference system token (1–64 bytes, ASCII alphanumeric + `-`, `_`, `.`).
 pub fn validate_external_system(system: &str) -> Result<String, OlorError> {
     validate_token("system", system, MAX_EXTERNAL_SYSTEM_BYTES, false)?;
@@ -1029,6 +1080,10 @@ pub enum AttemptSubmission {
     Blocked {
         reason: String,
         submitted_at_ms: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocker: Option<BlockerClass>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unblock_action: Option<String>,
     },
 }
 
@@ -1082,6 +1137,34 @@ pub struct StageDefinitionSnapshot {
     pub required: bool,
 }
 
+/// Classification used when parking a submitted attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockerClass {
+    External,
+    Deprioritized,
+    Failed,
+}
+
+impl BlockerClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Deprioritized => "deprioritized",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Persisted external blocker metadata, injected by the batch attempt loader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockerRecord {
+    pub class: BlockerClass,
+    pub unblock_action: String,
+    pub recorded_at: Timestamp,
+    pub recorded_by: ActorMetadata,
+}
+
 /// One immutable execution attempt of a stage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
@@ -1097,6 +1180,10 @@ pub struct AttemptRecord {
     pub state: AttemptLifecycle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<BlockerRecord>,
+    #[serde(default)]
+    pub evidence_waived: bool,
 }
 
 impl AttemptRecord {
@@ -1375,8 +1462,11 @@ pub struct SubmitAttemptRequest {
     pub generation: Generation,
     pub outcome: SubmitOutcomeKind,
     pub reason: Option<String>,
+    pub blocker_class: Option<BlockerClass>,
+    pub unblock_action: Option<String>,
     pub self_accept: bool,
     pub complete_task: bool,
+    pub no_evidence: bool,
 }
 
 /// Outcome of `olor stage submit`.
@@ -1591,6 +1681,13 @@ pub enum EvidenceTarget {
 
 /// One lightweight evidence record attached to an attempt or finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceArtifact {
+    pub uri: String,
+    pub sha256: String,
+    pub media_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceRecord {
     pub id: EvidenceId,
     pub target: EvidenceTarget,
@@ -1601,6 +1698,10 @@ pub struct EvidenceRecord {
     pub source: Option<String>,
     pub created_at_ms: Timestamp,
     pub created_by: ActorMetadata,
+    #[serde(default)]
+    pub artifact: Option<EvidenceArtifact>,
+    #[serde(default)]
+    pub late: bool,
 }
 
 /// Request for `olor evidence add`.
@@ -1614,12 +1715,17 @@ pub struct AddEvidenceRequest {
     pub inline_text: Option<String>,
     pub description: Option<String>,
     pub source: Option<String>,
+    pub artifact: Option<String>,
+    pub sha256: Option<String>,
+    pub media_type: Option<String>,
 }
 
 /// Outcome of `olor evidence add`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddEvidenceOutcome {
     pub evidence: EvidenceRecord,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_actions: Vec<crate::error::NextAction>,
     #[serde(skip)]
     pub replayed: bool,
 }
@@ -1734,6 +1840,7 @@ pub struct UnbindWorktreeOutcome {
 pub struct WorkflowStageCounts {
     pub eligible: i64,
     pub externally_blocked: i64,
+    pub externally_blocked_unclassified: i64,
     pub deferred: i64,
     pub accepted: i64,
     pub claimed: i64,
@@ -1898,6 +2005,12 @@ pub struct EvidenceItemSpec {
     pub kind: String,
     #[serde(default, alias = "ref")]
     pub reference: Option<String>,
+    #[serde(default)]
+    pub artifact: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub media_type: Option<String>,
     #[serde(default, alias = "inline")]
     pub inline_text: Option<String>,
     #[serde(default)]
@@ -1980,7 +2093,15 @@ pub struct StatusStageItem {
     pub assignee: Option<String>,
     pub effective_approver: String,
     pub blocker_reason: Option<String>,
+    pub blocker_class: Option<String>,
+    pub unblock_action: Option<String>,
     pub deferral: Option<DeferralRecord>,
+    #[serde(default)]
+    pub holder: Option<String>,
+    #[serde(default)]
+    pub claim_age_ms: Option<i64>,
+    #[serde(default)]
+    pub claim_expires_at_ms: Option<Timestamp>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusWorkflowFilter {

@@ -135,7 +135,8 @@ write attempt is `invalid_transition` / exit 5 with
 
 A stage has no mutable `state` column. Its state is **derived** at read time
 from its own rows plus the task status. `src/execution.rs::evaluate_stage_state`
-applies these rules in order, and the first match wins:
+applies these rules in order, and the first match wins. `status` also exposes
+the holder and age of an open claim, including claims whose lease has expired:
 
 | # | Condition | State (JSON) | `eligible` |
 |---|---|---|---|
@@ -172,9 +173,12 @@ The order carries meaning:
     accepted blocks, regardless of the predecessor's `required` flag. `required`
     governs `task complete`, never eligibility.
   * `externally_blocked` (rule 8): a claim holder submitted the latest attempt
-    with `--outcome blocked`. Unlike `failed` or `rejected` (which leave the
-    stage `eligible` immediately), `blocked` keeps the stage non-eligible until
-    an actor explicitly claims it with `--resume-blocked`.
+    with `--outcome blocked --blocker-class external --unblock-action TEXT`.
+    `deprioritized` must use `stage defer` with a deadline; `failed` must use
+    `--outcome failed`. External blocker action/class are reported by stage
+    reads and claim refusal. Legacy v5 blocked attempts remain unclassified and
+    have no action. `blocked` remains non-eligible until explicitly claimed with
+    `--resume-blocked` after the named action clears.
 * **Why `deferred` still blocks `task complete` if `required`.** `task complete`
   (and `--complete-task`) checks every non-superseded stage with
   `required = true` and requires each one to hold an `accepted` attempt
@@ -284,7 +288,7 @@ A `submitted` attempt carries an execution outcome:
 |---|---|---|
 | `succeeded` | no | `review.state = "pending_review"` |
 | `failed` | yes | none — the stage becomes eligible again |
-| `blocked` | yes | none — the stage becomes `externally_blocked` until claimed with `--resume-blocked` (or superseded) |
+| `blocked` | yes, plus `--blocker-class external` and distinct `--unblock-action TEXT` | none — stores the action in `attempt_blockers`; the stage becomes `externally_blocked` until claimed with `--resume-blocked` after it clears |
 
 Only `succeeded` is reviewable, so `failed + accepted` is unrepresentable. The
 review is a nested one-way state:
@@ -386,7 +390,13 @@ may point at the records that produced the finding. `olor status` counts only
 `open` findings of the resolved repository, regardless of any task's state.
 
 **Evidence** attaches to exactly one target (`--attempt` or `--finding`) and
-needs `--kind` plus at least one of `--ref` / `--inline`. **External references**
+needs `--kind` plus one of `--ref`, `--inline`, or `--artifact`. The kinds
+`frame`, `measurement`, and `artifact` require `--artifact URI --sha256 HEX`;
+other kinds reject that pair. A successful stage submission requires evidence,
+unless `--no-evidence --reason` records a waiver. Attempt evidence can be added
+after task closure and is marked `late`; defects discovered after closure
+belong on a finding. Artifact metadata is stored separately with its digest.
+**External references**
 attach to exactly one of `--work` / `--task` / `--stage` / `--attempt` /
 `--finding` and need `--system` plus at least one of `--external-id` / `--url`.
 Both are append-only: there is no update or delete verb, and neither carries a
@@ -451,11 +461,15 @@ produces no other exit codes.
 | `stage_has_active_attempt` | 5 | editing or superseding a stage with an open claim |
 | `stage_has_attempts` | 5 | `stage remove` on a stage that already has attempt history |
 | `dependencies_unmet` | 5 | claiming a stage whose predecessors are not accepted |
+| `evidence_required` | 5 | `stage submit --outcome succeeded` without evidence; add evidence or record a waiver |
 | `stage_externally_blocked` | 5 | `stage claim` without `--resume-blocked` when the latest attempt has `outcome = blocked` |
 | `stage_deferred` | 5 | `stage claim` without `--resume-deferred` while the stage has an active deferral |
 | `task_deferred` | 5 | `stage claim` while the parent task has an active deferral |
 | `task_has_open_claims` | 5 | `task defer` while any stage of the task has an open claim |
 | `defer_until_in_past` | 5 | `task defer` or `stage defer` with `--until` at or before `now` |
+| `blocker_class_deprioritized`, `blocker_class_failed` | 2 | `stage submit` class should instead use `stage defer` or `--outcome failed` |
+| missing `blocker_class`, `unblock_action` | 2 | `stage submit --outcome blocked` requires explicit classification and action |
+| missing `until` | 2 | `stage defer` requires `--until` or `--snooze-ms` |
 | `dependency_cycle` | 5 | `stage depends add` or `stage graph apply` that would close a cycle (includes `details.cycle`) |
 | `claim_stale` | 5 | `stage renew` or `stage submit` on an expired lease |
 | `claim_not_stale` | 5 | `stage recover` on a live lease |

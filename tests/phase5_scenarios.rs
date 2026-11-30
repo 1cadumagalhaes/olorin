@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 
 /// Environment variables that could leak the developer's real state, `HOME` or
 /// Git repository into a child process.
-const ISOLATED_ENV: [&str; 9] = [
+const ISOLATED_ENV: [&str; 12] = [
     "XDG_STATE_HOME",
     "HOME",
     "GIT_DIR",
@@ -50,6 +50,9 @@ const ISOLATED_ENV: [&str; 9] = [
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CEILING_DIRECTORIES",
+    "OLOR_ACTOR",
+    "OLOR_SESSION",
+    "OLOR_HARNESS",
 ];
 
 /// Lease used when a test deliberately lets a claim expire. The sleep beside it
@@ -113,6 +116,9 @@ impl Sandbox {
         }
         command.env("XDG_STATE_HOME", self.state_dir());
         command.env("HOME", self.root.join("home"));
+        command.env("OLOR_ACTOR", "test-agent");
+        command.env("OLOR_SESSION", "test-session");
+        command.env("OLOR_HARNESS", "test-harness");
         command.arg("--db-path").arg(db);
         command
             .stdin(Stdio::null())
@@ -125,7 +131,16 @@ impl Sandbox {
         self.run_on(&self.db_path(), args)
     }
 
-    fn run_on(&self, db: &Path, args: Vec<String>) -> Run {
+    fn run_on(&self, db: &Path, mut args: Vec<String>) -> Run {
+        if args.starts_with(&["stage".into(), "submit".into()])
+            && args.iter().any(|arg| arg == "succeeded")
+            && !args.iter().any(|arg| arg == "--no-evidence")
+        {
+            args.push("--no-evidence".into());
+            if !args.iter().any(|arg| arg == "--reason") {
+                args.extend(["--reason".into(), "legacy scenario has no artifact".into()]);
+            }
+        }
         let label = args.join(" ");
         Run::new(
             self.command(db, &args)

@@ -37,12 +37,23 @@ impl Sandbox {
     fn run(&self, args: &[&str]) -> Run {
         let mut command = Command::new(env!("CARGO_BIN_EXE_olor"));
         command.args(args);
-        for key in ["XDG_STATE_HOME", "HOME", "LOCALAPPDATA", "APPDATA"] {
+        for key in [
+            "XDG_STATE_HOME",
+            "HOME",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "OLOR_ACTOR",
+            "OLOR_SESSION",
+            "OLOR_HARNESS",
+        ] {
             command.env_remove(key);
         }
         command
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env("HOME", self.0.join("home"))
+            .env("OLOR_ACTOR", "test-agent")
+            .env("OLOR_SESSION", "test-session")
+            .env("OLOR_HARNESS", "test-harness")
             .env("OLOR_TELEMETRY", "0");
         let output = command.output().expect("run compiled olor binary");
         assert!(
@@ -125,7 +136,7 @@ fn v4_read_refusal_and_first_write_migrate_atomically_without_changing_receipts(
         .expect("count historical receipts");
     let conn = Connection::open(&db_path).expect("open fixture");
     conn.execute_batch(
-        "DROP TABLE stage_deferrals; DROP TABLE task_deferrals; PRAGMA user_version = 4;",
+        "DROP TABLE attempt_blockers; DROP TABLE attempt_evidence_waivers; DROP TABLE evidence_artifacts; DROP TABLE stage_deferrals; DROP TABLE task_deferrals; PRAGMA user_version = 4;",
     )
     .expect("make a schema-v4 fixture");
     drop(conn);
@@ -143,7 +154,7 @@ fn v4_read_refusal_and_first_write_migrate_atomically_without_changing_receipts(
 
     let write = create_work(&sandbox, "v02-work-after", "First v5 write");
     assert_eq!(write.code, 0, "{}", write.json);
-    assert_eq!(user_version(&db_path), 5, "first write reaches schema v5");
+    assert_eq!(user_version(&db_path), 6, "first write reaches schema v6");
     assert_eq!(receipt(&db_path, "v02-work-before"), historical_receipt);
     assert_eq!(receipt(&db_path, "v02-work-second"), second_receipt);
     let conn = Connection::open(&db_path).expect("inspect migrated rows");
@@ -212,7 +223,7 @@ fn stage_deferral_is_derived_on_reads_and_resume_is_idempotent() {
             actor: actor.clone(),
             stage_id: stage.id,
             reason: "waiting for input".into(),
-            until_ms: None,
+            until_ms: Some(olorin::time::Timestamp::from_unix_millis(9_999_999_999_999)),
             snooze_ms: None,
             expected_stage_version: stage.version,
             claim_id: None,
@@ -235,7 +246,7 @@ fn stage_deferral_is_derived_on_reads_and_resume_is_idempotent() {
             actor: actor.clone(),
             stage_id: stage.id,
             reason: "waiting for input".into(),
-            until_ms: None,
+            until_ms: Some(olorin::time::Timestamp::from_unix_millis(9_999_999_999_999)),
             snooze_ms: None,
             expected_stage_version: version,
             claim_id: None,
@@ -313,14 +324,14 @@ fn stage_deferral_is_derived_on_reads_and_resume_is_idempotent() {
 }
 
 #[test]
-fn v4_to_v5_migration_rolls_back_partial_tables_and_retries_cleanly() {
+fn v4_to_v6_migration_rolls_back_partial_tables_and_retries_cleanly() {
     let sandbox = Sandbox::new();
     let created = create_work(&sandbox, "rollback-seed", "Seed");
     assert_eq!(created.code, 0, "{}", created.json);
     let db_path = sandbox.db();
     let conn = Connection::open(&db_path).expect("open fixture");
     conn.execute_batch(
-        "DROP TABLE stage_deferrals; DROP TABLE task_deferrals; \
+        "DROP TABLE attempt_blockers; DROP TABLE attempt_evidence_waivers; DROP TABLE evidence_artifacts; DROP TABLE stage_deferrals; DROP TABLE task_deferrals; \
          CREATE VIEW task_deferrals AS SELECT 1 AS collision; PRAGMA user_version = 4;",
     )
     .expect("install a late migration obstacle");
@@ -345,7 +356,7 @@ fn v4_to_v5_migration_rolls_back_partial_tables_and_retries_cleanly() {
 
     let retried = create_work(&sandbox, "rollback-retry", "Migration retry");
     assert_eq!(retried.code, 0, "{}", retried.json);
-    assert_eq!(user_version(&db_path), 5, "migration retry succeeds");
+    assert_eq!(user_version(&db_path), 6, "migration retry succeeds");
 }
 
 #[test]

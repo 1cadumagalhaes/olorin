@@ -276,9 +276,12 @@ fn registered_repository_reports_only_its_open_tasks_findings_and_bindings() {
         claim_id: submission_claim.claim.id,
         generation: submission_claim.claim.generation,
         outcome: SubmitOutcomeKind::Succeeded,
-        reason: None,
+        reason: Some("docs only".into()),
+        blocker_class: None,
+        unblock_action: None,
         self_accept: false,
         complete_task: false,
+        no_evidence: true,
     })
     .expect("submit for review");
 
@@ -310,9 +313,12 @@ fn registered_repository_reports_only_its_open_tasks_findings_and_bindings() {
             claim_id: accepted_claim.claim.id,
             generation: accepted_claim.claim.generation,
             outcome: SubmitOutcomeKind::Succeeded,
-            reason: None,
+            reason: Some("docs only".into()),
+            blocker_class: None,
+            unblock_action: None,
             self_accept: false,
             complete_task: false,
+            no_evidence: true,
         })
         .expect("submit accepted stage");
     db.accept_attempt(&AcceptAttemptRequest {
@@ -496,6 +502,7 @@ fn registered_repository_reports_only_its_open_tasks_findings_and_bindings() {
             submitted: 1,
             blocked_by_dependencies: 1,
             externally_blocked: 0,
+            externally_blocked_unclassified: 0,
             deferred: 0,
             accepted: 1,
         })

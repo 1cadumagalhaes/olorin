@@ -498,6 +498,19 @@ pub fn require_stage_claimable(
         .with_detail("stage_id", json!(stage.id.to_string()))
         .with_detail("attempt_id", json!(blocked.id.to_string()))
         .with_detail("blocker_reason", json!(blocker_reason))
+        .with_detail(
+            "blocker_class",
+            json!(blocked.blocker.as_ref().map(|record| record.class.as_str())),
+        )
+        .with_detail(
+            "unblock_action",
+            json!(
+                blocked
+                    .blocker
+                    .as_ref()
+                    .map(|record| record.unblock_action.as_str())
+            ),
+        )
         .with_next_action("stage-claim", "run `olor stage claim --resume-blocked`"));
     }
     if let Some(expected) = assignee
@@ -904,6 +917,8 @@ mod tests {
             started_at_ms: ts(number),
             state,
             evidence_count: None,
+            blocker: None,
+            evidence_waived: false,
         }
     }
 
@@ -995,6 +1010,8 @@ mod tests {
                 submission: AttemptSubmission::Blocked {
                     reason: "waiting".to_owned(),
                     submitted_at_ms: ts(10),
+                    blocker: None,
+                    unblock_action: None,
                 },
             },
         )

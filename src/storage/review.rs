@@ -131,8 +131,11 @@ struct CanonicalSubmitAttemptRequest<'a> {
     generation: i64,
     outcome: &'a str,
     reason: Option<&'a str>,
+    blocker_class: Option<&'a str>,
+    unblock_action: Option<&'a str>,
     self_accept: bool,
     complete_task: bool,
+    no_evidence: bool,
 }
 
 fn canonical_submit_bytes(
@@ -148,8 +151,13 @@ fn canonical_submit_bytes(
         generation: request.generation.get(),
         outcome: request.outcome.as_str(),
         reason,
+        blocker_class: request
+            .blocker_class
+            .map(crate::models::BlockerClass::as_str),
+        unblock_action: request.unblock_action.as_deref(),
         self_accept: request.self_accept,
         complete_task: request.complete_task,
+        no_evidence: request.no_evidence,
     };
     serde_json::to_vec(&canonical).map_err(|error| {
         OlorError::internal(format!(
@@ -245,6 +253,22 @@ impl Database {
         let key = IdempotencyKey::parse(request.idempotency_key.as_str())
             .map_err(|error| OlorError::usage(error.message().to_owned()))?;
 
+        if request.no_evidence && request.outcome != SubmitOutcomeKind::Succeeded {
+            return Err(
+                OlorError::usage("--no-evidence is only valid with succeeded")
+                    .with_detail("field", json!("no_evidence")),
+            );
+        }
+        let waiver_reason = if request.no_evidence {
+            Some(validate_reason(request.reason.as_deref().ok_or_else(
+                || {
+                    OlorError::usage("--no-evidence requires --reason")
+                        .with_detail("field", json!("reason"))
+                },
+            )?)?)
+        } else {
+            None
+        };
         // `failed`/`blocked` explain themselves; `succeeded` may speak.
         let reason = match request.outcome {
             SubmitOutcomeKind::Failed | SubmitOutcomeKind::Blocked => Some(validate_reason(
@@ -255,6 +279,40 @@ impl Database {
             )?),
             SubmitOutcomeKind::Succeeded => validate_optional_reason(request.reason.as_deref())?,
         };
+        let blocker_class = request.blocker_class;
+        let unblock_action = request.unblock_action.as_deref();
+        match request.outcome {
+            SubmitOutcomeKind::Blocked => {
+                if blocker_class != Some(crate::models::BlockerClass::External) {
+                    return Err(OlorError::usage(
+                        "blocked submissions require an external blocker class",
+                    )
+                    .with_detail("field", json!("blocker_class")));
+                }
+                let action = validate_reason(unblock_action.ok_or_else(|| {
+                    OlorError::usage("unblock action is required for blocked submissions")
+                        .with_detail("field", json!("unblock_action"))
+                })?)?;
+                if Some(action.as_str()) == reason.as_deref() {
+                    return Err(OlorError::usage("unblock action must differ from reason")
+                        .with_detail("field", json!("unblock_action")));
+                }
+            }
+            SubmitOutcomeKind::Succeeded | SubmitOutcomeKind::Failed => {
+                if unblock_action.is_some() {
+                    return Err(OlorError::usage(
+                        "--unblock-action is only valid for blocked submissions",
+                    )
+                    .with_detail("field", json!("unblock_action")));
+                }
+                if blocker_class.is_some() {
+                    return Err(OlorError::usage(
+                        "--blocker-class is only valid for blocked submissions",
+                    )
+                    .with_detail("field", json!("blocker_class")));
+                }
+            }
+        }
         // A task is completed by accepting the stage that finished it, so
         // `--complete-task` without `--self-accept` has nothing to complete.
         if request.complete_task && !request.self_accept {
@@ -299,7 +357,6 @@ impl Database {
                 .clone();
                 crate::execution::require_claim_holder(&claim, &actor.actor)?;
                 crate::execution::require_claim_not_stale(&claim, now)?;
-
                 // Authorization of the shortcuts happens before any write, so a
                 // non-approver or non-owner never sees a half-applied submission.
                 if request.self_accept {
@@ -308,7 +365,24 @@ impl Database {
                 if request.complete_task {
                     require_task_owner(&actor, &task)?;
                 }
+                if request.outcome == SubmitOutcomeKind::Succeeded && !request.no_evidence {
+                    let count: i64 = conn.query_row("SELECT COUNT(*) FROM evidence WHERE attempt_id=?1", [claim.attempt_id.to_blob().to_vec()], |row| row.get(0))
+                        .map_err(|e| super::conn::sql_failure(db_path, "count attempt evidence", e))?;
+                    if count == 0 {
+                        return Err(OlorError::invalid_transition("succeeded submissions require evidence")
+                            .with_detail("reason", json!("evidence_required"))
+                            .with_detail("attempt_id", json!(claim.attempt_id.to_string()))
+                            .with_detail("stage_id", json!(stage.id.to_string()))
+                            .with_detail("evidence_count", json!(0))
+                            .with_next_action("evidence-add", "olor evidence add --attempt <ATTEMPT> --kind <KIND> --ref <TEXT>")
+                            .with_next_action("no-evidence", "olor stage submit <STAGE> --outcome succeeded --no-evidence --reason <TEXT>"));
+                    }
+                }
 
+                if let Some(reason) = waiver_reason.as_deref() {
+                    conn.execute("INSERT INTO attempt_evidence_waivers(attempt_id,reason,waived_at_ms,waived_by_actor,waived_by_session,waived_by_harness) VALUES(?1,?2,?3,?4,?5,?6)", params![claim.attempt_id.to_blob().to_vec(), reason, now.unix_millis(), actor.actor, actor.session, actor.harness])
+                        .map_err(|e| super::conn::sql_failure(db_path, "record evidence waiver", e))?;
+                }
                 end_submitted_claim(conn, db_path, &claim, &actor, now)?;
                 match (request.outcome, request.self_accept) {
                     (SubmitOutcomeKind::Failed | SubmitOutcomeKind::Blocked, _) => {
@@ -326,6 +400,12 @@ impl Database {
                                 super::conn::sql_failure(db_path, "submit an attempt", error)
                             })?;
                         require_one_row(submitted, claim.attempt_id, "attempt_not_active")?;
+                        if request.outcome == SubmitOutcomeKind::Blocked {
+                            conn.execute(
+                                "INSERT INTO attempt_blockers (attempt_id, class, unblock_action, recorded_at_ms, recorded_by_actor, recorded_by_session, recorded_by_harness) VALUES (?1, 'external', ?2, ?3, ?4, ?5, ?6)",
+                                params![claim.attempt_id.to_blob().to_vec(), unblock_action, now.unix_millis(), actor.actor, actor.session, actor.harness],
+                            ).map_err(|error| super::conn::sql_failure(db_path, "record attempt blocker", error))?;
+                        }
                     }
                     (SubmitOutcomeKind::Succeeded, false) => {
                         let submitted = conn
@@ -401,12 +481,13 @@ impl Database {
                 let eligible_stage_ids =
                     eligible_stage_ids(conn, db_path, task.id, &task_status, now)?;
                 let attempt_id = claim.attempt_id;
-                let attempt = execution::load_attempt_by_id(conn, db_path, attempt_id)?
+                let mut attempt = execution::load_attempt_by_id(conn, db_path, attempt_id)?
                     .ok_or_else(|| {
                         OlorError::internal(
                             "the submitted attempt disappeared inside its transaction",
                         )
                     })?;
+                attempt.evidence_waived = waiver_reason.is_some();
                 // The claim the caller fenced is reported as it now stands: ended
                 // by this submission, at this transaction's instant.
                 let ended_claim = ClaimRecord {
@@ -1225,8 +1306,13 @@ mod tests {
                     Some("the parser panicked".to_owned())
                 }
             },
+            blocker_class: (outcome == SubmitOutcomeKind::Blocked)
+                .then_some(crate::models::BlockerClass::External),
+            unblock_action: (outcome == SubmitOutcomeKind::Blocked)
+                .then(|| "publish the dependency".to_owned()),
             self_accept: false,
             complete_task: false,
+            no_evidence: outcome == SubmitOutcomeKind::Succeeded,
         }
     }
 
@@ -1391,14 +1477,57 @@ mod tests {
     }
 
     #[test]
-    fn a_succeeded_submission_may_omit_its_reason() {
+    fn succeeded_submission_without_evidence_is_refused_with_both_routes() {
+        let fx = Fixture::new();
+        let (claim, _) = fx.claim(stage_a(), OWNER);
+        let mut request = submit_request(stage_a(), &claim, SubmitOutcomeKind::Succeeded);
+        request.no_evidence = false;
+        let mut db = reopen(&fx);
+        let error = db.submit_attempt(&request).expect_err("evidence required");
+        assert_eq!(error.code(), ErrorCode::InvalidTransition);
+        assert_eq!(error_reason(&error), "evidence_required");
+        assert_eq!(error.details()["evidence_count"], 0);
+        assert_eq!(
+            error
+                .next_actions()
+                .iter()
+                .map(|action| action.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["evidence-add", "no-evidence"]
+        );
+    }
+
+    #[test]
+    fn no_evidence_waiver_is_recorded_and_visible_on_the_attempt() {
+        let fx = Fixture::new();
+        let (claim, _) = fx.claim(stage_a(), OWNER);
+        let request = submit_request(stage_a(), &claim, SubmitOutcomeKind::Succeeded);
+        let mut db = reopen(&fx);
+        let outcome = db.submit_attempt(&request).expect("waiver submission");
+        assert!(outcome.attempt.evidence_waived);
+        assert!(fx.attempts(stage_a())[0].evidence_waived);
+        assert_eq!(
+            fx.conn()
+                .query_row("SELECT COUNT(*) FROM attempt_evidence_waivers", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_no_evidence_waiver_requires_a_reason() {
         let fx = Fixture::new();
         let (claim, _) = fx.claim(stage_a(), OWNER);
         let mut request = submit_request(stage_a(), &claim, SubmitOutcomeKind::Succeeded);
         request.reason = None;
         let mut db = reopen(&fx);
-        let outcome = db.submit_attempt(&request).expect("submit succeeded");
-        assert_eq!(review_state(&outcome.attempt), "pending_review");
+        let error = db
+            .submit_attempt(&request)
+            .expect_err("waiver reason required");
+        assert_eq!(error.code(), ErrorCode::Usage);
+        assert_eq!(error_field(&error), "reason");
     }
 
     #[test]
@@ -1589,8 +1718,11 @@ mod tests {
             generation: crate::version::Generation::new(1).expect("generation"),
             outcome: SubmitOutcomeKind::Succeeded,
             reason: None,
+            blocker_class: None,
+            unblock_action: None,
             self_accept: false,
             complete_task: false,
+            no_evidence: false,
         };
         let mut db = reopen(&fx);
         let error = db.submit_attempt(&request).expect_err("unknown stage");
@@ -2371,6 +2503,8 @@ mod tests {
             started_at_ms: Timestamp::from_unix_millis(0),
             state: AttemptLifecycle::Active,
             evidence_count: None,
+            blocker: None,
+            evidence_waived: false,
         }
     }
 

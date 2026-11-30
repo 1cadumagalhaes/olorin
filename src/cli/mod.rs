@@ -178,9 +178,9 @@ use crate::models::{
     StageApproverRequest, StageGraphSpec, SubmitAttemptRequest, SubmitOutcomeKind,
     SupersedeStageRequest, TaskClosureOutcomeKind, TaskStatusFilter, TransferClaimRequest,
     UnbindWorktreeRequest, UpdateFindingRequest, WorkItemList, validate_actor,
-    validate_description, validate_evidence_kind, validate_external_id, validate_external_system,
-    validate_inline_evidence, validate_optional_reason, validate_reason, validate_reference,
-    validate_source, validate_title,
+    validate_description, validate_evidence_artifact, validate_evidence_kind, validate_external_id,
+    validate_external_system, validate_inline_evidence, validate_optional_reason, validate_reason,
+    validate_reference, validate_source, validate_title,
 };
 use crate::output::{ErrorDocument, SuccessDocument, render};
 use crate::status;
@@ -356,13 +356,13 @@ pub enum FindingCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor recorded with the finding.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the finding.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the finding.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Edit one finding independently of its originating task (write verb).
@@ -400,13 +400,13 @@ pub enum FindingCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor recorded with the edit.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the edit.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the edit.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// List findings, scoped to the current registered repository by default (read-only).
@@ -505,17 +505,26 @@ pub enum EvidenceCommand {
         /// Optional provenance of the evidence.
         #[arg(long, value_name = "TEXT")]
         source: Option<String>,
+        /// Artifact URI (required with --sha256 for frame/measurement/artifact).
+        #[arg(long, value_name = "URI", conflicts_with_all = ["batch_file", "batch_json"])]
+        artifact: Option<String>,
+        /// SHA-256 digest paired with --artifact.
+        #[arg(long, value_name = "HEX", conflicts_with_all = ["batch_file", "batch_json"])]
+        sha256: Option<String>,
+        /// Optional artifact media type.
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["batch_file", "batch_json"])]
+        media_type: Option<String>,
         /// Caller-supplied idempotency key for this exact request.
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor recorded with the evidence.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the evidence.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the evidence.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// List the evidence of one attempt or finding (read-only).
@@ -570,13 +579,13 @@ pub enum RefCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor recorded with the reference.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the reference.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the reference.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// List the external references of one entity (read-only).
@@ -613,13 +622,13 @@ pub enum RepoCommand {
         #[arg(long, value_name = "PATH")]
         path: Option<PathBuf>,
         /// Advisory actor recorded with the registration.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the registration.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the registration.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// List registered repositories and their worktrees (read-only).
@@ -645,7 +654,7 @@ pub enum WorkCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor recorded with the work item.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Work item title.
         #[arg(long, value_name = "TITLE")]
@@ -657,10 +666,10 @@ pub enum WorkCommand {
         #[arg(long = "repository", value_name = "REPOSITORY_ID")]
         repository: Vec<String>,
         /// Advisory session recorded with the work item.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the work item.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// List work items, scoped to the current registered repository by default (read-only).
@@ -702,7 +711,7 @@ pub enum TaskCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; becomes the task owner (and first holder with `--claim`).
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Existing work item id in canonical text form.
         #[arg(long, value_name = "WORK_ITEM_ID")]
@@ -714,10 +723,10 @@ pub enum TaskCommand {
         #[arg(long, value_name = "TEXT")]
         description: Option<String>,
         /// Advisory session recorded with the task.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the task.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
         /// Also create one required stage from this task, atomically.
         #[arg(long)]
@@ -788,13 +797,13 @@ pub enum TaskCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must own or edit the task.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the deferral.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
         /// Advisory harness recorded with the deferral.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
     /// Resume an open task by clearing its deferral.
@@ -808,13 +817,13 @@ pub enum TaskCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must own or edit the task.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the resume.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
         /// Advisory harness recorded with the resume.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
     /// Show one task with its stages and dependency edges (read-only).
@@ -850,13 +859,13 @@ pub enum TaskCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the recorded owner.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the closure.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the closure.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Close the task as failed (owner only); requires `--reason`.
@@ -873,13 +882,13 @@ pub enum TaskCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the recorded owner.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the closure.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the closure.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Close the task as cancelled (owner only); requires `--reason`.
@@ -896,13 +905,13 @@ pub enum TaskCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the recorded owner.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the closure.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the closure.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
 }
@@ -951,11 +960,11 @@ pub enum TaskEditorsCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the recorded owner.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
 }
@@ -982,11 +991,11 @@ pub enum TaskApproverCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the recorded owner.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
 }
@@ -1020,11 +1029,11 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the owner or an editor.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
     Graph {
@@ -1057,13 +1066,13 @@ pub enum StageCommand {
         #[arg(long)]
         idempotency_key: String,
         /// Advisory actor; must own or edit the task.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_ACTOR")]
         actor: String,
         /// Advisory session recorded with the deferral.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
         /// Advisory harness recorded with the deferral.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
     /// Resume a stage by clearing its deferral.
@@ -1077,13 +1086,13 @@ pub enum StageCommand {
         #[arg(long)]
         idempotency_key: String,
         /// Advisory actor; must own or edit the task.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_ACTOR")]
         actor: String,
         /// Advisory session recorded with the resume.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
         /// Advisory harness recorded with the resume.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
     /// Show one stage with its incident dependency edges (read-only).
@@ -1120,11 +1129,11 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the owner or an editor.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
     /// The explicit approver override of a stage.
@@ -1151,11 +1160,11 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the owner or an editor.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
     /// Set or clear the explicit assignee of one stage (owner or editor).
@@ -1179,13 +1188,13 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the owner or an editor.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the change.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the change.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Replace a stage definition with a superseding stage (owner or editor).
@@ -1218,13 +1227,13 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the owner or an editor.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the supersession.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the supersession.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Acquire the exclusive claim of one eligible stage.
@@ -1243,13 +1252,13 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; becomes the claim holder.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the claim.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the claim.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
         /// Allow a new attempt after the latest blocked attempt.
         #[arg(long)]
@@ -1278,13 +1287,13 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the current claim holder.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the renewal.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the renewal.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// End an open claim administratively without an execution outcome.
@@ -1307,13 +1316,13 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the holder, the owner or an editor.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the release.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the release.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Recover a **stale** claim (owner or editor).
@@ -1336,13 +1345,13 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the owner or an editor.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the recovery.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the recovery.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Hand a claim to another actor (owner or editor).
@@ -1371,13 +1380,13 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the owner or an editor.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the transfer.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the transfer.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Submit the caller's fenced claim with an execution outcome.
@@ -1396,9 +1405,18 @@ pub enum StageCommand {
         /// Execution outcome to record.
         #[arg(long, value_name = "OUTCOME")]
         outcome: SubmitOutcomeArg,
-        /// Note; mandatory for `failed` and `blocked`.
+        /// Note; mandatory for `failed` and `blocked` and for --no-evidence.
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
+        /// Record an explicit waiver when successful work has no evidence.
+        #[arg(long)]
+        no_evidence: bool,
+        /// Typed classification for a blocked submission (only external is storable).
+        #[arg(long, value_enum, value_name = "CLASS")]
+        blocker_class: Option<BlockerClassArg>,
+        /// Concrete action required to clear an external blocker.
+        #[arg(long, value_name = "TEXT")]
+        unblock_action: Option<String>,
         /// Accept the attempt in the same transaction (approver only).
         #[arg(long = "self-accept")]
         self_accept: bool,
@@ -1409,13 +1427,13 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the claim holder.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the submission.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the submission.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Accept one `succeeded` attempt awaiting review (approver only).
@@ -1432,13 +1450,13 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the stage's effective approver.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the review.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the review.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Reject one `succeeded` attempt awaiting review (approver only).
@@ -1458,13 +1476,13 @@ pub enum StageCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the stage's effective approver.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the review.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the review.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
 }
@@ -1475,6 +1493,23 @@ pub enum SubmitOutcomeArg {
     Succeeded,
     Failed,
     Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum BlockerClassArg {
+    External,
+    Deprioritized,
+    Failed,
+}
+
+impl BlockerClassArg {
+    const fn kind(self) -> crate::models::BlockerClass {
+        match self {
+            Self::External => crate::models::BlockerClass::External,
+            Self::Deprioritized => crate::models::BlockerClass::Deprioritized,
+            Self::Failed => crate::models::BlockerClass::Failed,
+        }
+    }
 }
 
 impl SubmitOutcomeArg {
@@ -1507,13 +1542,13 @@ pub enum StageGraphCommand {
         #[arg(long)]
         idempotency_key: String,
         /// Advisory actor; must own or edit the task.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_ACTOR")]
         actor: String,
         /// Advisory session recorded with the graph edit.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
         /// Advisory harness recorded with the graph edit.
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
 }
@@ -1540,11 +1575,11 @@ pub enum StageApproverCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the recorded owner.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
 }
@@ -1569,11 +1604,11 @@ pub enum StageDependsCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the owner or an editor.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
     /// Remove `STAGE depends on PREDECESSOR` from the task's graph.
@@ -1593,11 +1628,11 @@ pub enum StageDependsCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor; must be the owner or an editor.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_SESSION")]
         session: Option<String>,
-        #[arg(long)]
+        #[arg(long, env = "OLOR_HARNESS")]
         harness: Option<String>,
     },
 }
@@ -1624,13 +1659,13 @@ pub enum WorktreeCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor recorded with the binding.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the binding.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the binding.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
     /// Remove a worktree's explicit binding (write verb).
@@ -1641,13 +1676,13 @@ pub enum WorktreeCommand {
         #[arg(long, value_name = "KEY")]
         idempotency_key: String,
         /// Advisory actor recorded with the unbinding.
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
         actor: String,
         /// Advisory session recorded with the unbinding.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
         session: Option<String>,
         /// Advisory harness recorded with the unbinding.
-        #[arg(long, value_name = "ID")]
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
         harness: Option<String>,
     },
 }
@@ -1669,6 +1704,27 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
 
     let command_id = command_id(&cli.command);
     let attribution = owned_attribution(&cli.command);
+    if let Some(error) = missing_attribution(&attribution) {
+        let (exit_code, render_failed) = emit_error(Some(command_id), &error);
+        let mut event = TelemetryEvent::new(TelemetryKind::Command, telemetry::elapsed_ms(started));
+        event.command = Some(command_id);
+        event.ok = false;
+        event.exit_code = if render_failed {
+            ErrorCode::Internal.exit_code()
+        } else {
+            error.exit_code()
+        };
+        event.error_code = Some(if render_failed {
+            ErrorCode::Internal.as_str()
+        } else {
+            error.code().as_str()
+        });
+        event.actor = attribution.0.as_deref();
+        event.session = attribution.1.as_deref();
+        event.harness = attribution.2.as_deref();
+        telemetry::record(&event);
+        return exit_code;
+    }
     match dispatch(cli) {
         Ok(exit_code) => {
             let recorded_exit = exit_code_number(exit_code);
@@ -1711,6 +1767,32 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     }
 }
 
+/// Refuse writes without complete, nonblank attribution before opening storage.
+fn missing_attribution(
+    attribution: &(Option<String>, Option<String>, Option<String>),
+) -> Option<OlorError> {
+    attribution.0.as_ref()?;
+    [
+        ("actor", "--actor", "OLOR_ACTOR", &attribution.0),
+        ("session", "--session", "OLOR_SESSION", &attribution.1),
+        ("harness", "--harness", "OLOR_HARNESS", &attribution.2),
+    ]
+    .into_iter()
+    .find_map(|(field, flag, variable, value)| {
+        value
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .is_none()
+            .then(|| {
+                OlorError::usage(format!("missing {field}: provide {flag} or {variable}"))
+                    .with_next_action(
+                        "provide-attribution",
+                        format!("pass {flag} or set {variable} to a nonblank value"),
+                    )
+            })
+    })
+}
+
 /// Owned copy of [`command_attribution`], so the parsed command can be moved
 /// into [`dispatch`] while telemetry still records who acted.
 fn owned_attribution(command: &Command) -> (Option<String>, Option<String>, Option<String>) {
@@ -1745,9 +1827,8 @@ fn error_reason(error: &OlorError) -> Option<&str> {
 
 /// Advisory `(actor, session, harness)` of a parsed command.
 ///
-/// Only the flags the parsed verb actually carries are reported: read verbs
-/// carry none, several write verbs carry `--actor` alone, and the remaining
-/// write verbs carry the full trio.
+/// Read verbs carry none; every write verb carries the required attribution
+/// trio, resolved by clap from explicit flags or the corresponding environment.
 fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option<&str>) {
     match command {
         Command::Status { .. } | Command::Migrate { .. } => (None, None, None),
@@ -3214,6 +3295,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 generation,
                 outcome,
                 reason,
+                no_evidence,
+                blocker_class,
+                unblock_action,
                 self_accept,
                 complete_task,
                 idempotency_key,
@@ -3224,6 +3308,48 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 let (stage_id, claim_id, generation) =
                     parse_claim_fence(&stage, &claim_id, generation)?;
                 let outcome = outcome.kind();
+                if outcome == SubmitOutcomeKind::Blocked && blocker_class.is_none() {
+                    return Err(
+                        OlorError::usage("blocked submissions require --blocker-class")
+                            .with_detail("field", json!("blocker_class")),
+                    );
+                }
+                match blocker_class {
+                    Some(BlockerClassArg::Deprioritized) => return Err(
+                        OlorError::usage("deprioritization must use stage defer")
+                            .with_detail("reason", json!("blocker_class_deprioritized"))
+                            .with_next_action("stage-defer", "olor stage defer <STAGE> --until <RFC3339> --expected-stage-version <N> --reason ...")),
+                    Some(BlockerClassArg::Failed) => return Err(
+                        OlorError::usage("failure must use --outcome failed")
+                            .with_detail("reason", json!("blocker_class_failed"))
+                            .with_next_action("stage-submit", "olor stage submit <STAGE> --outcome failed --reason ...")),
+                    _ => {}
+                }
+                if outcome == SubmitOutcomeKind::Blocked && unblock_action.is_none() {
+                    return Err(
+                        OlorError::usage("blocked submissions require --unblock-action")
+                            .with_detail("field", json!("unblock_action")),
+                    );
+                }
+                if let Some(action) = unblock_action.as_deref() {
+                    let action = validate_reason(action)?;
+                    if reason.as_deref() == Some(action.as_str())
+                        || outcome != SubmitOutcomeKind::Blocked
+                    {
+                        return Err(OlorError::usage("--unblock-action must differ from --reason and requires --outcome blocked")
+                            .with_detail("field", json!("unblock_action")));
+                    }
+                }
+                if no_evidence && outcome != SubmitOutcomeKind::Succeeded {
+                    return Err(OlorError::usage(
+                        "--no-evidence is only valid with --outcome succeeded",
+                    )
+                    .with_detail("field", json!("no_evidence")));
+                }
+                if no_evidence && reason.is_none() {
+                    return Err(OlorError::usage("--no-evidence requires --reason")
+                        .with_detail("field", json!("reason")));
+                }
                 // `failed`/`blocked` explain themselves; `succeeded` may speak.
                 let reason = match outcome {
                     SubmitOutcomeKind::Failed | SubmitOutcomeKind::Blocked => {
@@ -3260,8 +3386,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                     generation,
                     outcome,
                     reason,
+                    blocker_class: blocker_class.map(BlockerClassArg::kind),
+                    unblock_action,
                     self_accept,
                     complete_task,
+                    no_evidence,
                 };
                 let outcome = database.submit_attempt(&request)?;
                 Ok(emit_success(COMMAND_STAGE_SUBMIT, &outcome))
@@ -3544,6 +3673,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                 inline,
                 description,
                 source,
+                artifact,
+                sha256,
+                media_type,
                 idempotency_key,
                 actor,
                 session,
@@ -3591,7 +3723,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                     .as_deref()
                     .map(validate_inline_evidence)
                     .transpose()?;
-                if reference.is_none() && inline_text.is_none() {
+                let (artifact, sha256, media_type) = validate_evidence_artifact(
+                    &kind,
+                    artifact.as_deref(),
+                    sha256.as_deref(),
+                    media_type.as_deref(),
+                )?;
+                if reference.is_none() && inline_text.is_none() && artifact.is_none() {
                     return Err(OlorError::usage(
                         "at least one of --ref TEXT or --inline TEXT is required",
                     )
@@ -3613,6 +3751,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, OlorError> {
                     inline_text,
                     description,
                     source,
+                    artifact,
+                    sha256,
+                    media_type,
                 };
                 let outcome = database.add_evidence(&request)?;
                 Ok(emit_success(COMMAND_EVIDENCE_ADD, &outcome))
@@ -4142,7 +4283,13 @@ fn parse_json_payload<T: serde::de::DeserializeOwned>(
 
 fn validate_evidence_items(items: &[EvidenceItemSpec]) -> Result<(), OlorError> {
     for item in items {
-        validate_evidence_kind(&item.kind)?;
+        let kind = validate_evidence_kind(&item.kind)?;
+        let (artifact, _, _) = validate_evidence_artifact(
+            &kind,
+            item.artifact.as_deref(),
+            item.sha256.as_deref(),
+            item.media_type.as_deref(),
+        )?;
         item.reference
             .as_deref()
             .map(|value| validate_reference("reference", value))
@@ -4156,9 +4303,9 @@ fn validate_evidence_items(items: &[EvidenceItemSpec]) -> Result<(), OlorError> 
             .map(|value| validate_description(Some(value)))
             .transpose()?;
         item.source.as_deref().map(validate_source).transpose()?;
-        if item.reference.is_none() && item.inline_text.is_none() {
+        if item.reference.is_none() && item.inline_text.is_none() && artifact.is_none() {
             return Err(
-                OlorError::usage("each evidence item requires ref or inline")
+                OlorError::usage("each evidence item requires ref, inline, or artifact")
                     .with_detail("field", json!("evidence")),
             );
         }
@@ -4183,6 +4330,24 @@ fn parse_expected_version(value: i64) -> Result<Version, OlorError> {
     })
 }
 
+/// Whether the only argument clap reports as missing is `--actor`.
+///
+/// Answered from clap's own context (`InvalidArg`, which
+/// `MissingRequiredArgument` fills with the missing argument list) rather than
+/// from the rendered message: that message also contains the usage line, whose
+/// `--actor <NAME>` fragment made every missing-flag error read as a missing
+/// actor.
+fn actor_is_the_only_missing(error: &clap::Error) -> bool {
+    use clap::error::{ContextKind, ContextValue};
+
+    match error.get(ContextKind::InvalidArg) {
+        Some(ContextValue::Strings(items)) => {
+            items.len() == 1 && items[0].trim_start_matches('-').starts_with("actor")
+        }
+        _ => false,
+    }
+}
+
 fn emit_parse_failure(
     error: &clap::Error,
     started: Instant,
@@ -4202,7 +4367,16 @@ fn emit_parse_failure(
             ExitCode::SUCCESS
         }
         _ => {
-            let usage = OlorError::usage(error.to_string().trim_end().to_owned());
+            let missing_actor = error.kind() == ErrorKind::MissingRequiredArgument
+                && actor_is_the_only_missing(error);
+            let usage = if missing_actor {
+                OlorError::usage("missing actor: provide --actor or OLOR_ACTOR").with_next_action(
+                    "provide-attribution",
+                    "pass --actor or set OLOR_ACTOR to a nonblank value",
+                )
+            } else {
+                OlorError::usage(error.to_string().trim_end().to_owned())
+            };
             let (exit_code, render_failed) = emit_error(None, &usage);
             let mut event =
                 TelemetryEvent::new(TelemetryKind::ParseError, telemetry::elapsed_ms(started));

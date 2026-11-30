@@ -782,6 +782,8 @@ pub(crate) fn attempt_record(row: &Row<'_>) -> Result<AttemptRecord, OlorError> 
         started_at_ms: timestamp(row, TABLE, "started_at_ms")?,
         state,
         evidence_count: None,
+        blocker: None,
+        evidence_waived: false,
     })
 }
 
@@ -933,6 +935,8 @@ fn optional_submission(row: &Row<'_>) -> Result<Option<AttemptSubmission>, OlorE
             Ok(Some(AttemptSubmission::Blocked {
                 reason: required_reason(reason, TABLE, "outcome_reason")?,
                 submitted_at_ms,
+                blocker: None,
+                unblock_action: None,
             }))
         }
         other => Err(invalid(
@@ -1350,6 +1354,8 @@ pub(crate) fn evidence_record(row: &Row<'_>) -> Result<EvidenceRecord, OlorError
             "created_by_session",
             "created_by_harness",
         )?,
+        artifact: None,
+        late: false,
     })
 }
 

@@ -37,7 +37,7 @@ use rusqlite::Connection;
 use serde_json::json;
 
 /// Every table this binary owns, in creation order.
-const OWNED_TABLES: [&str; 21] = [
+const OWNED_TABLES: [&str; 24] = [
     "repositories",
     "repository_remotes",
     "worktrees",
@@ -59,6 +59,9 @@ const OWNED_TABLES: [&str; 21] = [
     "worktree_work_item_bindings",
     "stage_deferrals",
     "task_deferrals",
+    "attempt_blockers",
+    "attempt_evidence_waivers",
+    "evidence_artifacts",
 ];
 
 /// The five tables v3 adds.
@@ -645,7 +648,7 @@ fn reasons(error: &olorin::error::OlorError) -> &serde_json::Value {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_fresh_database_initialises_directly_to_v5_with_all_twenty_one_tables() {
+fn a_fresh_database_initialises_directly_to_v6_with_all_twenty_four_tables() {
     let scratch = Scratch::new("fresh");
     let db_path = scratch.db_path();
     assert_eq!(
@@ -659,7 +662,7 @@ fn a_fresh_database_initialises_directly_to_v5_with_all_twenty_one_tables() {
     }
 
     assert_eq!(user_version(&db_path), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 5, "v0.2 writes schema v5");
+    assert_eq!(SCHEMA_VERSION, 6, "v0.2 writes schema v6");
     assert_eq!(journal_mode(&db_path).to_lowercase(), "wal");
 
     let mut expected: Vec<String> = OWNED_TABLES.iter().map(|name| (*name).to_owned()).collect();
@@ -871,7 +874,7 @@ fn read_only_open_on_an_older_schema_reports_migration_required_without_modifyin
 #[test]
 fn a_newer_schema_is_refused_as_schema_too_new_without_modifying_it() {
     let scratch = Scratch::new("newer");
-    for found in [6_i64, 99] {
+    for found in [SCHEMA_VERSION + 1, 99] {
         let db_path = scratch.path.join(format!("schema-{found}.sqlite3"));
         {
             let conn = raw(&db_path);

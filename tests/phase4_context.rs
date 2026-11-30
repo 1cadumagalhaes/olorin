@@ -105,6 +105,9 @@ fn evidence_validation_idempotency_and_finding_target() {
         inline_text: Some("inline".into()),
         description: None,
         source: None,
+        artifact: None,
+        sha256: None,
+        media_type: None,
     };
     let added = db.add_evidence(&request).unwrap();
     assert!(!added.replayed);
@@ -170,6 +173,9 @@ fn evidence_validation_idempotency_and_finding_target() {
         inline_text: Some("inline".into()),
         description: None,
         source: None,
+        artifact: None,
+        sha256: None,
+        media_type: None,
     };
     db.add_evidence(&attempt_request).unwrap();
     raw(&path).execute("INSERT INTO task_closures(task_id,outcome,reason,closed_at_ms,closed_by_actor) VALUES(?1,'completed',NULL,2,'fixture')",params![task.to_blob().to_vec()]).unwrap();
@@ -177,10 +183,9 @@ fn evidence_validation_idempotency_and_finding_target() {
         idempotency_key: key("ev-closed-attempt"),
         ..attempt_request
     };
-    assert_eq!(
-        db.add_evidence(&closed_attempt).unwrap_err().details()["reason"],
-        Value::from("task_closed")
-    );
+    let late = db.add_evidence(&closed_attempt).unwrap();
+    assert!(late.evidence.late);
+    assert_eq!(late.next_actions[0].code, "finding-add");
     let allowed_finding = AddEvidenceRequest {
         idempotency_key: key("ev-closed-finding"),
         ..request

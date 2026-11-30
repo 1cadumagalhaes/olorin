@@ -205,6 +205,13 @@ impl Database {
                             StageExecutionState::ExternallyBlocked => {
                                 summary.externally_blocked_stage_ids.push(state.stage_id);
                                 stage_counts.externally_blocked += 1;
+                                if state
+                                    .latest_attempt
+                                    .as_ref()
+                                    .is_none_or(|attempt| attempt.blocker.is_none())
+                                {
+                                    stage_counts.externally_blocked_unclassified += 1;
+                                }
                             }
                             StageExecutionState::Deferred => {
                                 summary.deferred_stage_ids.push(state.stage_id);
@@ -236,8 +243,38 @@ impl Database {
                                     &summary.owner,
                                 )
                                 .to_owned(),
+                                blocker_class: (state.state
+                                    == StageExecutionState::ExternallyBlocked)
+                                    .then(|| {
+                                        state
+                                            .latest_attempt
+                                            .as_ref()
+                                            .and_then(|attempt| attempt.blocker.as_ref())
+                                            .map(|blocker| blocker.class.as_str().to_owned())
+                                    })
+                                    .flatten(),
+                                unblock_action: (state.state
+                                    == StageExecutionState::ExternallyBlocked)
+                                    .then(|| {
+                                        state
+                                            .latest_attempt
+                                            .as_ref()
+                                            .and_then(|attempt| attempt.blocker.as_ref())
+                                            .map(|blocker| blocker.unblock_action.clone())
+                                    })
+                                    .flatten(),
                                 blocker_reason: state.blocker_reason,
                                 deferral: state.deferral,
+                                holder: open_claims
+                                    .get(&stage.id)
+                                    .map(|claim| claim.holder.actor.clone()),
+                                claim_age_ms: open_claims.get(&stage.id).map(|claim| {
+                                    now.unix_millis()
+                                        .saturating_sub(claim.acquired_at_ms.unix_millis())
+                                }),
+                                claim_expires_at_ms: open_claims
+                                    .get(&stage.id)
+                                    .map(|claim| claim.expires_at_ms),
                             });
                         }
                     }
@@ -591,9 +628,12 @@ mod tests {
                 claim_id: c1.claim.id,
                 generation: c1.claim.generation,
                 outcome: SubmitOutcomeKind::Succeeded,
-                reason: None,
+                reason: Some("docs only".to_owned()),
+                blocker_class: None,
+                unblock_action: None,
                 self_accept: false,
                 complete_task: false,
+                no_evidence: true,
             })
             .expect("submit s1");
         db.accept_attempt(&AcceptAttemptRequest {
@@ -643,8 +683,11 @@ mod tests {
             generation: c2.claim.generation,
             outcome: SubmitOutcomeKind::Blocked,
             reason: Some("waiting on CI".to_owned()),
+            blocker_class: Some(crate::models::BlockerClass::External),
+            unblock_action: Some("fix CI and rerun".to_owned()),
             self_accept: false,
             complete_task: false,
+            no_evidence: false,
         })
         .expect("block s2");
 
@@ -654,7 +697,7 @@ mod tests {
             actor: actor("alice"),
             stage_id: s3.id,
             reason: "later".to_owned(),
-            until_ms: None,
+            until_ms: Some(crate::time::Timestamp::from_unix_millis(9_999_999_999_999)),
             snooze_ms: None,
             expected_stage_version: s3.version,
             claim_id: None,
@@ -713,6 +756,11 @@ mod tests {
         assert_eq!(
             t1.stages[0].blocker_reason.as_deref(),
             Some("waiting on CI")
+        );
+        assert_eq!(t1.stages[0].blocker_class.as_deref(), Some("external"));
+        assert_eq!(
+            t1.stages[0].unblock_action.as_deref(),
+            Some("fix CI and rerun")
         );
         assert_eq!(t1.stages[1].stage_id, s3.id);
         assert_eq!(t1.stages[1].state, StageExecutionState::Deferred);
@@ -774,6 +822,138 @@ mod tests {
             .expect("filter empty");
         assert!(empty.active_tasks.is_empty());
         assert_eq!(empty.stage_counts.deferred, 0);
+    }
+
+    fn status_fixture(
+        label: &str,
+    ) -> (
+        Scratch,
+        Database,
+        crate::ids::RepositoryId,
+        crate::ids::StageId,
+    ) {
+        let scratch = Scratch::new();
+        let mut db = Database::open_read_write(&scratch.db_path()).expect("open db");
+        let (root, git_dir) = bare_root(label);
+        let repo = db
+            .register_repository(&RegisterRepositoryRequest {
+                idempotency_key: key(&format!("{label}-repo")),
+                actor: actor("owner"),
+                context: PhysicalGitContext {
+                    input_path: root,
+                    location: GitLocation::Bare {
+                        git_dir,
+                        head_commit: None,
+                    },
+                    remotes: Vec::new(),
+                },
+            })
+            .expect("register repo")
+            .repository;
+        let work = db
+            .create_work_item(&CreateWorkItemRequest {
+                idempotency_key: key(&format!("{label}-work")),
+                actor: actor("owner"),
+                title: "Work".to_owned(),
+                description: None,
+                repository_ids: vec![repo.id],
+            })
+            .expect("create work")
+            .work_item;
+        let task = db
+            .create_task(&CreateTaskRequest {
+                idempotency_key: key(&format!("{label}-task")),
+                actor: actor("owner"),
+                work_item_id: work.id,
+                title: "Task".to_owned(),
+                description: None,
+                simple: false,
+                default_approver: None,
+            })
+            .expect("create task")
+            .task;
+        let stage = db
+            .add_stage(&AddStageRequest {
+                idempotency_key: key(&format!("{label}-stage")),
+                actor: actor("owner"),
+                task_id: task.id,
+                title: "Stage".to_owned(),
+                description: None,
+                required: true,
+                expected_task_version: task.version,
+            })
+            .expect("add stage")
+            .stage
+            .expect("stage record");
+        (scratch, db, repo.id, stage.id)
+    }
+
+    fn status_stage(
+        db: &Database,
+        repository_id: crate::ids::RepositoryId,
+        stage_id: crate::ids::StageId,
+        now: Timestamp,
+    ) -> crate::models::StatusStageItem {
+        db.repository_workflow_summary(repository_id, None, now)
+            .expect("status summary")
+            .active_tasks[0]
+            .stages
+            .iter()
+            .find(|stage| stage.stage_id == stage_id)
+            .expect("stage in status")
+            .clone()
+    }
+
+    #[test]
+    fn a_claimed_stage_reports_holder_age_and_expiry() {
+        let (_scratch, mut db, repo_id, stage_id) = status_fixture("status-claim-fields");
+        let claim = db
+            .claim_stage(&ClaimStageRequest {
+                idempotency_key: key("status-claim-fields-claim"),
+                actor: actor("worker"),
+                stage_id,
+                lease_ms: None,
+                resume_blocked: false,
+                resume_deferred: false,
+            })
+            .expect("claim stage")
+            .claim;
+        let now = Timestamp::from_unix_millis(claim.acquired_at_ms.unix_millis() + 25);
+        let item = status_stage(&db, repo_id, stage_id, now);
+        assert_eq!(item.holder.as_deref(), Some("worker"));
+        assert_eq!(item.claim_age_ms, Some(25));
+        assert_eq!(item.claim_expires_at_ms, Some(claim.expires_at_ms));
+    }
+
+    #[test]
+    fn a_stage_without_a_claim_reports_no_holder() {
+        let (_scratch, db, repo_id, stage_id) = status_fixture("status-no-claim");
+        let item = status_stage(&db, repo_id, stage_id, Timestamp::now().expect("now"));
+        assert_eq!(item.holder, None);
+        assert_eq!(item.claim_age_ms, None);
+        assert_eq!(item.claim_expires_at_ms, None);
+    }
+
+    #[test]
+    fn an_expired_claim_still_reports_its_holder_and_age() {
+        let (_scratch, mut db, repo_id, stage_id) = status_fixture("status-expired-claim");
+        let claim = db
+            .claim_stage(&ClaimStageRequest {
+                idempotency_key: key("status-expired-claim-claim"),
+                actor: actor("abandoned-worker"),
+                stage_id,
+                lease_ms: Some(crate::time::LeaseDuration::from_millis(1).expect("lease")),
+                resume_blocked: false,
+                resume_deferred: false,
+            })
+            .expect("claim stage")
+            .claim;
+        let now = Timestamp::from_unix_millis(claim.expires_at_ms.unix_millis() + 10);
+        let item = status_stage(&db, repo_id, stage_id, now);
+        assert_eq!(item.state, StageExecutionState::Stale);
+        assert_eq!(item.holder.as_deref(), Some("abandoned-worker"));
+        assert!(item.claim_age_ms.unwrap() >= 10);
+        assert_eq!(item.claim_expires_at_ms, Some(claim.expires_at_ms));
     }
 
     #[test]

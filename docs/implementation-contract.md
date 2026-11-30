@@ -17,6 +17,11 @@ discovery, explicit repository registration, read-only status/inspection. **Not*
 in scope: work items, tasks, stages, DAGs, claims, attempts, reviews, findings,
 evidence, execution verbs, packaging, human-readable output.
 
+> Current schema progression is v1–v6. The additive v6 tables and DDL are
+> specified in [phase-6-contract.md](phase-6-contract.md); only
+> `attempt_blockers` is wired by the current blocker slice. Evidence artifact
+> and waiver behavior is intentionally deferred to the next slice.
+
 ---
 
 ## Integration freeze — normative corrections to scaffold

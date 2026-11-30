@@ -1,7 +1,7 @@
 //! Lightweight evidence, external references, and explicit worktree bindings.
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
 use crate::error::OlorError;
@@ -25,6 +25,12 @@ impl Database {
         let actor = actor(&request.actor)?;
         let key = key(&request.idempotency_key)?;
         let kind = validate_evidence_kind(&request.kind)?;
+        let (artifact_uri, sha256, media_type) = validate_evidence_artifact(
+            &kind,
+            request.artifact.as_deref(),
+            request.sha256.as_deref(),
+            request.media_type.as_deref(),
+        )?;
         let reference = request
             .reference
             .as_deref()
@@ -37,6 +43,7 @@ impl Database {
             .transpose()?;
         let description = validate_description(request.description.as_deref())?;
         let source = request.source.as_deref().map(validate_source).transpose()?;
+        let reference = reference.or_else(|| artifact_uri.clone());
         if reference.is_none() && inline.is_none() {
             return Err(
                 OlorError::usage("evidence requires at least one of --ref or --inline")
@@ -52,6 +59,9 @@ impl Database {
             &inline,
             &description,
             &source,
+            &artifact_uri,
+            &sha256,
+            &media_type,
         ))
         .map_err(|e| OlorError::internal(e.to_string()))?;
         let result = self.mutate_idempotent(
@@ -63,10 +73,8 @@ impl Database {
                     EvidenceTarget::Attempt { attempt_id } => {
                         let attempt = super::execution::load_attempt_by_id(conn, path, attempt_id)?
                             .ok_or_else(|| unknown("attempt", attempt_id, "unknown_attempt"))?;
-                        let task = super::task::load_task(conn, path, attempt.task_id)?
+                        let _task = super::task::load_task(conn, path, attempt.task_id)?
                             .ok_or_else(|| unknown("task", attempt.task_id, "unknown_task"))?;
-                        let status = super::execution::load_task_closure(conn, path, task.id)?;
-                        crate::execution::require_task_open(&task, &status)?;
                     }
                     EvidenceTarget::Finding { finding_id } => ensure_exists(
                         conn,
@@ -79,7 +87,7 @@ impl Database {
                         "unknown_finding",
                     )?,
                 }
-                let record = EvidenceRecord {
+                let mut record = EvidenceRecord {
                     id: EvidenceId::generate(),
                     target: request.target,
                     kind: kind.clone(),
@@ -89,10 +97,30 @@ impl Database {
                     source: source.clone(),
                     created_at_ms: now,
                     created_by: actor.clone(),
+                    artifact: artifact_uri
+                        .as_ref()
+                        .zip(sha256.as_ref())
+                        .map(|(uri, sha256)| EvidenceArtifact {
+                            uri: uri.clone(),
+                            sha256: sha256.clone(),
+                            media_type: media_type.clone(),
+                        }),
+                    late: false,
                 };
                 insert_evidence(conn, path, &record)?;
+                insert_evidence_artifact(conn, path, &record)?;
+                mark_evidence_late(conn, path, &mut record)?;
+                let next_actions = if record.late {
+                    vec![crate::error::NextAction::new(
+                        "finding-add",
+                        "Record a defect discovered after closure with olor finding add",
+                    )]
+                } else {
+                    Vec::new()
+                };
                 Ok(AddEvidenceOutcome {
                     evidence: record,
+                    next_actions,
                     replayed: false,
                 })
             },
@@ -117,6 +145,12 @@ impl Database {
         let mut items = Vec::with_capacity(request.items.len());
         for item in &request.items {
             let kind = validate_evidence_kind(&item.kind)?;
+            let (artifact, sha256, media_type) = validate_evidence_artifact(
+                &kind,
+                item.artifact.as_deref(),
+                item.sha256.as_deref(),
+                item.media_type.as_deref(),
+            )?;
             let reference = item
                 .reference
                 .as_deref()
@@ -129,6 +163,7 @@ impl Database {
                 .transpose()?;
             let description = validate_description(item.description.as_deref())?;
             let source = item.source.as_deref().map(validate_source).transpose()?;
+            let reference = reference.or_else(|| artifact.clone());
             if reference.is_none() && inline_text.is_none() {
                 return Err(OlorError::usage(
                     "evidence requires at least one of --ref or --inline",
@@ -141,6 +176,9 @@ impl Database {
                 inline_text,
                 description,
                 source,
+                artifact,
+                sha256,
+                media_type,
             });
         }
         let bytes =
@@ -155,10 +193,8 @@ impl Database {
                     EvidenceTarget::Attempt { attempt_id } => {
                         let attempt = super::execution::load_attempt_by_id(conn, path, attempt_id)?
                             .ok_or_else(|| unknown("attempt", attempt_id, "unknown_attempt"))?;
-                        let task = super::task::load_task(conn, path, attempt.task_id)?
+                        let _task = super::task::load_task(conn, path, attempt.task_id)?
                             .ok_or_else(|| unknown("task", attempt.task_id, "unknown_task"))?;
-                        let status = super::execution::load_task_closure(conn, path, task.id)?;
-                        crate::execution::require_task_open(&task, &status)?;
                     }
                     EvidenceTarget::Finding { finding_id } => ensure_exists(
                         conn,
@@ -171,7 +207,7 @@ impl Database {
                         "unknown_finding",
                     )?,
                 }
-                let evidence = items
+                let mut evidence = items
                     .iter()
                     .map(|item| EvidenceRecord {
                         id: EvidenceId::generate(),
@@ -183,10 +219,22 @@ impl Database {
                         source: item.source.clone(),
                         created_at_ms: now,
                         created_by: actor.clone(),
+                        artifact: item.artifact.as_ref().zip(item.sha256.as_ref()).map(
+                            |(uri, sha256)| EvidenceArtifact {
+                                uri: uri.clone(),
+                                sha256: sha256.clone(),
+                                media_type: item.media_type.clone(),
+                            },
+                        ),
+                        late: false,
                     })
                     .collect::<Vec<_>>();
                 for record in &evidence {
                     insert_evidence(conn, path, record)?;
+                    insert_evidence_artifact(conn, path, record)?;
+                }
+                for record in &mut evidence {
+                    mark_evidence_late(conn, path, record)?;
                 }
                 Ok(AddEvidenceBatchOutcome {
                     evidence,
@@ -225,7 +273,7 @@ impl Database {
                     ("finding_id", finding_id.to_blob().to_vec())
                 }
             };
-            list_rows(
+            let mut records = list_rows(
                 &db.conn,
                 &db.db_path,
                 &format!(
@@ -236,7 +284,9 @@ impl Database {
                 ),
                 id,
                 codec::evidence_record,
-            )
+            )?;
+            enrich_evidence(&db.conn, &db.db_path, &mut records)?;
+            Ok(records)
         })
     }
 
@@ -426,8 +476,6 @@ fn ensure_exists<T: std::fmt::Display>(
     }
     Ok(())
 }
-use rusqlite::OptionalExtension;
-
 fn verify_external_target(
     conn: &Connection,
     path: &Path,
@@ -491,6 +539,59 @@ fn external_column(target: ExternalRefTarget) -> (&'static str, Vec<u8>) {
         ExternalRefTarget::Finding { finding_id } => ("finding_id", finding_id.to_blob().to_vec()),
     }
 }
+fn insert_evidence_artifact(
+    conn: &Connection,
+    path: &Path,
+    r: &EvidenceRecord,
+) -> Result<(), OlorError> {
+    if let Some(artifact) = &r.artifact {
+        conn.execute("INSERT INTO evidence_artifacts(evidence_id,uri,sha256,media_type,recorded_at_ms) VALUES(?1,?2,?3,?4,?5)", params![r.id.to_blob().to_vec(), artifact.uri, artifact.sha256, artifact.media_type, r.created_at_ms.unix_millis()])
+            .map_err(|e| super::conn::sql_failure(path, "insert evidence artifact", e))?;
+    }
+    Ok(())
+}
+
+fn mark_evidence_late(
+    conn: &Connection,
+    path: &Path,
+    r: &mut EvidenceRecord,
+) -> Result<(), OlorError> {
+    if let EvidenceTarget::Attempt { attempt_id } = r.target {
+        let closed: Option<i64> = conn.query_row(
+            "SELECT c.closed_at_ms FROM task_closures c JOIN attempts a ON a.task_id=c.task_id WHERE a.id=?1",
+            [attempt_id.to_blob().to_vec()], |row| row.get(0),
+        ).optional().map_err(|e| super::conn::sql_failure(path, "read task closure for evidence", e))?;
+        r.late = closed.is_some_and(|at| r.created_at_ms.unix_millis() > at);
+    }
+    Ok(())
+}
+
+pub(super) fn enrich_evidence(
+    conn: &Connection,
+    path: &Path,
+    records: &mut [EvidenceRecord],
+) -> Result<(), OlorError> {
+    for record in records {
+        let artifact = conn
+            .query_row(
+                "SELECT uri,sha256,media_type FROM evidence_artifacts WHERE evidence_id=?1",
+                [record.id.to_blob().to_vec()],
+                |row| {
+                    Ok(EvidenceArtifact {
+                        uri: row.get(0)?,
+                        sha256: row.get(1)?,
+                        media_type: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| super::conn::sql_failure(path, "read evidence artifact", e))?;
+        record.artifact = artifact;
+        mark_evidence_late(conn, path, record)?;
+    }
+    Ok(())
+}
+
 fn insert_evidence(conn: &Connection, path: &Path, r: &EvidenceRecord) -> Result<(), OlorError> {
     let (entity, attempt, finding) = match r.target {
         EvidenceTarget::Attempt { attempt_id } => {
@@ -627,6 +728,9 @@ mod tests {
                 EvidenceItemSpec {
                     kind: "note".into(),
                     reference: None,
+                    artifact: None,
+                    sha256: None,
+                    media_type: None,
                     inline_text: Some("first".into()),
                     description: None,
                     source: None,
@@ -634,6 +738,9 @@ mod tests {
                 EvidenceItemSpec {
                     kind: "note".into(),
                     reference: None,
+                    artifact: None,
+                    sha256: None,
+                    media_type: None,
                     inline_text: Some("second".into()),
                     description: None,
                     source: None,

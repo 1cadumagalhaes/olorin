@@ -85,6 +85,11 @@ olor status --path . | jq '.result.workflow.summary'
 #                    "accepted":0,"claimed":0,"stale":0,"submitted":0,
 #                    "blocked_by_dependencies":0},
 #   "unresolved_findings": 0 }
+
+# An open claim exposes its holder, age in milliseconds, and lease deadline.
+olor status --path . | jq '.result.workflow.summary.active_tasks[].stages[] | select(.holder != null) | {stage_id, state, holder, claim_age_ms, claim_expires_at_ms}'
+# {"stage_id":"stage_…","state":"claimed","holder":"worker-1",
+#  "claim_age_ms":18432,"claim_expires_at_ms":1795815820506}
 ```
 
 ### Upgrading an older state database (`v4 → v5`)
@@ -254,6 +259,35 @@ The binary also enforces the shape of a submission: `--outcome failed` and
 `--outcome blocked` require `--reason` and never enter review, while
 `--self-accept` is refused (`usage`, exit 2) unless `--outcome succeeded`.
 
+A blocked submission is reserved for an external dependency, and records its
+specific release action. Deprioritization uses deadline-backed `stage defer`;
+a failure uses `--outcome failed` and returns the stage to `eligible`.
+
+```sh
+olor stage submit "$STAGE" --claim-id "$CLAIM" --generation 1 \
+  --outcome blocked --blocker-class external \
+  --reason "candidate image is not published" \
+  --unblock-action "publish image registry.example/candidate:abc" \
+  --idempotency-key block-image --actor worker
+
+# The stage is externally_blocked; show/status include class=external and action.
+olor stage show "$STAGE"
+
+# Temporary deprioritization must have a deadline.
+OLOR_UNTIL=$(date -u -d '+2 hours' +%Y-%m-%dT%H:%M:%SZ)
+olor stage defer "$OTHER_STAGE" --reason "operator priority" \
+  --until "$OLOR_UNTIL" --expected-stage-version 1 \
+  --idempotency-key defer-priority --actor planner
+
+# A failed execution is not parked: eligible before -> eligible after submission.
+OLOR_STATE_BEFORE=$(olor stage show "$FAIL_STAGE" | jq -r '.result.execution.state')
+olor stage submit "$FAIL_STAGE" --claim-id "$FAIL_CLAIM" --generation 1 \
+  --outcome failed --reason "replay failed" \
+  --idempotency-key replay-failed --actor worker
+OLOR_STATE_AFTER=$(olor stage show "$FAIL_STAGE" | jq -r '.result.execution.state')
+printf '%s -> %s\\n' "$OLOR_STATE_BEFORE" "$OLOR_STATE_AFTER"
+```
+
 ---
 
 ## 4. Claim leases, stale recovery, transfer and fencing
@@ -409,10 +443,16 @@ olor finding add \
   --actor planner > /tmp/olorin-finding.json
 FINDING=$(jq -r '.result.finding.id' /tmp/olorin-finding.json)
 
-# Evidence attaches to exactly one target and needs --ref or --inline.
-olor evidence add --finding "$FINDING" --kind snippet \
-  --inline "GET /v2/items" --source "docs/api.md" \
-  --idempotency-key evidence-001 --actor planner
+# Artifact evidence carries a content digest; tier kinds require the pair.
+olor evidence add --attempt "$ATTEMPT" --kind frame \
+  --artifact "gs://bucket/frame.jpg" --sha256 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
+  --media-type image/jpeg --description "Failure frame" \
+  --idempotency-key evidence-001 --actor worker
+
+# A docs-only success can explicitly record why evidence is unavailable.
+olor stage submit "$STAGE" --claim-id "$CLAIM" --generation 1 \
+  --outcome succeeded --no-evidence --reason "docs only" \
+  --idempotency-key submit-docs --actor worker
 
 olor evidence list --finding "$FINDING"
 
@@ -545,7 +585,7 @@ olor stage add             --task TASK_ID --title TITLE (--required | --optional
                            [--description TEXT]
 olor stage graph apply     --task TASK_ID --expected-task-version N (--file PATH | --json JSON)
                            --idempotency-key KEY --actor NAME
-olor stage defer           <STAGE> --reason TEXT [--snooze-ms MS | --until RFC3339]
+olor stage defer           <STAGE> --reason TEXT (--snooze-ms MS | --until RFC3339)
                            --expected-stage-version N [--claim-id CLAIM_ID --generation G]
                            --idempotency-key KEY --actor NAME
 olor stage resume          <STAGE> --expected-stage-version N --idempotency-key KEY --actor NAME
@@ -575,7 +615,7 @@ olor stage recover         <STAGE> --claim-id CLAIM_ID --generation G --idempote
                            [--reason TEXT]
 olor stage transfer        <STAGE> --claim-id CLAIM_ID --generation G --to ACTOR
                            --idempotency-key KEY --actor NAME [--lease-ms MS] [--reason TEXT]
-olor stage submit          <STAGE> --claim-id CLAIM_ID --generation G --outcome OUTCOME
+olor stage submit          <STAGE> --claim-id CLAIM_ID --generation G --outcome OUTCOME [--blocker-class external|deprioritized|failed] [--unblock-action TEXT]
                            --idempotency-key KEY --actor NAME
                            [--reason TEXT] [--self-accept] [--complete-task]
 olor stage accept          <STAGE> --attempt ATTEMPT_ID --idempotency-key KEY --actor NAME [--reason TEXT]

@@ -1586,7 +1586,7 @@ impl Machine {
             } => {
                 let claim = self.require_open_claim(*stage, context);
                 let reason = match outcome {
-                    SubmitOutcomeKind::Succeeded => None,
+                    SubmitOutcomeKind::Succeeded => Some("docs only".to_owned()),
                     SubmitOutcomeKind::Failed => Some("fuzz failure".to_owned()),
                     SubmitOutcomeKind::Blocked => Some("fuzz blockage".to_owned()),
                 };
@@ -1598,8 +1598,13 @@ impl Machine {
                     generation: claim.generation,
                     outcome: *outcome,
                     reason,
+                    blocker_class: (*outcome == SubmitOutcomeKind::Blocked)
+                        .then_some(olorin::models::BlockerClass::External),
+                    unblock_action: (*outcome == SubmitOutcomeKind::Blocked)
+                        .then(|| "resolve fuzz dependency".to_owned()),
                     self_accept: *self_accept,
                     complete_task: *complete_task,
+                    no_evidence: *outcome == SubmitOutcomeKind::Succeeded,
                 };
                 match self.db.submit_attempt(&request) {
                     Ok(reply) => {
@@ -1765,6 +1770,9 @@ impl Machine {
                     },
                     kind: "log".to_owned(),
                     reference: Some(format!("https://example.com/evidence/{}", self.step)),
+                    artifact: None,
+                    sha256: None,
+                    media_type: None,
                     inline_text: None,
                     description: None,
                     source: None,
@@ -1783,6 +1791,9 @@ impl Machine {
                     },
                     kind: "test".to_owned(),
                     reference: None,
+                    artifact: None,
+                    sha256: None,
+                    media_type: None,
                     inline_text: Some("inline fuzz evidence".to_owned()),
                     description: None,
                     source: None,
@@ -2709,7 +2720,21 @@ impl Machine {
                         )
                         .to_owned(),
                         blocker_reason: state.blocker_reason.clone(),
+                        blocker_class: None,
+                        unblock_action: None,
                         deferral: state.deferral.clone(),
+                        holder: state
+                            .open_claim
+                            .as_ref()
+                            .map(|claim| claim.holder.actor.clone()),
+                        claim_age_ms: state.open_claim.as_ref().map(|claim| {
+                            now.unix_millis()
+                                .saturating_sub(claim.acquired_at_ms.unix_millis())
+                        }),
+                        claim_expires_at_ms: state
+                            .open_claim
+                            .as_ref()
+                            .map(|claim| claim.expires_at_ms),
                     }
                 })
                 .collect();

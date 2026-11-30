@@ -20,13 +20,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde_json::{Value, json};
 
 /// Variables the child process must never inherit from the test session.
-const ISOLATED_ENV: [&str; 13] = [
+const ISOLATED_ENV: [&str; 16] = [
     "XDG_STATE_HOME",
     "HOME",
     "LOCALAPPDATA",
     "APPDATA",
     "OLOR_TELEMETRY",
     "OLOR_TELEMETRY_LOG",
+    "OLOR_ACTOR",
+    "OLOR_SESSION",
+    "OLOR_HARNESS",
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
@@ -99,6 +102,9 @@ impl Sandbox {
         command.env("HOME", self.home_dir());
         command.env("LOCALAPPDATA", self.state_dir());
         command.env("APPDATA", self.home_dir());
+        command.env("OLOR_ACTOR", "test-agent");
+        command.env("OLOR_SESSION", "test-session");
+        command.env("OLOR_HARNESS", "test-harness");
         for (key, value) in env {
             match value {
                 Some(value) => {
@@ -302,6 +308,210 @@ fn explicit_log_path_records_status_registration_and_attribution() {
 }
 
 #[test]
+fn write_without_attribution_is_refused_before_state_creation() {
+    let sandbox = Sandbox::new("missing-attribution");
+    let repository = sandbox.git_repo("repository");
+    let run = sandbox.run_env(
+        &[
+            "repo",
+            "register",
+            "--path",
+            text(&repository),
+            "--idempotency-key",
+            "missing",
+        ],
+        &[
+            ("OLOR_ACTOR", None),
+            ("OLOR_SESSION", None),
+            ("OLOR_HARNESS", None),
+        ],
+    );
+    let error = run.json();
+    assert_eq!(run.exit, 2);
+    assert_eq!(error["error"]["code"], json!("usage"));
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("--actor"));
+    assert!(message.contains("OLOR_ACTOR"));
+    assert_eq!(error["error"]["next_actions"].as_array().unwrap().len(), 1);
+    assert!(!sandbox.sqlite_state_dir().exists());
+}
+
+#[test]
+fn a_missing_required_flag_is_not_reported_as_missing_actor() {
+    // `stage submit` carries `--actor` in its usage line. Reporting a missing
+    // `--idempotency-key` as a missing actor hides the flag the caller has to
+    // add, so the attribution nudge must only fire when actor is the sole
+    // missing argument.
+    let sandbox = Sandbox::new("missing-flag-not-actor");
+    let run = sandbox.run_env(
+        &[
+            "stage",
+            "submit",
+            "stage_00000000-0000-7000-8000-000000000000",
+            "--claim-id",
+            "claim_00000000-0000-7000-8000-000000000000",
+            "--generation",
+            "1",
+            "--outcome",
+            "blocked",
+            "--blocker-class",
+            "external",
+            "--unblock-action",
+            "unblock",
+            "--actor",
+            "test-agent",
+            "--session",
+            "test-session",
+            "--harness",
+            "test-harness",
+        ],
+        &[],
+    );
+    let error = run.json();
+    assert_eq!(run.exit, 2);
+    assert_eq!(error["error"]["code"], json!("usage"));
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("--idempotency-key"), "message: {message}");
+    assert!(!message.contains("missing actor"), "message: {message}");
+}
+
+#[test]
+fn environment_attribution_is_stored_logged_and_overridden_by_explicit_flags() {
+    let sandbox = Sandbox::new("env-attribution");
+    let first_repo = sandbox.git_repo("first-repository");
+    let first = sandbox.run_env(
+        &[
+            "repo",
+            "register",
+            "--path",
+            text(&first_repo),
+            "--idempotency-key",
+            "env-register",
+        ],
+        &[
+            ("OLOR_ACTOR", Some("env-actor")),
+            ("OLOR_SESSION", Some("env-session")),
+            ("OLOR_HARNESS", Some("env-harness")),
+            ("OLOR_TELEMETRY_LOG", Some(text(&sandbox.events_file()))),
+        ],
+    );
+    assert_eq!(first.exit, 0, "{}", first.stdout);
+
+    let db = rusqlite::Connection::open(sandbox.sqlite_state_dir().join("olorin.sqlite3"))
+        .expect("open created sqlite database");
+    let row: (String, Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT registered_by_actor, registered_by_session, registered_by_harness FROM repositories",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read registered attribution");
+    assert_eq!(
+        row,
+        (
+            "env-actor".into(),
+            Some("env-session".into()),
+            Some("env-harness".into())
+        )
+    );
+    drop(db);
+
+    let read = sandbox.run_env(
+        &["status", "--path", text(&first_repo)],
+        &[
+            ("OLOR_ACTOR", None),
+            ("OLOR_SESSION", None),
+            ("OLOR_HARNESS", None),
+        ],
+    );
+    assert_eq!(read.exit, 0, "{}", read.stdout);
+
+    let second_repo = sandbox.git_repo("second-repository");
+    let second = sandbox.run_env(
+        &[
+            "repo",
+            "register",
+            "--path",
+            text(&second_repo),
+            "--idempotency-key",
+            "flag-register",
+            "--actor",
+            "flag-actor",
+        ],
+        &[
+            ("OLOR_ACTOR", Some("env-actor")),
+            ("OLOR_SESSION", Some("env-session")),
+            ("OLOR_HARNESS", Some("env-harness")),
+            ("OLOR_TELEMETRY_LOG", Some(text(&sandbox.events_file()))),
+        ],
+    );
+    assert_eq!(second.exit, 0, "{}", second.stdout);
+    let db = rusqlite::Connection::open(sandbox.sqlite_state_dir().join("olorin.sqlite3"))
+        .expect("reopen sqlite database");
+    let override_row: (String, Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT registered_by_actor, registered_by_session, registered_by_harness FROM repositories WHERE registered_by_actor = ?1",
+            ["flag-actor"],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read explicit-flag attribution");
+    assert_eq!(
+        override_row,
+        (
+            "flag-actor".into(),
+            Some("env-session".into()),
+            Some("env-harness".into())
+        )
+    );
+    let events = read_events(&sandbox.events_file());
+    assert_eq!(events[0]["actor"], json!("env-actor"));
+    assert_eq!(events[0]["session"], json!("env-session"));
+    assert_eq!(events[0]["harness"], json!("env-harness"));
+}
+
+#[test]
+fn whitespace_attribution_is_refused_but_reads_need_no_attribution() {
+    let sandbox = Sandbox::new("blank-attribution");
+    let repository = sandbox.git_repo("repository");
+    let rejected = sandbox.run_env(
+        &[
+            "repo",
+            "register",
+            "--path",
+            text(&repository),
+            "--idempotency-key",
+            "blank",
+            "--actor",
+            "agent",
+        ],
+        &[
+            ("OLOR_ACTOR", None),
+            ("OLOR_SESSION", Some("   ")),
+            ("OLOR_HARNESS", Some("harness")),
+        ],
+    );
+    assert_eq!(rejected.exit, 2, "{}", rejected.stdout);
+    assert_eq!(rejected.json()["error"]["code"], json!("usage"));
+    assert!(
+        rejected.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--session")
+    );
+    assert!(!sandbox.sqlite_state_dir().exists());
+
+    let read = sandbox.run_env(
+        &["status", "--path", text(&repository)],
+        &[
+            ("OLOR_ACTOR", None),
+            ("OLOR_SESSION", None),
+            ("OLOR_HARNESS", None),
+        ],
+    );
+    assert_eq!(read.exit, 0, "{}", read.stdout);
+}
+
+#[test]
 fn v02_commands_and_stage_add_record_telemetry_attribution() {
     let sandbox = Sandbox::new("v02-commands");
     let work = sandbox.run_logged(&[
@@ -373,6 +583,8 @@ fn v02_commands_and_stage_add_record_telemetry_attribution() {
         &stage_id,
         "--reason",
         "later",
+        "--snooze-ms",
+        "100000",
         "--expected-stage-version",
         "1",
         "--idempotency-key",

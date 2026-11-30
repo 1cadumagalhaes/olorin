@@ -510,6 +510,9 @@ impl Database {
             let mut rows = stmt.query(rusqlite::params_from_iter(bindings)).map_err(|e| super::conn::sql_failure(&db.db_path, "read evidence listing", e))?;
             let mut evidence = Vec::new();
             while let Some(row) = rows.next().map_err(|e| super::conn::sql_failure(&db.db_path, "read evidence listing", e))? { evidence.push(codec::evidence_record(row)?); }
+            drop(rows);
+            drop(stmt);
+            super::context::enrich_evidence(&db.conn, &db.db_path, &mut evidence)?;
             let has_more = evidence.len() > limit as usize;
             if has_more { evidence.pop(); }
             let next_cursor = if has_more { evidence.last().map(|item| { let mut key = item.created_at_ms.unix_millis().to_be_bytes().to_vec(); key.extend_from_slice(&item.id.to_blob()); super::encode_page_cursor(b'e', &key) }) } else { None };
@@ -521,7 +524,7 @@ impl Database {
         self.read_snapshot(|db| {
             let finding = load_finding(&db.conn, &db.db_path, finding)?
                 .ok_or_else(|| finding_not_found(finding))?;
-            let evidence = query_related(
+            let mut evidence = query_related(
                 &db.conn,
                 &db.db_path,
                 "SELECT * FROM evidence WHERE finding_id = ?1 ORDER BY created_at_ms, id",
@@ -529,6 +532,7 @@ impl Database {
                 "read finding evidence",
                 codec::evidence_record,
             )?;
+            super::context::enrich_evidence(&db.conn, &db.db_path, &mut evidence)?;
             let external_refs = query_related(
                 &db.conn,
                 &db.db_path,

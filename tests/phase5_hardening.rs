@@ -415,9 +415,12 @@ fn submit_request(
         claim_id: claim.claim.id,
         generation: claim.claim.generation,
         outcome: SubmitOutcomeKind::Succeeded,
-        reason: None,
+        reason: Some("docs only".to_owned()),
+        blocker_class: None,
+        unblock_action: None,
         self_accept,
         complete_task,
+        no_evidence: true,
     }
 }
 
@@ -1253,6 +1256,9 @@ fn idempotency_matrix_covers_durable_context_writes() {
         inline_text: Some("900ms".to_owned()),
         description: Some("one timing sample".to_owned()),
         source: Some("cargo test".to_owned()),
+        artifact: None,
+        sha256: None,
+        media_type: None,
     };
     let mut modified = request.clone();
     modified.inline_text = Some("1200ms".to_owned());
@@ -1394,8 +1400,11 @@ fn idempotency_key_reuse_across_operations_conflicts() {
             generation: claim.claim.generation,
             outcome: SubmitOutcomeKind::Succeeded,
             reason: None,
+            blocker_class: None,
+            unblock_action: None,
             self_accept: false,
             complete_task: false,
+            no_evidence: false,
         }),
     );
 
@@ -1473,6 +1482,9 @@ fn idempotency_key_reuse_across_operations_conflicts() {
             inline_text: Some("cross operation".to_owned()),
             description: None,
             source: None,
+            artifact: None,
+            sha256: None,
+            media_type: None,
         }),
     );
 
@@ -1891,6 +1903,9 @@ fn degrade_to_v3(db_path: &Path) {
     raw(db_path)
         .execute_batch(
             "PRAGMA foreign_keys = OFF;
+             DROP TABLE IF EXISTS attempt_blockers;
+             DROP TABLE IF EXISTS attempt_evidence_waivers;
+             DROP TABLE IF EXISTS evidence_artifacts;
              DROP TABLE IF EXISTS task_deferrals;
              DROP TABLE IF EXISTS stage_deferrals;
              DROP TABLE IF EXISTS worktree_work_item_bindings;
@@ -2028,7 +2043,7 @@ fn migration_three_to_four_rolls_back_on_a_colliding_view() {
         reader.schema_state().expect("schema state"),
         olorin::storage::SchemaState::Older {
             found: 3,
-            required: 5,
+            required: 6,
         }
     );
     drop(reader);
@@ -2039,7 +2054,7 @@ fn migration_three_to_four_rolls_back_on_a_colliding_view() {
         .execute_batch("DROP VIEW worktree_work_item_bindings;")
         .expect("remove the colliding view");
     let migrated = Database::open_read_write(&db_path).expect("the clean migration succeeds");
-    assert_eq!(user_version(&db_path), 5);
+    assert_eq!(user_version(&db_path), 6);
     assert_eq!(
         migrated.describe_task(task).expect("task show").task.id,
         task,

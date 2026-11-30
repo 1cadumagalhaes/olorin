@@ -46,8 +46,14 @@ impl Sandbox {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
+            .env_remove("OLOR_ACTOR")
+            .env_remove("OLOR_SESSION")
+            .env_remove("OLOR_HARNESS")
             .env("HOME", self.0.join("home"))
             .env("XDG_STATE_HOME", self.0.join("state"))
+            .env("OLOR_ACTOR", "test-agent")
+            .env("OLOR_SESSION", "test-session")
+            .env("OLOR_HARNESS", "test-harness")
             .env("OLOR_TELEMETRY", "0");
         if let Some(dir) = cwd {
             cmd.current_dir(dir);

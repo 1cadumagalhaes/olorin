@@ -89,6 +89,12 @@ impl Database {
                     .with_detail("field", json!("until")),
             );
         }
+        if request.until_ms.is_none() && request.snooze_ms.is_none() {
+            return Err(
+                OlorError::usage("stage defer requires --until or --snooze-ms")
+                    .with_detail("field", json!("until")),
+            );
+        }
         if request.claim_id.is_some() != request.generation.is_some() {
             return Err(
                 OlorError::usage("--claim-id and --generation must be provided together")
@@ -647,7 +653,7 @@ mod tests {
                 actor: Fixture::actor(),
                 stage_id: f.stage,
                 reason: "pause".into(),
-                until_ms: None,
+                until_ms: Some(Timestamp::from_unix_millis(9_999_999_999_999)),
                 snooze_ms: None,
                 expected_stage_version: Version::new(1).unwrap(),
                 claim_id: Some(claimed.claim.id),

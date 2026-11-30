@@ -10,8 +10,10 @@ the binary is right and this file is a bug.
   `olor task show <TASK>`.
 - `W` marks a **write** verb. Every write also requires, exactly once:
   `--idempotency-key <KEY> --actor <NAME>`. Those two are not repeated below.
-- Every write verb also accepts the optional advisory pair
-  `--session <ID> --harness <ID>` uniformly.
+- Every write verb also accepts `--session <ID> --harness <ID>` uniformly.
+  The required `--actor`, `--session`, and `--harness` values fall back to
+  `OLOR_ACTOR`, `OLOR_SESSION`, and `OLOR_HARNESS`; explicit flags take precedence,
+  and every write is refused if any resolved value is blank.
 - `--db-path <PATH>` is global: it may appear before or after the subcommand.
 - Read verbs (`status`, `inspect`, `list`, `show`) take no key, no actor, and
   never write.
@@ -91,13 +93,13 @@ registered repository; otherwise it carries `repository_id`,
 `bound_work_item_id`, `active_tasks`, `active_tasks_total`,
 `active_tasks_has_more`, `stage_counts` (`eligible`,
 `externally_blocked`, `deferred`, `accepted`, `claimed`, `stale`, `submitted`,
-`blocked_by_dependencies`) and `unresolved_findings`. Each `active_tasks` entry
+`blocked_by_dependencies`, `externally_blocked_unclassified`) and `unresolved_findings`. Each `active_tasks` entry
 carries `task_id`, `work_item_id`, `title`, `owner`, `default_approver`,
 `deferred`, `required_accepted`, `required_total`, `eligible_stage_ids`,
 `claimed_stage_ids`, `stale_stage_ids`, `submitted_stage_ids`,
 `externally_blocked_stage_ids`, `deferred_stage_ids`, and `stages` (active
 stages with `stage_id`, `title`, `required`, `state`, `assignee`,
-`effective_approver`, `blocker_reason`, `deferral`). `--work` restricts to one
+`effective_approver`, `blocker_reason`, `blocker_class`, `unblock_action`, `deferral`). Blocker fields are null outside `externally_blocked` and for legacy v5 attempts. `--work` restricts to one
 work item; `--owner` restricts `active_tasks` (and `stage_counts`) to tasks
 owned by that actor.
 
@@ -233,7 +235,7 @@ olor stage add --task <TASK_ID> --title <TITLE> (--required | --optional)
                --expected-task-version <N> [--description <TEXT>]                W
 olor stage graph apply --task <TASK> --expected-task-version <EXPECTED_TASK_VERSION>
                        (--file <FILE> | --json <JSON>)                           W
-olor stage defer <STAGE> --reason <REASON> [--snooze-ms <SNOOZE_MS> | --until <UNTIL>]
+olor stage defer <STAGE> --reason <REASON> (--snooze-ms <SNOOZE_MS> | --until <UNTIL>)
                  --expected-stage-version <EXPECTED_STAGE_VERSION>
                  [--claim-id <CLAIM_ID> --generation <GENERATION>]               W
 olor stage resume <STAGE> --expected-stage-version <EXPECTED_STAGE_VERSION>      W
@@ -263,6 +265,7 @@ olor stage transfer <STAGE> --claim-id <CLAIM_ID> --generation <G> --to <ACTOR>
                     [--lease-ms <MS>] [--reason <TEXT>]                          W
 olor stage submit <STAGE> --claim-id <CLAIM_ID> --generation <G>
                   --outcome <succeeded|failed|blocked> [--reason <TEXT>]
+                  [--blocker-class <external|deprioritized|failed>] [--unblock-action <TEXT>]
                   [--self-accept] [--complete-task]                              W
 ```
 
@@ -301,9 +304,8 @@ olor stage reject <STAGE> --attempt <ATTEMPT_ID> --reason <TEXT>                
   fields anywhere in the spec are refused with `usage` (exit 2) — a misspelt
   `edges`/`depend_on` never yields a silently edge-free graph. Returns
   `task_version`, `key_to_stage_id`, `stages`, `dependencies`, `applied`.
-- `stage defer`: `--until` (RFC3339 timestamp, must be `> now`, else
-  `defer_until_in_past`/5) and `--snooze-ms` (positive milliseconds) are
-  mutually exclusive; omit both for an indefinite deferral. `--claim-id` and
+- `stage defer`: exactly one of `--until` (RFC3339 timestamp, must be `> now`, else
+  `defer_until_in_past`/5) or `--snooze-ms` (positive milliseconds) is required. `--claim-id` and
   `--generation` must be provided together to atomically release the open claim
   (holder, owner, or editor) and defer the stage; without them, an open claim
   fails with `stage_has_active_attempt`/5. `--until` accepts at most nine
@@ -318,7 +320,7 @@ olor stage reject <STAGE> --attempt <ATTEMPT_ID> --reason <TEXT>                
   `release` is holder, owner or editor (`actor_not_holder_or_editor`, 5);
   `recover`/`transfer` are owner or editor; `claim` is the assignee when one is
   set, anyone when unassigned (`actor_not_assignee`, 5; `actor_not_owner_or_editor`, 5).
-- `--reason` is mandatory for `--outcome failed|blocked`, `stage defer`, `task defer`, and `stage reject`.
+- `--reason` is mandatory for `--outcome failed|blocked`, `stage defer`, `task defer`, and `stage reject`. `blocked` also requires `--blocker-class external` and a distinct `--unblock-action`; deprioritized must use `stage defer`, while failed must use `--outcome failed`.
 - Fencing: every post-claim verb takes the `(claim_id, generation)` pair from
   the claim response. A superseded pair → `conflict`/4 `claim_fenced`.
 - `stage show` returns `stage`, `dependencies`, `effective_approver`,

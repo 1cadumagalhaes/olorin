@@ -5,7 +5,7 @@ description: Use olor for multi-step or multi-agent work, task/stage DAGs, defer
 
 # Olorin (`olor`)
 
-Olorin v0.2 uses Schema v5. `olor` records work and validates transitions. It does not run agents or choose the next step. Read state, choose an allowed transition, and write it with a unique idempotency key.
+Olorin v0.2 uses Schema v6. `olor` records work and validates transitions. It does not run agents or choose the next step. Read state, choose an allowed transition, and write it with a unique idempotency key.
 
 ## Envelope and exit codes
 
@@ -85,7 +85,7 @@ olor evidence add --attempt <ATT> --batch-json '[{"kind":"test","inline":"<comma
 olor stage submit <STAGE> --claim-id <CLAIM> --generation <G> --outcome succeeded --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
 ```
 
-Single evidence uses `--kind <KIND>` and at least one of `--inline <TEXT>` or `--ref <TEXT>`. Record concrete outputs, not claims that a check passed.
+Single evidence uses `--kind <KIND>` and one of `--inline <TEXT>`, `--ref <TEXT>`, or `--artifact <URI> --sha256 <HEX>`. Before `succeeded`, attach concrete artifact evidence (a real frame, measurement, or artifact URI with digest), not merely a claim that a check passed. If evidence genuinely cannot be produced, use `stage submit --outcome succeeded --no-evidence --reason "..."` to record the waiver. Evidence added after task closure is marked late; defects discovered then belong on a finding.
 
 Never use `--self-accept` on non-trivial code, infrastructure, or validation stages. With `--approver reviewer`, Olorin refuses the whole call with `actor_not_approver`: nothing is submitted, the claim stays open and the attempt stays `active`. Submit again without `--self-accept` and let the approver decide.
 
@@ -107,14 +107,14 @@ olor evidence add --attempt <ATT> --kind handoff --inline "<done, changed files,
 ### Step D. Handle the three waiting states
 
 - `blocked_by_dependencies` means a DAG predecessor is not accepted. Continue eligible peer stages.
-- `externally_blocked` means a human or external action is needed. Submit with `--outcome blocked` and a specific reason that names the blocker and exact user action:
+- `externally_blocked` means a human or external action is needed. Submit only with `--blocker-class external`, a specific `--reason`, and a distinct `--unblock-action` describing the exact action needed:
 
   ```sh
-  olor stage submit <STAGE> --claim-id <CLAIM> --generation <G> --outcome blocked --reason "<external blocker; exact user action needed>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+  olor stage submit <STAGE> --claim-id <CLAIM> --generation <G> --outcome blocked --blocker-class external --reason "<blocker>" --unblock-action "<exact user action>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
   ```
 
-  The stage becomes ineligible. Resume only after the blocker clears, with `olor stage claim <STAGE> --resume-blocked --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`.
-- `deferred` means temporary deprioritization, or "agora não". Defer a stage with `olor stage defer <STAGE> --reason "<why>" --expected-stage-version <N> [--snooze-ms <MS> | --until <RFC3339>] [--claim-id <CLAIM> --generation <G>]`. Defer a task with `olor task defer <TASK> --reason "<why>" --expected-version <N> [--snooze-ms <MS> | --until <RFC3339>]`. Add write attribution and a unique key to either command. Snoozes expire by clock on read. Resume early with `stage resume`, `task resume`, or claim with `--resume-deferred`. Required deferred stages still block task completion.
+  `deprioritized` must use `stage defer`; `failed` must use `--outcome failed`. The stage becomes ineligible. Resume only after the blocker clears, with `olor stage claim <STAGE> --resume-blocked --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`.
+- `deferred` means temporary deprioritization, or "agora não". Defer a stage with `olor stage defer <STAGE> --reason "<why>" --expected-stage-version <N> (--snooze-ms <MS> | --until <RFC3339>) [--claim-id <CLAIM> --generation <G>]`. Defer a task with `olor task defer <TASK> --reason "<why>" --expected-version <N> [--snooze-ms <MS> | --until <RFC3339>]`. Add write attribution and a unique key to either command. Snoozes expire by clock on read. Resume early with `stage resume`, `task resume`, or claim with `--resume-deferred`. Required deferred stages still block task completion.
 
 Never mark unfinished self-runnable work blocked or deferred.
 
@@ -122,7 +122,7 @@ Never mark unfinished self-runnable work blocked or deferred.
 
 When integration, tests, or review finds a defect or missing work, add required stages with `olor stage graph apply`. Reference existing `stage_<uuid>` values in `depends_on` where a new stage consumes existing work. Do not leave required gaps in prose. Put out-of-scope issues in `olor finding add --repository <REPO> --title "<issue>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`; filter them with `olor finding list --work <WORK>`, `--task <TASK>`, or `--stage <STAGE>`.
 
-Before stopping, re-read `olor status --path .`, optionally with `--work <WORK> --owner <ACTOR>`. Continue while any `eligible`, `submitted`, or `stale` stages remain. Complete the task with `olor task complete <TASK> --expected-version <N> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` only when every required stage is accepted with `evidence_count > 0` and no newly discovered work remains. Stop early only when nothing is runnable: every remaining open stage is `deferred`, `externally_blocked`, or `blocked_by_dependencies` through a chain that ends in a documented external blocker or deferral. Do not fabricate a deferral on a transitively blocked stage just to satisfy the rule. Surface each blocker and the exact user action needed.
+Before stopping, re-read `olor status --path .`, optionally with `--work <WORK> --owner <ACTOR>`. Continue while any `eligible`, `submitted`, or `stale` stages remain. Complete the task with `olor task complete <TASK> --expected-version <N> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` only when every required stage is accepted with `evidence_count > 0` and no newly discovered work remains. Stop early only when nothing is runnable: every remaining open stage is `deferred` with `until_ms`, `externally_blocked` with `unblock_action`, or `blocked_by_dependencies` through a chain that ends in one of those checkable states. Do not fabricate a deferral on a transitively blocked stage just to satisfy the rule. Surface each blocker and the exact user action needed.
 
 ## 3. Worker
 

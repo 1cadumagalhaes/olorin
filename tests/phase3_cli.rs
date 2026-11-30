@@ -34,11 +34,12 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use olorin::ids::{ClaimId, StageId};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 /// Environment variables that could leak the developer's real state, HOME or
 /// Git repository into a test process.
-const ISOLATED_ENV: [&str; 9] = [
+const ISOLATED_ENV: [&str; 12] = [
     "XDG_STATE_HOME",
     "HOME",
     "GIT_DIR",
@@ -48,6 +49,9 @@ const ISOLATED_ENV: [&str; 9] = [
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CEILING_DIRECTORIES",
+    "OLOR_ACTOR",
+    "OLOR_SESSION",
+    "OLOR_HARNESS",
 ];
 
 /// Short lease used by the wall-clock test; the sleep beside it must be longer
@@ -102,6 +106,9 @@ impl Sandbox {
         }
         command.env("XDG_STATE_HOME", self.state_dir());
         command.env("HOME", self.root.join("home"));
+        command.env("OLOR_ACTOR", "test-agent");
+        command.env("OLOR_SESSION", "test-session");
+        command.env("OLOR_HARNESS", "test-harness");
         command.arg("--db-path").arg(db);
         command
             .stdin(Stdio::null())
@@ -146,6 +153,12 @@ impl Sandbox {
             outcome,
         ];
         args.extend_from_slice(extra);
+        if outcome == "succeeded" && !extra.contains(&"--no-evidence") {
+            args.push("--no-evidence");
+            if !extra.contains(&"--reason") {
+                args.extend_from_slice(&["--reason", "legacy test fixture has no evidence"]);
+            }
+        }
         args.extend_from_slice(&["--actor", actor, "--idempotency-key", key]);
         self.run(&args)
     }
@@ -386,6 +399,43 @@ fn claim(sandbox: &Sandbox, stage: &str, actor: &str, key: &str, lease_ms: Optio
 }
 
 /// Submit with `--outcome`, forwarding any extra flags (`--self-accept`, ...).
+fn schema_v5_row_counts(path: &Path) -> Vec<(String, i64)> {
+    let connection = Connection::open(path).expect("open schema-v5 fixture");
+    [
+        "repositories",
+        "repository_remotes",
+        "worktrees",
+        "idempotency_keys",
+        "work_items",
+        "work_item_repositories",
+        "tasks",
+        "task_editors",
+        "stages",
+        "stage_dependencies",
+        "task_closures",
+        "stage_assignments",
+        "stage_supersessions",
+        "attempts",
+        "claims",
+        "findings",
+        "evidence",
+        "external_refs",
+        "worktree_work_item_bindings",
+        "stage_deferrals",
+        "task_deferrals",
+    ]
+    .iter()
+    .map(|table| {
+        let count = connection
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .expect("count fixture rows");
+        ((*table).to_owned(), count)
+    })
+    .collect()
+}
+
 fn show_stage(sandbox: &Sandbox, stage: &str) -> Value {
     sandbox.run(&["stage", "show", stage]).ok()
 }
@@ -1846,6 +1896,10 @@ fn malformed_invocations_are_usage_errors_that_create_nothing() {
             "blocked",
             "--reason",
             "blocked on review",
+            "--blocker-class",
+            "external",
+            "--unblock-action",
+            "resume after review clears",
             "--self-accept",
             "--actor",
             "me",
@@ -2079,6 +2133,136 @@ fn malformed_invocations_are_usage_errors_that_create_nothing() {
         status["workflow"]["summary"].is_null(),
         "workflow should have no summary for an unregistered path: {status}"
     );
+}
+
+#[test]
+fn status_json_stays_backwards_compatible_for_existing_fields() {
+    let sandbox = Sandbox::new("status-claim-attribution");
+    let repository = sandbox.root.join("repository");
+    fs::create_dir_all(&repository).expect("repository directory");
+    let output = Process::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&repository)
+        .output()
+        .expect("git is required for the CLI tests");
+    assert!(output.status.success(), "git init failed");
+    let repo_path = repository.to_str().expect("repo path");
+    let repo = sandbox
+        .run(&[
+            "repo",
+            "register",
+            "--idempotency-key",
+            "status-register",
+            "--actor",
+            "owner-1",
+            "--path",
+            repo_path,
+        ])
+        .ok();
+    let work = sandbox
+        .run(&[
+            "work",
+            "create",
+            "--idempotency-key",
+            "status-work",
+            "--actor",
+            "owner-1",
+            "--title",
+            "Status claims",
+            "--repository",
+            id_of(&repo, "/repository/id").as_str(),
+        ])
+        .ok();
+    let work = id_of(&work, "/work_item/id");
+    let (task, version) = create_task(&sandbox, &work, "Status claims", "status-task");
+    let (claimed_stage, version) = add_stage(
+        &sandbox,
+        &task,
+        "Claimed stage",
+        true,
+        version,
+        "status-stage-claimed",
+    );
+    let (open_stage, _) = add_stage(
+        &sandbox,
+        &task,
+        "Open stage",
+        true,
+        version,
+        "status-stage-open",
+    );
+    claim(
+        &sandbox,
+        &claimed_stage,
+        "claim-holder",
+        "status-claim",
+        Some(40),
+    );
+
+    let status = || {
+        sandbox
+            .run(&[
+                "status",
+                "--path",
+                sandbox.root.join("repository").to_str().expect("repo path"),
+            ])
+            .ok()
+    };
+    std::thread::sleep(Duration::from_millis(5));
+    let result = status();
+    let task_json = &result["workflow"]["summary"]["active_tasks"][0];
+    let claimed = task_json["stages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("stages missing from {result}"))
+        .iter()
+        .find(|stage| stage["stage_id"] == json!(claimed_stage))
+        .expect("claimed stage");
+    let open = task_json["stages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("stages missing from {result}"))
+        .iter()
+        .find(|stage| stage["stage_id"] == json!(open_stage))
+        .expect("open stage");
+    assert_eq!(claimed["holder"], json!("claim-holder"));
+    assert!(claimed["claim_age_ms"].as_i64().unwrap() > 0);
+    assert!(claimed["claim_expires_at_ms"].is_i64());
+    assert!(open["holder"].is_null());
+    assert!(open["claim_age_ms"].is_null());
+    assert!(open["claim_expires_at_ms"].is_null());
+    // Existing status keys remain present and retain their prior JSON shapes.
+    for field in [
+        "stage_id",
+        "title",
+        "required",
+        "state",
+        "assignee",
+        "effective_approver",
+        "blocker_reason",
+        "blocker_class",
+        "unblock_action",
+        "deferral",
+    ] {
+        assert!(
+            claimed.get(field).is_some(),
+            "existing field {field} missing: {claimed}"
+        );
+    }
+    assert!(task_json["stale_stage_ids"].is_array());
+
+    std::thread::sleep(STALE_SLEEP);
+    let stale_result = status();
+    let stale_task = &stale_result["workflow"]["summary"]["active_tasks"][0];
+    let stale_stage = stale_task["stages"]
+        .as_array()
+        .expect("stages")
+        .iter()
+        .find(|stage| stage["stage_id"] == json!(claimed_stage))
+        .expect("stale stage");
+    assert_eq!(stale_stage["state"], json!("stale"));
+    assert_eq!(stale_stage["holder"], json!("claim-holder"));
+    assert!(stale_stage["claim_age_ms"].as_i64().unwrap() > 0);
+    assert!(stale_stage["claim_expires_at_ms"].is_i64());
+    assert_eq!(stale_task["stale_stage_ids"], json!([claimed_stage]));
 }
 
 // ---------------------------------------------------------------------------
@@ -2375,6 +2559,205 @@ fn an_assignee_restricts_claiming_until_it_is_cleared() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn blocker_class_errors_route_to_defer_failed_or_require_an_action() {
+    let sandbox = Sandbox::new("typed-blocker-errors");
+    let work = seed_work_item(&sandbox);
+    let (task, version) = create_task(&sandbox, &work, "Blocker classes", "task-blocker-classes");
+    let (deprioritized_stage, version) = add_stage(
+        &sandbox,
+        &task,
+        "deprioritized",
+        true,
+        version,
+        "add-deprioritized",
+    );
+    let (failed_stage, version) =
+        add_stage(&sandbox, &task, "failed", true, version, "add-failed-class");
+    let (missing_action_stage, _) = add_stage(
+        &sandbox,
+        &task,
+        "missing action",
+        true,
+        version,
+        "add-missing-action",
+    );
+
+    for (stage, actor_name, claim_key, outcome_key, class, expected_reason) in [
+        (
+            &deprioritized_stage,
+            "worker-d",
+            "claim-deprioritized",
+            "submit-deprioritized",
+            "deprioritized",
+            "blocker_class_deprioritized",
+        ),
+        (
+            &failed_stage,
+            "worker-f",
+            "claim-failed-class",
+            "submit-failed-class",
+            "failed",
+            "blocker_class_failed",
+        ),
+    ] {
+        let claimed = claim(&sandbox, stage, actor_name, claim_key, None);
+        let error = sandbox
+            .submit(
+                stage,
+                Fence {
+                    claim: &id_of(&claimed, "/claim/id"),
+                    generation: 1,
+                },
+                "blocked",
+                &["--reason", "not external", "--blocker-class", class],
+                actor_name,
+                outcome_key,
+            )
+            .failure_reason(2, "usage", expected_reason);
+        assert!(error["next_actions"][0]["hint"].as_str().unwrap().contains(
+            if class == "deprioritized" {
+                "--until"
+            } else {
+                "--outcome failed"
+            }
+        ));
+    }
+
+    let claimed = claim(
+        &sandbox,
+        &missing_action_stage,
+        "worker-a",
+        "claim-missing-action",
+        None,
+    );
+    let error = sandbox
+        .submit(
+            &missing_action_stage,
+            Fence {
+                claim: &id_of(&claimed, "/claim/id"),
+                generation: 1,
+            },
+            "blocked",
+            &["--reason", "external", "--blocker-class", "external"],
+            "worker-a",
+            "submit-missing-action",
+        )
+        .failure(2, "usage");
+    assert_eq!(error["details"]["field"], json!("unblock_action"));
+}
+
+#[test]
+fn v5_blocked_attempts_read_as_unclassified_and_still_refuse_claim() {
+    let sandbox = Sandbox::new("legacy-blocked");
+    let work = seed_work_item(&sandbox);
+    let (task, version) = create_task(&sandbox, &work, "Legacy blocker", "task-legacy-blocker");
+    let (stage, _) = add_stage(
+        &sandbox,
+        &task,
+        "blocked",
+        true,
+        version,
+        "add-legacy-blocker",
+    );
+    let claimed = claim(&sandbox, &stage, "worker", "claim-legacy-blocker", None);
+    let submitted = sandbox
+        .submit(
+            &stage,
+            Fence {
+                claim: &id_of(&claimed, "/claim/id"),
+                generation: 1,
+            },
+            "blocked",
+            &[
+                "--reason",
+                "waiting",
+                "--blocker-class",
+                "external",
+                "--unblock-action",
+                "publish dependency",
+            ],
+            "worker",
+            "submit-legacy-blocker",
+        )
+        .ok();
+    let attempt_id = submitted["attempt"]["id"].as_str().expect("attempt id");
+    sandbox
+        .run(&[
+            "evidence",
+            "add",
+            "--attempt",
+            attempt_id,
+            "--kind",
+            "test",
+            "--inline",
+            "legacy evidence",
+            "--idempotency-key",
+            "legacy-evidence",
+            "--actor",
+            "worker",
+        ])
+        .ok();
+
+    let before_counts = schema_v5_row_counts(&sandbox.db_path());
+    Connection::open(sandbox.db_path()).expect("open fixture")
+        .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE attempt_blockers; DROP TABLE attempt_evidence_waivers; DROP TABLE evidence_artifacts; PRAGMA user_version=5;")
+        .expect("downgrade fixture to v5");
+    sandbox
+        .run(&["stage", "show", &stage])
+        .failure(6, "migration_required");
+    let repo_path = sandbox.root.join("repository");
+    sandbox
+        .run(&["status", "--path", repo_path.to_str().expect("repo path")])
+        .failure(6, "migration_required");
+    sandbox.run(&["migrate"]).ok();
+    assert_eq!(
+        schema_v5_row_counts(&sandbox.db_path()),
+        before_counts,
+        "migration preserves every v5 table row count"
+    );
+    let evidence_rows: i64 = Connection::open(sandbox.db_path())
+        .expect("open migrated fixture")
+        .query_row("SELECT COUNT(*) FROM evidence", [], |row| row.get(0))
+        .expect("count evidence");
+    assert_eq!(evidence_rows, 1, "migration preserves pre-v6 evidence rows");
+
+    let shown = show_stage(&sandbox, &stage);
+    assert_eq!(shown["state"], json!("externally_blocked"));
+    assert!(
+        shown["attempts"][0].get("blocker").is_none(),
+        "legacy blocker stays unclassified"
+    );
+    let refusal = sandbox
+        .run(&[
+            "stage",
+            "claim",
+            &stage,
+            "--actor",
+            "worker",
+            "--idempotency-key",
+            "legacy-blocked-claim",
+        ])
+        .failure_reason(5, "invalid_transition", "stage_externally_blocked");
+    assert!(refusal["details"]["blocker_class"].is_null());
+    assert!(refusal["details"]["unblock_action"].is_null());
+    let defer = sandbox.run(&[
+        "stage",
+        "defer",
+        &stage,
+        "--reason",
+        "later",
+        "--expected-stage-version",
+        "1",
+        "--idempotency-key",
+        "legacy-defer-no-deadline",
+        "--actor",
+        "planner",
+    ]);
+    let error = defer.failure(2, "usage");
+    assert_eq!(error["details"]["field"], json!("until"));
+}
+
+#[test]
 fn failed_and_blocked_submissions_require_their_reason() {
     let sandbox = Sandbox::new("outcomes");
     let work = seed_work_item(&sandbox);
@@ -2415,15 +2798,69 @@ fn failed_and_blocked_submissions_require_their_reason() {
     );
 
     let blocked_claim = claim(&sandbox, &blocked_stage, "worker-2", "claim-blocks", None);
+    let fence = Fence {
+        claim: &id_of(&blocked_claim, "/claim/id"),
+        generation: 1,
+    };
+    let attempts_before = show_stage(&sandbox, &blocked_stage)["attempts"]
+        .as_array()
+        .expect("attempts")
+        .len();
+    sandbox
+        .submit(
+            &blocked_stage,
+            fence,
+            "blocked",
+            &["--reason", "waiting on review"],
+            "worker-2",
+            "submit-blocked-without-class",
+        )
+        .failure(2, "usage");
+    assert_eq!(
+        show_stage(&sandbox, &blocked_stage)["attempts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        attempts_before
+    );
+    let equal_action = sandbox
+        .submit(
+            &blocked_stage,
+            fence,
+            "blocked",
+            &[
+                "--reason",
+                "waiting on review",
+                "--blocker-class",
+                "external",
+                "--unblock-action",
+                "waiting on review",
+            ],
+            "worker-2",
+            "submit-blocked-equal-action",
+        )
+        .failure(2, "usage");
+    assert_eq!(equal_action["details"]["field"], json!("unblock_action"));
+    assert_eq!(
+        show_stage(&sandbox, &blocked_stage)["attempts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        attempts_before
+    );
     let blocked = sandbox
         .submit(
             &blocked_stage,
-            Fence {
-                claim: &id_of(&blocked_claim, "/claim/id"),
-                generation: 1,
-            },
+            fence,
             "blocked",
-            &["--reason", "waiting on review"],
+            &[
+                "--reason",
+                "waiting on review",
+                "--blocker-class",
+                "external",
+                "--unblock-action",
+                "resume after dependency publishes",
+            ],
             "worker-2",
             "submit-blocked",
         )
@@ -2446,7 +2883,12 @@ fn failed_and_blocked_submissions_require_their_reason() {
     assert_eq!(shown["eligible"], json!(false));
     assert_eq!(shown["blocker_reason"], json!("waiting on review"));
     assert_eq!(shown["attempts"].as_array().expect("attempts").len(), 1);
-    sandbox
+    assert_eq!(shown["attempts"][0]["blocker"]["class"], json!("external"));
+    assert_eq!(
+        shown["attempts"][0]["blocker"]["unblock_action"],
+        json!("resume after dependency publishes")
+    );
+    let refused = sandbox
         .run(&[
             "stage",
             "claim",
@@ -2457,6 +2899,11 @@ fn failed_and_blocked_submissions_require_their_reason() {
             "blocked-plain-claim",
         ])
         .failure_reason(5, "invalid_transition", "stage_externally_blocked");
+    assert_eq!(refused["details"]["blocker_class"], json!("external"));
+    assert_eq!(
+        refused["details"]["unblock_action"],
+        json!("resume after dependency publishes")
+    );
     let resumed = sandbox
         .run(&[
             "stage",
@@ -2470,4 +2917,32 @@ fn failed_and_blocked_submissions_require_their_reason() {
         ])
         .ok();
     assert_eq!(resumed["attempt"]["attempt_number"], json!(2));
+    let second_block = sandbox
+        .submit(
+            &blocked_stage,
+            Fence {
+                claim: &id_of(&resumed, "/claim/id"),
+                generation: 2,
+            },
+            "blocked",
+            &[
+                "--reason",
+                "dependency still unavailable",
+                "--blocker-class",
+                "external",
+                "--unblock-action",
+                "publish dependency version 2",
+            ],
+            "worker-2",
+            "blocked-again",
+        )
+        .ok();
+    assert_eq!(second_block["attempt"]["attempt_number"], json!(2));
+    let again = show_stage(&sandbox, &blocked_stage);
+    assert_eq!(again["attempts"].as_array().expect("attempts").len(), 2);
+    assert_eq!(again["attempts"][1]["blocker"]["class"], json!("external"));
+    assert_eq!(
+        again["attempts"][1]["blocker"]["unblock_action"],
+        json!("publish dependency version 2")
+    );
 }
