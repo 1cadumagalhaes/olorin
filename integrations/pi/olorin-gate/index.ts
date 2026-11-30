@@ -18,6 +18,14 @@ const GATE_BINARY = "olor";
 const GATE_TIMEOUT_MS = 1500;
 const GATE_WORK_REMAINS = 10;
 const MAX_CONTINUATIONS = 2;
+/**
+ * The identity this adapter acts under. The gate uses it to tell "I still hold a
+ * claim" from "a peer is working": the first refuses the stop, the second only
+ * reports. Fixed rather than derived, so it works in any harness without the
+ * operator exporting anything; `OLOR_ACTOR` overrides it for a session that
+ * writes under its own name.
+ */
+const GATE_ACTOR = process.env.OLOR_ACTOR ?? "pi-adapter";
 
 export type GateStage = {
   stage_id: string;
@@ -111,13 +119,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_before_settle", async (event, ctx) => {
     try {
       if (continuations >= MAX_CONTINUATIONS) return;
-      // The acting identity is what lets the gate tell "I still hold a claim"
-      // from "a peer is working". Without it the gate reports a live claim
-      // instead of refusing, which is the right answer for a turn that cannot
-      // act on someone else's lease.
-      const actor = process.env.OLOR_ACTOR;
-      const args = ["gate", "--path", ctx.cwd];
-      if (actor) args.push("--actor", actor);
+      const args = ["gate", "--path", ctx.cwd, "--actor", GATE_ACTOR];
       const run = await pi.exec(GATE_BINARY, args, {
         cwd: ctx.cwd,
         timeout: GATE_TIMEOUT_MS,

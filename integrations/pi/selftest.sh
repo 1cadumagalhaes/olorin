@@ -10,7 +10,10 @@
 #   2. an eligible required stage answers `can_stop: false`, exit 10 — the only
 #      outcome that makes the extension request a continuation;
 #   3. deferring that stage with a deadline answers `can_stop: true`, exit 0 —
-#      the extension stays quiet.
+#      the extension stays quiet;
+#   4. a live claim held by `pi-adapter` — the identity the extension passes —
+#      answers `can_stop: false`, because settling it is the session's own work,
+#      while the same claim held by another actor allows the stop.
 #
 # Usage: sh integrations/pi/selftest.sh   (OLOR_BIN=/path/to/olor overrides)
 set -eu
@@ -98,4 +101,12 @@ olor stage defer "$STAGE" --reason "selftest" --snooze-ms 3600000 \
   --expected-stage-version 1 --idempotency-key selftest-defer --actor selftest >/dev/null
 expect "a deferred stage allows a stop" 0 true
 
-echo "gate-selftest: ok (3/3)"
+# 4. A live claim: the extension's own identity refuses, a peer's does not.
+CLAIM_JSON=$(olor task create --work "$WORK" --title "hold the claim" --simple --claim \
+  --idempotency-key selftest-claim --actor pi-adapter)
+CLAIM_STAGE=$(printf '%s' "$CLAIM_JSON" | first_id stage)
+[ -n "$CLAIM_STAGE" ] || fail "could not claim a stage for the identity case from $CLAIM_JSON"
+expect "the adapter's own live claim refuses a stop" 10 false --actor pi-adapter
+expect "a live claim held elsewhere allows a stop" 0 true --actor someone-else
+
+echo "gate-selftest: ok (5/5)"

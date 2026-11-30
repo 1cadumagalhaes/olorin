@@ -81,8 +81,9 @@ which is exactly the failure mode the extension exists to make measurable.
 
 ## Acting identity
 
-The extension passes `--actor` from `OLOR_ACTOR` when it is set. That is what
-lets the gate distinguish two situations that look identical from the outside:
+The extension passes `--actor pi-adapter`, or `OLOR_ACTOR` when that is set in
+the environment that launched Pi. The identity is what lets the gate
+distinguish two situations that look identical from the outside:
 
 - **you** still hold a live claim — the turn is refused, because settling it is
   yours to do;
@@ -90,5 +91,6 @@ lets the gate distinguish two situations that look identical from the outside:
   end, since nothing you can run would change it. Recovering that claim is a
   peer or owner action once the lease expires.
 
-Without `OLOR_ACTOR` the gate cannot tell the two apart and always takes the
-second path: it reports, and never refuses on a live claim.
+For the first rule to fire, writes made in the same session have to carry the
+same name: when `OLOR_ACTOR` is unset, write with `--actor pi-adapter`. A live
+claim under any other actor is reported and never refuses.
