@@ -149,6 +149,16 @@ Read `olor stage show <STAGE>` for the effective approver and attempts, then `ol
 - Resume deferrals with `olor stage resume <STAGE> --expected-stage-version <N> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` or `olor task resume <TASK> --expected-version <N> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`. To claim a deferred stage directly, use `--resume-deferred`. To resume an external blocker, use `--resume-blocked` only after it clears.
 - Before release or transfer, attach handoff evidence as described in Step C.
 
+### When a claim has expired
+
+`olor status` reports `holder`, `claim_age_ms` and `claim_expires_at_ms` for every claimed stage, and `stale_stage_ids` for the ones whose lease ran out. Read who holds it and for how long before deciding — an expired lease held by a peer who is still working is not the same thing as one abandoned two days ago.
+
+Three cases, three different actions:
+
+- **You are the holder and the lease expired.** `renew` is refused in that state. `recover` is not yours to call: release with `olor stage release <STAGE> --claim-id <CLAIM> --generation <G> --reason "<why the work stopped>" …`, then claim again with a fresh fencing pair.
+- **You are neither owner nor editor.** There is no command for you. Escalate: name the stage id, its holder, the age from `status`, and the exact action the owner has to take (`stage recover` for that claim, or `stage transfer` to hand it to you).
+- **The stage is required and its holder is gone.** Do not wait and do not treat it as background noise. That is a blocker: report it with the stage id and the holder, and say what happens if nobody acts.
+
 ## 6. Error recovery
 
 | Exit | Reason | Action |
