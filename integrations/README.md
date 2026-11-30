@@ -8,9 +8,13 @@ reference sheet for exact flags.
 ```text
 integrations/
 ├── AGENTS.md                              # paste-ready snippet (~200 words)
+├── pi/
+│   ├── README.md                          # what the attachment does and why
+│   ├── selftest.sh                        # proves the exit-code contract, no Pi
+│   └── olorin-gate/index.ts               # Pi 1.7 extension on agent_before_settle
 └── skills/olorin/
     ├── SKILL.md                           # role playbooks, error recovery
-    └── references/commands.md             # all 43 leaf subcommands, exact flags
+    └── references/commands.md             # all 51 leaf subcommands, exact flags
 ```
 
 `skills/olorin/` is self-contained: copy that one directory anywhere and it
@@ -77,7 +81,23 @@ Verify the harness lists `olorin` under its skills. Common locations:
 Keep `references/commands.md` beside `SKILL.md`; the skill points at it
 relatively so the whole directory moves as one unit.
 
-## 3. First run in a repository
+## 3. Attach the gate to a harness
+
+The snippet tells the agent to run `olor gate`; an attachment is what makes that
+decision binding at the harness boundary. Pi 1.7 ships here:
+
+```sh
+ln -s /path/to/olorin/integrations/pi/olorin-gate ~/.pi/agent/extensions/olorin-gate
+```
+
+It runs `olor gate` on `agent_before_settle`, names the runnable stages and asks
+for at most two forced continuations per operator instruction. It fails open:
+missing binary, timeout, invalid JSON, unregistered repository or any exit other
+than 10 leave the session untouched. See
+[pi/README.md](pi/README.md), and `make gate-check` to prove the contract
+without Pi.
+
+## 4. First run in a repository
 
 ```sh
 olor status --path .            # read-only; safe anywhere, creates nothing
@@ -91,7 +111,7 @@ eligible/claimed/stale/submitted counts, and agents can pick up work from there.
 For the single-agent two-command path, the role playbooks in
 `skills/olorin/SKILL.md` are the short version.
 
-## 4. Local telemetry inspection
+## 5. Local telemetry inspection
 
 Every invocation appends one JSON line to a **local-only** log. Nothing leaves
 the machine, the event carries frozen command ids and stable error codes (never
@@ -177,13 +197,13 @@ weight, not a feature. Read #3 next: a rising `claim_fenced` or
 `actor_not_*` count means agents are fighting over state or mislabelling
 `--actor`, not that the CLI is broken.
 
-## 5. Keeping the docs honest
+## 6. Keeping the docs honest
 
 `references/commands.md` claims exact flag parity with the binary. When the CLI
 changes, re-verify mechanically rather than by eye:
 
 ```sh
-for c in status repo worktree work task stage finding evidence ref; do
+for c in status gate repo worktree work task stage finding evidence ref; do
   olor "$c" --help
 done
 ```

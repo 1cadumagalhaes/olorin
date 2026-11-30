@@ -1,0 +1,80 @@
+# Pi attachment: `olorin-gate`
+
+A Pi 1.7 extension that attaches the `olor gate` decision to the last point
+where Pi will listen: `agent_before_settle`. When the ledger says a runnable
+stage remains, the turn does not settle quietly — Pi asks the model once more,
+with the stages named.
+
+`olor` stays harness-agnostic; this file and the binary are the whole contract.
+
+## Install
+
+Symlink the extension directory where Pi discovers it (`*/index.ts`, one level
+deep). Global, all projects:
+
+```sh
+ln -s /path/to/olorin/integrations/pi/olorin-gate ~/.pi/agent/extensions/olorin-gate
+```
+
+Project-local, travels with the repository and loads once the project is
+trusted:
+
+```sh
+mkdir -p .pi/extensions
+ln -s ../../integrations/pi/olorin-gate .pi/extensions/olorin-gate   # from repo root
+```
+
+Reload with `/reload`, or restart Pi. Requirements: `olor` on `PATH`, and the
+repository registered (`olor repo register --path .`) with state in the default
+location or a `--db-path` the extension can reach.
+
+## What it does
+
+On every `agent_before_settle`:
+
+1. runs `olor gate --path <ctx.cwd>` with a 1500 ms timeout;
+2. on exit **10** with `result.gate.can_stop: false`, appends a
+   `custom_message` (`customType: "olorin-gate"`, not shown in the TUI) that
+   names each runnable stage — id, title, state, `required`, and the holder with
+   how long the claim has been open — plus the verbs that make stopping legal;
+3. sets `continue: true`, once.
+
+At most **2** forced continuations per operator instruction. The counter resets
+on the next user input (`input` from `interactive` or `rpc`, never from an
+extension), so a single instruction cannot spin in a loop, and the operator's
+next message gets the same allowance. Every continuation is a normal response
+turn: the model can work the stage, defer it, block it, accept it, or explain
+why it cannot.
+
+## It fails open
+
+The extension never breaks a session. All of these are silent: `olor` missing
+from `PATH`, a timeout or killed process, any exit code other than 10 (including
+0, 6 for a stale database, and 2 for usage), invalid JSON, a repository that is
+not registered, and any exception inside the handler. No message, no
+continuation, nothing on stderr.
+
+Exit 0 from `olor gate` is the ordinary quiet path: every open stage is
+deferred with a deadline, externally blocked with an unblock action, or
+accepted, or nothing is tracked in this repository.
+
+## Verify without Pi
+
+`integrations/pi/selftest.sh` proves the only contract the extension relies on —
+the exit code and the JSON — against a synthetic state in a temporary directory:
+
+```sh
+make gate-check          # builds the binary, then runs the fixture
+# or: OLOR_BIN=/path/to/olor sh integrations/pi/selftest.sh
+```
+
+It asserts exit 0 with no state and no state created, exit 10 with one eligible
+required stage, and exit 0 again once that stage is deferred with a deadline.
+
+## Why the cap exists
+
+`continue: true` is evaluated again after the next response, so an unconditional
+one loops forever. Two attempts is enough for a model that intends to work the
+stage; a third would only burn tokens. When the cap is reached the turn settles
+with the decision visible in telemetry (`gate` exits 10, then `agent_settled`),
+which is exactly the failure mode the extension exists to make measurable.

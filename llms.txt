@@ -69,10 +69,11 @@ Grouped by family; run `olor <family> --help` for flags, and [docs/cli-examples.
 
 ## Agent integration kit
 
-- [integrations/AGENTS.md](integrations/AGENTS.md): the paste-ready snippet for a repository's always-on agent instructions: orientation, auto-registration, actor and metadata rules, the pre-stop continuity gate and envelope wire rules.
+- [integrations/AGENTS.md](integrations/AGENTS.md): the paste-ready snippet for a repository's always-on agent instructions: orientation, auto-registration, actor and metadata rules, the pre-stop gate (`olor gate`, exit 10) and envelope wire rules.
 - [integrations/skills/olorin/SKILL.md](integrations/skills/olorin/SKILL.md): role playbooks: coordinator and worker loops, DAG shapes, evidence-backed review, deferral and blocker discipline.
 - [integrations/skills/olorin/references/commands.md](integrations/skills/olorin/references/commands.md): the per-verb reference the skill points into.
-- [integrations/README.md](integrations/README.md): how to install the snippet and skill, first run in a repository, and local telemetry inspection.
+- [integrations/README.md](integrations/README.md): how to install the snippet, skill and harness attachments, first run in a repository, and local telemetry inspection.
+- [integrations/pi/README.md](integrations/pi/README.md): the Pi 1.7 extension that runs `olor gate` on `agent_before_settle`, its two-continuation cap, and its fail-open rules.
 
 ## Optional
 
