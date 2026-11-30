@@ -45,7 +45,7 @@ gate-check: build
 site:
 	pnpm --dir site build
 
-## site-check: build and verify static routes, links, unslop, and weight budgets
+## site-check: build and verify static routes, links, unslop, per-page transfer and payload budgets
 site-check: site
 	node scripts/check-site.mjs
 
