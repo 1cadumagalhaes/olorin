@@ -118,13 +118,13 @@ $ olor work list --db-path /nonexistent/state.sqlite3
 
 ## Command surface
 
-Ten families, 50 leaf subcommands. Exact flags for each live in
+Ten families, 51 leaf subcommands. Exact flags for each live in
 [`integrations/skills/olorin/references/commands.md`](integrations/skills/olorin/references/commands.md);
 worked examples in [`docs/cli-examples.md`](docs/cli-examples.md).
 
 | family | what it does | verbs |
 |---|---|---|
-| `status`, `migrate` | orient in a repository; upgrade a state file | 2 |
+| `status`, `gate`, `migrate` | orient in a repository; decide whether a turn may stop; upgrade a state file | 3 |
 | `repo`, `worktree` | register repositories, bind worktrees explicitly | 7 |
 | `work` | objectives spanning tasks | 3 |
 | `task` | task lifecycle, deferral, roles, graph authoring | 10 |

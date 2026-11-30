@@ -444,7 +444,7 @@ below.
 
 ### The pre-stop gate and exit 10
 
-`olor gate --path PATH [--explain]` is a read verb that answers a decision
+`olor gate --path PATH [--explain] [--actor NAME]` is a read verb that answers a decision
 instead of a report: `result.gate` carries `can_stop`, `runnable`, `blocked`,
 `reason`, and (with `--explain`) `explanation`.
 
@@ -458,10 +458,17 @@ instead of a report: `result.gate` carries `can_stop`, `runnable`, `blocked`,
   `until_ms`, `externally_blocked` with a recorded `unblock_action`,
   `blocked_by_dependencies` of such a stage, or `accepted`. A deferred stage and
   an externally blocked stage are therefore classed only when they say how they
-  come back: a deferral without a deadline, an external block without an
-  unblock action (including every pre-v6 blocked attempt), and a live claim are
-  not classed and hold the gate until the stage is resumed, re-submitted, or
-  released.
+  come back: a deferral without a deadline and an external block without an
+  unblock action (including every pre-v6 blocked attempt) are not classed and
+  hold the gate until the stage is resumed or re-submitted.
+* A **live claim** is the one case the gate answers differently depending on who
+  is asking. With `--actor`, a claim held by that actor holds the gate: settling
+  it is the caller's own work, and ending the turn while holding it is how
+  claims are abandoned. A claim held by anyone else is reported under `blocked`
+  with its holder and age but does not hold the gate — the only action available
+  to the caller is to wait, which ending the turn already does. Without
+  `--actor` the gate cannot tell the two apart, so it reports every live claim
+  and refuses on none of them.
 * `blocked_by_dependencies` never holds the gate by itself: a dependency chain
   ends in an open stage, and any open stage that is not classed already refuses
   on its own. A chain ending in a superseded predecessor can never become

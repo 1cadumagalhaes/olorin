@@ -15,8 +15,9 @@ the binary is right and this file is a bug.
   `OLOR_ACTOR`, `OLOR_SESSION`, and `OLOR_HARNESS`; explicit flags take precedence,
   and every write is refused if any resolved value is blank.
 - `--db-path <PATH>` is global: it may appear before or after the subcommand.
-- Read verbs (`status`, `gate`, `inspect`, `list`, `show`) take no key, no actor, and
-  never write.
+- Read verbs (`status`, `gate`, `inspect`, `list`, `show`) take no key and never
+  write. `gate --actor` is the one exception: there the actor is a filter for the
+  decision, not an attributed write.
 
 ## Envelope
 
@@ -107,7 +108,7 @@ owned by that actor.
 ## gate (1)
 
 ```text
-olor gate [--path <PATH>] [--explain]                                          # read-only decision, exit 10 while work remains
+olor gate [--path <PATH>] [--explain] [--actor <NAME>]                          # read-only decision, exit 10 while work remains
 ```
 
 `result.gate`: `can_stop`, `runnable`, `blocked`, `reason`, and (`--explain`

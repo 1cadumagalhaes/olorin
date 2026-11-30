@@ -686,6 +686,8 @@ pub fn run(args: Vec<OsString>) -> std::process::ExitCode;
 
 ```
 olor status            [--path PATH] [--db-path PATH]   → command "status"
+olor gate              [--path PATH] [--db-path PATH] [--explain] [--actor NAME]
+                                                        → command "gate"
 olor repo register     --idempotency-key KEY --actor NAME
                        [--path PATH] [--db-path PATH] [--session ID] [--harness ID]
                                                           → command "repo.register"
