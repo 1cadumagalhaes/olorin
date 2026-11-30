@@ -6,7 +6,11 @@ const repoRoot = fileURLToPath(new URL('../', import.meta.url));
 const distRoot = path.join(repoRoot, 'site', 'dist');
 const repoBlobPrefix = 'https://github.com/1cadumagalhaes/olorin/blob/main/';
 const MAX_PAGE_TRANSFER = 61440;
-const MAX_CORE_WEIGHT = 102400;
+// The core budget covers the static site without the text assets. It was sized
+// for a single release entry; the changelog page now renders v0.3.0 as well, so
+// the ceiling carries one more release of headroom rather than being raised
+// again at the next one.
+const MAX_CORE_WEIGHT = 112640;
 
 const pages = [
   'index.html',
@@ -291,8 +295,8 @@ for (const page of pages) {
     fail(`${page}: missing <footer>`);
   } else {
     const footerText = visibleProse(footerMatch[1]).replace(/\s+/g, ' ').trim();
-    if (!footerText.includes('Olorin 0.2.0, AGPL-3.0-or-later.')) {
-      fail(`${page}: footer missing exact attribution ("Olorin 0.2.0, AGPL-3.0-or-later."), got "${footerText}"`);
+    if (!footerText.includes('Olorin 0.3.0, AGPL-3.0-or-later.')) {
+      fail(`${page}: footer missing exact attribution ("Olorin 0.3.0, AGPL-3.0-or-later."), got "${footerText}"`);
     }
     if (/schema/i.test(footerText) || /tengwar/i.test(footerText)) {
       fail(`${page}: footer mentions forbidden word (schema or Tengwar): "${footerText}"`);

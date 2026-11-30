@@ -43,7 +43,7 @@ export const en = {
     homeTitle: 'Olorin, execution state for coding agents',
     homeDescription: 'A local SQLite ledger for work items, stage graphs, claims and reviews. Every command prints one JSON document with an exit code for the error class.',
     docsTitle: 'Documentation, Olorin',
-    docsDescription: 'Install Olorin, upgrade from schema v4 to v5, scope and paginate reads, and parse the JSON contract and exit codes.',
+    docsDescription: 'Install Olorin, upgrade from schema v5 to v6, scope and paginate reads, and parse the JSON contract and exit codes.',
     changelogTitle: 'Changelog, Olorin',
     changelogDescription: 'Release history, storage schema versions and upgrade notes for Olorin.',
   },
@@ -58,7 +58,7 @@ export const en = {
   },
   footer: {
     ariaLabel: 'Footer navigation',
-    line: 'Olorin 0.2.0, AGPL-3.0-or-later.',
+    line: 'Olorin 0.3.0, AGPL-3.0-or-later.',
   },
   home: {
     hero: {
@@ -180,7 +180,7 @@ export const en = {
     tocAria: 'On this page',
     toc: [
       { id: 'install', label: 'Install and paths' },
-      { id: 'upgrade', label: 'Upgrade v4 to v5' },
+      { id: 'upgrade', label: 'Upgrade v5 to v6' },
       { id: 'scope', label: 'Scope and pagination' },
       { id: 'contract', label: 'JSON and exit codes' },
       { id: 'precedence', label: 'Stage precedence' },
@@ -201,9 +201,9 @@ export const en = {
       moreLabel: 'Full installation and troubleshooting table in docs/installation.md',
     },
     upgrade: {
-      heading: 'Upgrading from 0.1.0 to 0.2.0',
-      intro: 'Storage schema v5 (0.2.0) extends v4 (0.1.0) additively inside one BEGIN IMMEDIATE transaction. Existing rows and idempotency receipts stay intact.',
-      command: 'olor migrate\n# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":true,"from":4,"to":5,"reason":null}}',
+      heading: 'Upgrading from 0.2.0 to 0.3.0',
+      intro: 'Storage schema v6 (0.3.0) extends v5 (0.2.0) additively inside one BEGIN IMMEDIATE transaction: three side tables, no ALTER TABLE, no row rewritten. A v4 file from 0.1.0 goes straight to v6 in the same call.',
+      command: 'olor migrate\n# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":true,"from":5,"to":6,"reason":null}}',
       bullets: [
         'The installer runs olor migrate automatically. After cargo install, run olor migrate yourself.',
         'Reads never migrate. Running olor status against a v4 file exits 6 with migration_required.',
@@ -237,6 +237,7 @@ export const en = {
         ['6', 'storage', 'Missing database on read, migration_required, schema_too_new, corrupt data or Git discovery failure.'],
         ['7', 'not_implemented', 'Operation reserved for a later milestone.'],
         ['8', 'internal', 'Unexpected invariant failure.'],
+        ['10', 'work remains', 'olor gate only: inside a success envelope, it means runnable work remains. It is not an error class.'],
       ],
     },
     precedence: {
@@ -268,7 +269,7 @@ export const en = {
       items: [
         { label: 'docs/state-machine.md', path: 'docs/state-machine.md', note: 'Version boundaries, claim fencing, roles and the full details.reason table.' },
         { label: 'docs/cli-examples.md', path: 'docs/cli-examples.md', note: 'Copy-pasteable workflows, graph authoring and idempotency replay.' },
-        { label: 'integrations/skills/olorin/references/commands.md', path: 'integrations/skills/olorin/references/commands.md', note: 'All 50 leaf subcommands with exact flags and result fields.' },
+        { label: 'integrations/skills/olorin/references/commands.md', path: 'integrations/skills/olorin/references/commands.md', note: 'All 51 leaf subcommands with exact flags and result fields.' },
         { label: 'docs/installation.md', path: 'docs/installation.md', note: 'Default state paths, upgrade procedure and troubleshooting table.' },
         { label: 'integrations/README.md', path: 'integrations/README.md', note: 'Always-on AGENTS.md snippet, skill setup and telemetry jq recipes.' },
         { label: 'integrations/skills/olorin/SKILL.md', path: 'integrations/skills/olorin/SKILL.md', note: 'Coordinator, worker and reviewer playbooks.' },
