@@ -400,14 +400,16 @@ pub(super) fn load_stage_attempts(
     db_path: &Path,
     stage_id: StageId,
 ) -> Result<Vec<AttemptRecord>, OlorError> {
-    query_rows(
+    let mut attempts = query_rows(
         conn,
         db_path,
         SQL_STAGE_ATTEMPTS,
         params![stage_id.to_blob().to_vec()],
         "read the attempts of a stage",
         codec::attempt_record,
-    )
+    )?;
+    enrich_attempts(conn, db_path, &mut attempts)?;
+    Ok(attempts)
 }
 
 /// Every attempt of one task, one indexed read, grouped by stage in
@@ -417,7 +419,7 @@ pub(super) fn load_task_attempts(
     db_path: &Path,
     task_id: TaskId,
 ) -> Result<HashMap<StageId, Vec<AttemptRecord>>, OlorError> {
-    let attempts = query_rows(
+    let mut attempts = query_rows(
         conn,
         db_path,
         SQL_TASK_ATTEMPTS,
@@ -425,11 +427,100 @@ pub(super) fn load_task_attempts(
         "read the attempts of a task",
         codec::attempt_record,
     )?;
+    enrich_attempts(conn, db_path, &mut attempts)?;
     let mut grouped: HashMap<StageId, Vec<AttemptRecord>> = HashMap::new();
     for attempt in attempts {
         grouped.entry(attempt.stage_id).or_default().push(attempt);
     }
     Ok(grouped)
+}
+
+pub(super) fn enrich_attempts(
+    conn: &Connection,
+    db_path: &Path,
+    attempts: &mut [AttemptRecord],
+) -> Result<(), OlorError> {
+    for batch in attempts.chunks_mut(super::MAX_PAGE_LIMIT as usize) {
+        if batch.is_empty() {
+            continue;
+        }
+        let marks = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT attempt_id, class, unblock_action, recorded_at_ms, recorded_by_actor, recorded_by_session, recorded_by_harness FROM attempt_blockers WHERE attempt_id IN ({marks})"
+        );
+        let id_blobs: Vec<Vec<u8>> = batch
+            .iter()
+            .map(|attempt| attempt.id.to_blob().to_vec())
+            .collect();
+        let params: Vec<&dyn rusqlite::ToSql> = id_blobs
+            .iter()
+            .map(|id| id as &dyn rusqlite::ToSql)
+            .collect();
+        let blocker_rows = query_rows(
+            conn,
+            db_path,
+            &sql,
+            &params,
+            "read attempt blockers",
+            codec::attempt_blocker_row,
+        )?;
+        for (id, record) in blocker_rows {
+            if let Some(attempt) = batch.iter_mut().find(|attempt| attempt.id == id) {
+                if let crate::models::AttemptLifecycle::Submitted {
+                    submission:
+                        crate::models::AttemptSubmission::Blocked {
+                            blocker,
+                            unblock_action,
+                            ..
+                        },
+                } = &mut attempt.state
+                {
+                    *blocker = Some(record.class);
+                    *unblock_action = Some(record.unblock_action.clone());
+                    attempt.blocker = Some(record);
+                } else {
+                    return Err(OlorError::invalid_persisted_data(format!(
+                        "stored attempt_blockers row references non-blocked attempt {id}"
+                    ))
+                    .with_detail("table", serde_json::json!("attempt_blockers"))
+                    .with_detail("column", serde_json::json!("attempt_id"))
+                    .with_detail(
+                        "reason",
+                        serde_json::json!("blocker_on_non_blocked_attempt"),
+                    ));
+                }
+            }
+        }
+        let waiver_sql = format!(
+            "SELECT attempt_id FROM attempt_evidence_waivers WHERE attempt_id IN ({marks})"
+        );
+        let waived: std::collections::HashSet<AttemptId> = query_rows(
+            conn,
+            db_path,
+            &waiver_sql,
+            &params,
+            "read attempt evidence waivers",
+            |row| {
+                let bytes = codec::blob(row, "attempt_evidence_waivers", "attempt_id")?;
+                AttemptId::from_blob(&bytes).map_err(|error| {
+                    OlorError::invalid_persisted_data(format!(
+                        "stored attempt_evidence_waivers.attempt_id is not a 16-byte attempt id: {error}"
+                    ))
+                    .with_detail("table", serde_json::json!("attempt_evidence_waivers"))
+                    .with_detail("column", serde_json::json!("attempt_id"))
+                    .with_detail("reason", serde_json::json!("id_blob_length"))
+                })
+            },
+        )?
+        .into_iter()
+        .collect();
+        for attempt in batch {
+            attempt.evidence_waived = waived.contains(&attempt.id);
+        }
+    }
+    Ok(())
 }
 
 /// One attempt by id.
@@ -438,14 +529,18 @@ pub(super) fn load_attempt_by_id(
     db_path: &Path,
     attempt_id: AttemptId,
 ) -> Result<Option<AttemptRecord>, OlorError> {
-    query_one(
+    let mut attempt = query_one(
         conn,
         db_path,
         SQL_ATTEMPT_BY_ID,
         params![attempt_id.to_blob().to_vec()],
         "read an attempt by id",
         codec::attempt_record,
-    )
+    )?;
+    if let Some(record) = &mut attempt {
+        enrich_attempts(conn, db_path, std::slice::from_mut(record))?;
+    }
+    Ok(attempt)
 }
 
 /// The next attempt number and claim generation of a stage.
@@ -572,6 +667,8 @@ pub(super) fn insert_attempt_and_claim(
         started_at_ms: now,
         state: AttemptLifecycle::Active,
         evidence_count: None,
+        blocker: None,
+        evidence_waived: false,
     };
     let claim = ClaimRecord {
         id: claim_id,
@@ -706,7 +803,7 @@ pub(super) fn invalidate_open_claims_for_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::schema::{V1_DDL, V2_DDL, V3_DDL, V4_DDL, V5_DDL};
+    use crate::storage::schema::{V1_DDL, V2_DDL, V3_DDL, V4_DDL, V5_DDL, V6_DDL};
 
     const VOID: [u8; 16] = [0_u8; 16];
     const WORK_ITEM: [u8; 16] = [1_u8; 16];
@@ -719,7 +816,7 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory database");
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .expect("foreign keys");
-        for ddl in [V1_DDL, V2_DDL, V3_DDL, V4_DDL, V5_DDL] {
+        for ddl in [V1_DDL, V2_DDL, V3_DDL, V4_DDL, V5_DDL, V6_DDL] {
             conn.execute_batch(ddl).expect("schema");
         }
         conn.execute(

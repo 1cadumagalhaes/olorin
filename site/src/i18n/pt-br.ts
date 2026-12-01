@@ -7,7 +7,7 @@ export const ptBr: SiteCopy = {
     homeTitle: 'Olorin, estado de execução para agentes de código',
     homeDescription: 'Um registro local em SQLite para work items, grafos de stages, claims e revisões. Cada comando imprime um JSON em stdout com exit code por classe de erro.',
     docsTitle: 'Documentação, Olorin',
-    docsDescription: 'Instale o Olorin, atualize o schema de v4 para v5, leia listas com escopo e paginação, e consulte o contrato JSON e os exit codes.',
+    docsDescription: 'Instale o Olorin, atualize o schema de v5 para v6, leia listas com escopo e paginação, e consulte o contrato JSON e os exit codes.',
     changelogTitle: 'Changelog, Olorin',
     changelogDescription: 'Histórico de versões, versões de schema de armazenamento e notas de atualização do Olorin.',
   },
@@ -22,7 +22,7 @@ export const ptBr: SiteCopy = {
   },
   footer: {
     ariaLabel: 'Navegação do rodapé',
-    line: 'Olorin 0.2.0, AGPL-3.0-or-later.',
+    line: 'Olorin 0.3.0, AGPL-3.0-or-later.',
   },
   home: {
     hero: {
@@ -75,7 +75,7 @@ export const ptBr: SiteCopy = {
           id: 'valid',
           label: 'Escrita válida',
           exitBadge: 'exit 0',
-          command: '$ olor stage submit stage_01a1... --claim-id claim_01a2... \\\n    --generation 2 --outcome succeeded \\\n    --idempotency-key submit-2 --actor worker-b',
+          command: '$ olor stage submit stage_01a1... --claim-id claim_01a2... \\\n    --generation 2 --outcome succeeded \\\n    --no-evidence --reason "apenas docs" \\\n    --idempotency-key submit-2 --actor worker-b \\\n    --session sess-2 --harness cli',
           factsSummary: 'Escrita válida: linhas em olorin.sqlite3 (WAL)',
           factsFoot: 'COMMIT, exit 0',
           factsRows: [
@@ -99,7 +99,7 @@ export const ptBr: SiteCopy = {
           id: 'fenced',
           label: 'Claim barrado',
           exitBadge: 'exit 4',
-          command: '$ olor stage submit stage_01a1... --claim-id claim_01a1... \\\n    --generation 1 --outcome succeeded \\\n    --idempotency-key submit-a-1 --actor worker-a',
+          command: '$ olor stage submit stage_01a1... --claim-id claim_01a1... \\\n    --generation 1 --outcome succeeded \\\n    --no-evidence --reason "apenas docs" \\\n    --idempotency-key submit-a-1 --actor worker-a \\\n    --session sess-1 --harness cli',
           factsSummary: 'Claim barrado: olorin.sqlite3 revertido',
           factsFoot: 'ROLLBACK, exit 4',
           factsRows: [
@@ -135,7 +135,7 @@ export const ptBr: SiteCopy = {
       heading: 'Instale',
       lead: 'Binários prontos para Linux e macOS (x86_64, aarch64) e Windows (x86_64), ou compile com Rust 1.100 e git.',
       docsCta: 'Docs',
-      snippet: '# Instala o binário pronto, com SHA-256 verificado, e roda olor migrate\ncurl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh\nolor status --path .\n\n# Registra um repositório e cria uma task já sob claim\nolor repo register --path . --idempotency-key reg-1 --actor me\nolor work create --title "Publicar site" --repository repo_01a1... \\\n  --idempotency-key work-1 --actor me\nolor task create --work work_01a1... --title "Criar docs" \\\n  --simple --claim --idempotency-key task-1 --actor me',
+      snippet: '# Instala o binário pronto, com SHA-256 verificado, e roda olor migrate\ncurl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh\nolor status --path .\n\n# Registra um repositório e cria uma task já sob claim\nexport OLOR_ACTOR=me OLOR_SESSION=sess-1 OLOR_HARNESS=cli\nolor repo register --path . --idempotency-key reg-1\nolor work create --title "Publicar site" --repository repo_01a1... \\\n  --idempotency-key work-1\nolor task create --work work_01a1... --title "Criar docs" \\\n  --simple --claim --idempotency-key task-1',
     },
   },
   docs: {
@@ -144,7 +144,7 @@ export const ptBr: SiteCopy = {
     tocAria: 'Nesta página',
     toc: [
       { id: 'install', label: 'Instalação e caminhos' },
-      { id: 'upgrade', label: 'Upgrade v4 para v5' },
+      { id: 'upgrade', label: 'Upgrade v5 para v6' },
       { id: 'scope', label: 'Escopo e paginação' },
       { id: 'contract', label: 'JSON e exit codes' },
       { id: 'precedence', label: 'Precedência de stages' },
@@ -165,13 +165,13 @@ export const ptBr: SiteCopy = {
       moreLabel: 'Guia completo de instalação e diagnóstico em docs/installation.md',
     },
     upgrade: {
-      heading: 'Atualizando da 0.1.0 para a 0.2.0',
-      intro: 'O schema v5 (0.2.0) estende o v4 (0.1.0) de forma aditiva dentro de uma única transação BEGIN IMMEDIATE. Todas as linhas e recibos de idempotência são preservados.',
-      command: 'olor migrate\n# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":true,"from":4,"to":5,"reason":null}}',
+      heading: 'Atualizando da 0.2.0 para a 0.3.0',
+      intro: 'O schema v6 (0.3.0) estende o v5 (0.2.0) de forma aditiva dentro de uma única transação BEGIN IMMEDIATE: três tabelas laterais, nenhum ALTER TABLE, nenhuma linha reescrita. Um arquivo v4 do 0.1.0 vai direto para v6 na mesma chamada.',
+      command: 'olor migrate\n# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":true,"from":5,"to":6,"reason":null}}',
       bullets: [
         'O instalador roda olor migrate automaticamente. Depois de cargo install, rode olor migrate você mesmo.',
-        'Leituras nunca migram. Rodar olor status em um arquivo v4 retorna exit 6 com migration_required.',
-        'A migração é irreversível. Faça uma cópia do arquivo SQLite antes se você puder precisar da 0.1.0, pois a 0.1.0 recusa v5 com schema_too_new (exit 6).',
+        'Leituras nunca migram. Rodar olor status em um arquivo v5 retorna exit 6 com migration_required.',
+        'A migração é irreversível. Faça uma cópia do arquivo SQLite antes se você puder precisar da 0.2.0, pois a 0.2.0 recusa v6 com schema_too_new (exit 6).',
         'Em uma máquina sem banco criado, olor migrate sai com 0, informa storage_not_initialized e não cria arquivos.',
       ],
     },
@@ -201,6 +201,7 @@ export const ptBr: SiteCopy = {
         ['6', 'storage', 'Banco ausente em leitura, migration_required, schema_too_new, dado corrompido ou falha na descoberta do Git.'],
         ['7', 'not_implemented', 'Operação reservada para uma etapa posterior.'],
         ['8', 'internal', 'Falha inesperada de invariante.'],
+        ['10', 'work remains', 'Somente olor gate: dentro de um envelope de sucesso, significa que ainda há trabalho executável. Não é uma classe de erro.'],
       ],
     },
     precedence: {
@@ -232,7 +233,7 @@ export const ptBr: SiteCopy = {
       items: [
         { label: 'docs/state-machine.md', path: 'docs/state-machine.md', note: 'Limites de versão, fencing de claims, papéis e tabela completa de details.reason.' },
         { label: 'docs/cli-examples.md', path: 'docs/cli-examples.md', note: 'Fluxos copiáveis, criação de grafos e replay de idempotência.' },
-        { label: 'integrations/skills/olorin/references/commands.md', path: 'integrations/skills/olorin/references/commands.md', note: 'Todos os 50 subcomandos com flags exatas e campos de resposta.' },
+        { label: 'integrations/skills/olorin/references/commands.md', path: 'integrations/skills/olorin/references/commands.md', note: 'Todos os 51 subcomandos com flags exatas e campos de resposta.' },
         { label: 'docs/installation.md', path: 'docs/installation.md', note: 'Caminhos padrão, procedimento de upgrade e tabela de diagnóstico.' },
         { label: 'integrations/README.md', path: 'integrations/README.md', note: 'Trecho AGENTS.md, instalação da skill e receitas jq de telemetria.' },
         { label: 'integrations/skills/olorin/SKILL.md', path: 'integrations/skills/olorin/SKILL.md', note: 'Playbooks de coordenador, worker e revisor.' },

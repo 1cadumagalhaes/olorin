@@ -405,9 +405,12 @@ fn a_v1_database_migrates_to_v2_and_still_replays_its_receipt_byte_for_byte() {
     assert_eq!(
         table_names(&db_path),
         vec![
+            "attempt_blockers".to_owned(),
+            "attempt_evidence_waivers".to_owned(),
             "attempts".to_owned(),
             "claims".to_owned(),
             "evidence".to_owned(),
+            "evidence_artifacts".to_owned(),
             "external_refs".to_owned(),
             "findings".to_owned(),
             "idempotency_keys".to_owned(),

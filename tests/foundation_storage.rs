@@ -173,9 +173,12 @@ fn migration_creates_schema_v2_atomically_and_idempotently() {
     assert_eq!(
         table_names(&db_path),
         vec![
+            "attempt_blockers".to_owned(),
+            "attempt_evidence_waivers".to_owned(),
             "attempts".to_owned(),
             "claims".to_owned(),
             "evidence".to_owned(),
+            "evidence_artifacts".to_owned(),
             "external_refs".to_owned(),
             "findings".to_owned(),
             "idempotency_keys".to_owned(),
@@ -200,7 +203,7 @@ fn migration_creates_schema_v2_atomically_and_idempotently() {
     // A second open is a no-op: no duplicate DDL, same version.
     drop(Database::open_read_write(&db_path).expect("second open"));
     assert_eq!(user_version(&db_path), SCHEMA_VERSION);
-    assert_eq!(table_names(&db_path).len(), 21);
+    assert_eq!(table_names(&db_path).len(), 24);
 }
 
 #[test]
@@ -1521,9 +1524,12 @@ fn concurrent_fresh_opens_migrate_once_and_every_registration_succeeds() {
     assert_eq!(
         table_names(&db_path),
         vec![
+            "attempt_blockers".to_owned(),
+            "attempt_evidence_waivers".to_owned(),
             "attempts".to_owned(),
             "claims".to_owned(),
             "evidence".to_owned(),
+            "evidence_artifacts".to_owned(),
             "external_refs".to_owned(),
             "findings".to_owned(),
             "idempotency_keys".to_owned(),

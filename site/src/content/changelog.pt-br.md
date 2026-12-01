@@ -1,3 +1,19 @@
+## v0.3.0 (2026-11-30)
+Schema: v6, envelope v1
+
+### Mudanças de comportamento
+- A escrita resolve `--actor`, `--session` e `--harness` de `OLOR_ACTOR`, `OLOR_SESSION` e `OLOR_HARNESS`; sem os três, ela é recusada com `usage` antes de o arquivo de estado ser aberto.
+- `stage submit --outcome blocked` exige `--blocker-class external` e `--unblock-action`; `deprioritized` aponta para `stage defer` e `failed` para `--outcome failed`, que devolve a etapa a `eligible`.
+- `stage defer` e `task defer` exigem `--until` ou `--snooze-ms`.
+- `stage submit --outcome succeeded` exige evidência na tentativa, ou `--no-evidence --reason`, gravado como dispensa.
+- A evidência carrega `--artifact` e `--sha256` nos tipos `frame`, `measurement` e `artifact`, e a evidência posterior ao fechamento é aceita, marcada `late`.
+- `status` informa `blocker_class`, `unblock_action`, `holder`, `claim_age_ms` e `claim_expires_at_ms`.
+- `olor gate [--path PATH] [--explain] [--actor NAME]` responde se o turno pode parar: saída 0, ou 10 enquanto resta trabalho. `integrations/pi/` o liga ao `agent_before_settle` do Pi.
+
+### Notas de atualização
+- A atualização de v5 para v6 é aditiva: três tabelas laterais, nenhum `ALTER TABLE`, nenhuma linha reescrita; um arquivo v4 vai direto para v6.
+- Execute `olor migrate` ou `make install`. Tentativas bloqueadas anteriores à v6 leem como não classificadas.
+
 ## v0.2.0 (2026-11-27)
 Schema: v5, envelope v1
 

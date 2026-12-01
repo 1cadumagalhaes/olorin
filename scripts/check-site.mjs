@@ -6,7 +6,13 @@ const repoRoot = fileURLToPath(new URL('../', import.meta.url));
 const distRoot = path.join(repoRoot, 'site', 'dist');
 const repoBlobPrefix = 'https://github.com/1cadumagalhaes/olorin/blob/main/';
 const MAX_PAGE_TRANSFER = 61440;
-const MAX_CORE_WEIGHT = 102400;
+// Payload, not text. HTML that documents the product is meant to grow with the
+// docs and the release history, and a ceiling on the sum of it only ever gets
+// raised or forces history to be deleted. What a visitor pays on every page is
+// the fixed weight: script, stylesheet, image, font. That is what this caps.
+// The per-page transfer ceiling above still bounds the text itself.
+const MAX_PAYLOAD_WEIGHT = 40960;
+const PAYLOAD_EXTENSIONS = ['.js', '.mjs', '.css', '.svg', '.woff', '.woff2', '.png', '.jpg', '.jpeg', '.webp', '.avif', '.ico', '.gif', '.ttf', '.otf', '.wasm'];
 
 const pages = [
   'index.html',
@@ -291,8 +297,8 @@ for (const page of pages) {
     fail(`${page}: missing <footer>`);
   } else {
     const footerText = visibleProse(footerMatch[1]).replace(/\s+/g, ' ').trim();
-    if (!footerText.includes('Olorin 0.2.0, AGPL-3.0-or-later.')) {
-      fail(`${page}: footer missing exact attribution ("Olorin 0.2.0, AGPL-3.0-or-later."), got "${footerText}"`);
+    if (!footerText.includes('Olorin 0.3.0, AGPL-3.0-or-later.')) {
+      fail(`${page}: footer missing exact attribution ("Olorin 0.3.0, AGPL-3.0-or-later."), got "${footerText}"`);
     }
     if (/schema/i.test(footerText) || /tengwar/i.test(footerText)) {
       fail(`${page}: footer mentions forbidden word (schema or Tengwar): "${footerText}"`);
@@ -300,21 +306,21 @@ for (const page of pages) {
   }
 }
 
-// 4. Core built weight excluding llms.txt, .nojekyll and the install scripts
-let coreBytes = 0;
+// 4. Payload weight: everything the browser must fetch and parse on every page,
+// independent of how much text the site carries.
+let payloadBytes = 0;
 for (const file of allDistFiles) {
-  const rel = path.relative(distRoot, file).split(path.sep).join('/');
-  if (rel === 'llms.txt' || rel === '.nojekyll' || rel === 'install.sh' || rel === 'install.ps1') continue;
-  coreBytes += (await stat(file)).size;
+  if (!PAYLOAD_EXTENSIONS.includes(path.extname(file).toLowerCase())) continue;
+  payloadBytes += (await stat(file)).size;
 }
-if (coreBytes > MAX_CORE_WEIGHT) {
-  fail(`core site weight ${coreBytes} bytes exceeds ${MAX_CORE_WEIGHT} byte limit`);
+if (payloadBytes > MAX_PAYLOAD_WEIGHT) {
+  fail(`site payload ${payloadBytes} bytes exceeds ${MAX_PAYLOAD_WEIGHT} byte budget (script, style, image, font)`);
 }
 
 for (const t of transfers) {
   console.log(`transfer ${t.page.padEnd(26)} ${String(t.transfer).padStart(6)} B (html ${t.htmlBytes} + assets ${t.assetBytes})`);
 }
-console.log(`core_total ${coreBytes} B / ${MAX_CORE_WEIGHT} B (${(coreBytes / 1024).toFixed(2)} KiB)`);
+console.log(`payload ${payloadBytes} B / ${MAX_PAYLOAD_WEIGHT} B (${(payloadBytes / 1024).toFixed(2)} KiB) -- script, style, image, font`);
 
 if (errors.length > 0) {
   console.error(`\ncheck-site failed (${errors.length} error(s)):`);

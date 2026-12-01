@@ -126,8 +126,9 @@ write attempt is `invalid_transition` / exit 5 with
 `details.reason = "task_closed"`, `details.task_status`, and `details.task_id`.
 
 `task complete` is owner-only. `task fail`, `task cancel` and
-`task complete` all require `--expected-version`, `--idempotency-key` and
-`--actor`.
+`task complete` all require `--expected-version`, `--idempotency-key`, and
+complete write attribution (`--actor`, `--session`, `--harness`, or
+`OLOR_ACTOR`, `OLOR_SESSION`, `OLOR_HARNESS`).
 
 ---
 
@@ -135,7 +136,8 @@ write attempt is `invalid_transition` / exit 5 with
 
 A stage has no mutable `state` column. Its state is **derived** at read time
 from its own rows plus the task status. `src/execution.rs::evaluate_stage_state`
-applies these rules in order, and the first match wins:
+applies these rules in order, and the first match wins. `status` also exposes
+the holder and age of an open claim, including claims whose lease has expired:
 
 | # | Condition | State (JSON) | `eligible` |
 |---|---|---|---|
@@ -172,9 +174,12 @@ The order carries meaning:
     accepted blocks, regardless of the predecessor's `required` flag. `required`
     governs `task complete`, never eligibility.
   * `externally_blocked` (rule 8): a claim holder submitted the latest attempt
-    with `--outcome blocked`. Unlike `failed` or `rejected` (which leave the
-    stage `eligible` immediately), `blocked` keeps the stage non-eligible until
-    an actor explicitly claims it with `--resume-blocked`.
+    with `--outcome blocked --blocker-class external --unblock-action TEXT`.
+    `deprioritized` must use `stage defer` with a deadline; `failed` must use
+    `--outcome failed`. External blocker action/class are reported by stage
+    reads and claim refusal. Legacy v5 blocked attempts remain unclassified and
+    have no action. `blocked` remains non-eligible until explicitly claimed with
+    `--resume-blocked` after the named action clears.
 * **Why `deferred` still blocks `task complete` if `required`.** `task complete`
   (and `--complete-task`) checks every non-superseded stage with
   `required = true` and requires each one to hold an `accepted` attempt
@@ -284,7 +289,7 @@ A `submitted` attempt carries an execution outcome:
 |---|---|---|
 | `succeeded` | no | `review.state = "pending_review"` |
 | `failed` | yes | none — the stage becomes eligible again |
-| `blocked` | yes | none — the stage becomes `externally_blocked` until claimed with `--resume-blocked` (or superseded) |
+| `blocked` | yes, plus `--blocker-class external` and distinct `--unblock-action TEXT` | none — stores the action in `attempt_blockers`; the stage becomes `externally_blocked` until claimed with `--resume-blocked` after it clears |
 
 Only `succeeded` is reviewable, so `failed + accepted` is unrepresentable. The
 review is a nested one-way state:
@@ -386,7 +391,13 @@ may point at the records that produced the finding. `olor status` counts only
 `open` findings of the resolved repository, regardless of any task's state.
 
 **Evidence** attaches to exactly one target (`--attempt` or `--finding`) and
-needs `--kind` plus at least one of `--ref` / `--inline`. **External references**
+needs `--kind` plus one of `--ref`, `--inline`, or `--artifact`. The kinds
+`frame`, `measurement`, and `artifact` require `--artifact URI --sha256 HEX`;
+other kinds reject that pair. A successful stage submission requires evidence,
+unless `--no-evidence --reason` records a waiver. Attempt evidence can be added
+after task closure and is marked `late`; defects discovered after closure
+belong on a finding. Artifact metadata is stored separately with its digest.
+**External references**
 attach to exactly one of `--work` / `--task` / `--stage` / `--attempt` /
 `--finding` and need `--system` plus at least one of `--external-id` / `--url`.
 Both are append-only: there is no update or delete verb, and neither carries a
@@ -429,7 +440,55 @@ bound to their resolved scope (`usage` / exit 2 on mismatch).
 | `internal` | 8 | a bug or an unexpected invariant violation |
 
 `src/error.rs::ErrorCode::exit_code` defines exactly these mappings; the binary
-produces no other exit codes.
+produces no other exit codes except exit **10** from `olor gate`, described
+below.
+
+### The pre-stop gate and exit 10
+
+`olor gate --path PATH [--explain] [--actor NAME]` is a read verb (where `--actor`
+also reads `OLOR_ACTOR`) that answers a decision instead of a report:
+`result.gate` carries `can_stop`, `runnable`, `blocked`, `reason`, and (non-null
+only with `--explain`) `explanation`. Every open stage on an open task (both
+`required`
+and `optional`) is evaluated until it is `accepted`, `superseded`, or its parent
+task is closed (`task_closed`).
+
+* `runnable` holds every open stage whose derived state is `eligible`,
+  `submitted` (awaiting review), or `stale` (an expired claim to recover).
+* `blocked` holds every other open stage: `deferred`, `externally_blocked`,
+  `blocked_by_dependencies`, and `claimed` (a live lease). Both lists use the
+  same shape: `stage_id`, `task_id`, `title`, `required`, `state`, `assignee`,
+  `holder`, `claim_age_ms`.
+* `can_stop` is true when there are no `runnable` stages, no unclassed
+  `deferred` or `externally_blocked` stages, and no live `claimed` stage held
+  by the resolved `--actor` (`OLOR_ACTOR`). In other words, every open stage is
+  `deferred` with an `until_ms`, `externally_blocked` with a recorded
+  `unblock_action`, `blocked_by_dependencies` of such a stage, `accepted`, or a
+  live `claimed` stage held by a peer (or any live claim when `--actor` /
+  `OLOR_ACTOR` is unset). A deferred stage and an externally blocked stage are
+  therefore classed only when they say how they come back: a deferral without a
+  deadline and an external block without an unblock action (including every
+  pre-v6 blocked attempt) are not classed and hold the gate until the stage is
+  resumed or re-submitted.
+* A **live claim** is the one case the gate answers differently depending on who
+  is asking. With `--actor` (or `OLOR_ACTOR`), a claim held by that actor holds
+  the gate: settling it is the caller's own work, and ending the turn while
+  holding it is how claims are abandoned. A claim held by anyone else is
+  reported under `blocked` with its holder and age but does not hold the gate —
+  the only action available to the caller is to wait, which ending the turn
+  already does. Without `--actor` (and with `OLOR_ACTOR` unset) the gate cannot
+  tell the two apart, so it reports every live claim and refuses on none of
+  them.
+* `blocked_by_dependencies` never holds the gate by itself: a dependency chain
+  ends in an open stage, and any open stage that is not classed already refuses
+  on its own. A chain ending in a superseded predecessor can never become
+  runnable, so it does not hold the gate forever.
+* Exit 0 when `can_stop`, exit **10** when it is false. Exit 10 is additive to
+  the table above, is not an `error.code`, and keeps the success envelope
+  (`ok: true`).
+* A missing database file, a path outside Git, and an unregistered or ambiguous
+  repository all answer `can_stop: true`, exit 0: the gate speaks only for
+  registered work. It never creates, migrates or writes storage.
 
 ### `details.reason` reference
 
@@ -451,11 +510,15 @@ produces no other exit codes.
 | `stage_has_active_attempt` | 5 | editing or superseding a stage with an open claim |
 | `stage_has_attempts` | 5 | `stage remove` on a stage that already has attempt history |
 | `dependencies_unmet` | 5 | claiming a stage whose predecessors are not accepted |
+| `evidence_required` | 5 | `stage submit --outcome succeeded` without evidence; add evidence or record a waiver |
 | `stage_externally_blocked` | 5 | `stage claim` without `--resume-blocked` when the latest attempt has `outcome = blocked` |
 | `stage_deferred` | 5 | `stage claim` without `--resume-deferred` while the stage has an active deferral |
 | `task_deferred` | 5 | `stage claim` while the parent task has an active deferral |
 | `task_has_open_claims` | 5 | `task defer` while any stage of the task has an open claim |
 | `defer_until_in_past` | 5 | `task defer` or `stage defer` with `--until` at or before `now` |
+| `blocker_class_deprioritized`, `blocker_class_failed` | 2 | `stage submit` class should instead use `stage defer` or `--outcome failed` |
+| missing `blocker_class`, `unblock_action` | 2 | `stage submit --outcome blocked` requires explicit classification and action |
+| missing `until` | 2 | `stage defer` and `task defer` require `--until` or `--snooze-ms` |
 | `dependency_cycle` | 5 | `stage depends add` or `stage graph apply` that would close a cycle (includes `details.cycle`) |
 | `claim_stale` | 5 | `stage renew` or `stage submit` on an expired lease |
 | `claim_not_stale` | 5 | `stage recover` on a live lease |
@@ -497,8 +560,9 @@ an entity id, and it is stored with the exact request bytes.
   collide.
 
 `--actor`, `--session` and `--harness` are advisory metadata recorded with the
-write. They are not credentials, and `--session` / `--harness` are always
-optional.
+write, not credentials. Every write resolves `--actor`, `--session` and
+`--harness` from flags or `OLOR_ACTOR`, `OLOR_SESSION`, `OLOR_HARNESS` and
+refuses missing or blank values with `usage` (exit 2) before opening storage.
 
 `olor migrate` is deliberately exempt from `--idempotency-key` and `--actor`:
 schema migration is an explicit infrastructure write (additive DDL +

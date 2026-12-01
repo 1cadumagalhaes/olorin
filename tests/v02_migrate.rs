@@ -42,12 +42,23 @@ impl Sandbox {
         let mut command = Command::new(env!("CARGO_BIN_EXE_olor"));
         command.current_dir(cwd);
         command.args(args);
-        for key in ["XDG_STATE_HOME", "HOME", "LOCALAPPDATA", "APPDATA"] {
+        for key in [
+            "XDG_STATE_HOME",
+            "HOME",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "OLOR_ACTOR",
+            "OLOR_SESSION",
+            "OLOR_HARNESS",
+        ] {
             command.env_remove(key);
         }
         command
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env("HOME", self.0.join("home"))
+            .env("OLOR_ACTOR", "test-agent")
+            .env("OLOR_SESSION", "test-session")
+            .env("OLOR_HARNESS", "test-harness")
             .env("OLOR_TELEMETRY", "0");
         let output = command.output().expect("run compiled olor binary");
         assert!(
@@ -153,7 +164,10 @@ fn seed_v4_database(sandbox: &Sandbox) -> (PathBuf, String, Vec<u8>) {
         .query_row("SELECT id FROM work_items LIMIT 1", [], |row| row.get(0))
         .expect("fetch raw work item id");
     conn.execute_batch(
-        "DROP TABLE stage_deferrals; \
+        "DROP TABLE attempt_blockers; \
+         DROP TABLE attempt_evidence_waivers; \
+         DROP TABLE evidence_artifacts; \
+         DROP TABLE stage_deferrals; \
          DROP TABLE task_deferrals; \
          PRAGMA user_version = 4;",
     )
@@ -183,11 +197,11 @@ fn v4_migrates_atomically_preserving_rows_and_receipts_and_second_run_is_noop() 
         json!({
             "applied": true,
             "from": 4,
-            "to": 5,
+            "to": 6,
             "reason": null
         })
     );
-    assert_eq!(user_version(&db_path), 5);
+    assert_eq!(user_version(&db_path), 6);
 
     assert_eq!(work_item_row(&db_path, &raw_id), row_before);
     assert_eq!(receipt(&db_path, "migrate-seed-work"), receipt_before);
@@ -205,8 +219,8 @@ fn v4_migrates_atomically_preserving_rows_and_receipts_and_second_run_is_noop() 
         second.json()["result"],
         json!({
             "applied": false,
-            "from": 5,
-            "to": 5,
+            "from": 6,
+            "to": 6,
             "reason": null
         })
     );
@@ -228,7 +242,7 @@ fn absent_database_succeeds_without_creating_file_or_parent() {
         json!({
             "applied": false,
             "from": null,
-            "to": 5,
+            "to": 6,
             "reason": "storage_not_initialized"
         })
     );
@@ -249,7 +263,7 @@ fn absent_database_succeeds_without_creating_file_or_parent() {
         json!({
             "applied": false,
             "from": null,
-            "to": 5,
+            "to": 6,
             "reason": "storage_not_initialized"
         })
     );
@@ -273,7 +287,7 @@ fn future_schema_refuses_with_schema_too_new_and_leaves_database_untouched() {
     assert_eq!(json["command"], json!("migrate"));
     assert_eq!(json["error"]["code"], json!("schema_too_new"));
     assert_eq!(json["error"]["details"]["found_version"], json!(99));
-    assert_eq!(json["error"]["details"]["supported_version"], json!(5));
+    assert_eq!(json["error"]["details"]["supported_version"], json!(6));
     assert_eq!(user_version(&db_path), 99);
     assert_eq!(journal_mode(&db_path), "delete");
 }

@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 
 /// Environment variables that could leak the developer's real state, HOME or
 /// Git repository into a test process.
-const ISOLATED_ENV: [&str; 9] = [
+const ISOLATED_ENV: [&str; 12] = [
     "XDG_STATE_HOME",
     "HOME",
     "GIT_DIR",
@@ -46,6 +46,9 @@ const ISOLATED_ENV: [&str; 9] = [
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CEILING_DIRECTORIES",
+    "OLOR_ACTOR",
+    "OLOR_SESSION",
+    "OLOR_HARNESS",
 ];
 
 /// Lease of the task that must go stale; the sleep beside it must be longer
@@ -101,6 +104,9 @@ impl Sandbox {
         }
         command.env("XDG_STATE_HOME", self.state_dir());
         command.env("HOME", self.root.join("home"));
+        command.env("OLOR_ACTOR", "test-agent");
+        command.env("OLOR_SESSION", "test-session");
+        command.env("OLOR_HARNESS", "test-harness");
         command.arg("--db-path").arg(db);
         command
             .stdin(Stdio::null())
@@ -610,6 +616,9 @@ fn findings_and_their_context_outlive_the_task() {
             "1",
             "--outcome",
             "succeeded",
+            "--no-evidence",
+            "--reason",
+            "legacy test fixture has no evidence",
             "--self-accept",
             "--complete-task",
             "--actor",
@@ -856,7 +865,12 @@ fn findings_and_their_context_outlive_the_task() {
         "--actor",
         "owner-1",
     ]);
-    late_evidence.failure_reason(5, "invalid_transition", "task_closed");
+    let late_evidence = succeeded(&late_evidence, "evidence.add");
+    assert_eq!(late_evidence["evidence"]["late"], json!(true));
+    assert_eq!(
+        late_evidence["next_actions"][0]["code"],
+        json!("finding-add")
+    );
     for (target, value) in [
         ("--task", simple.task.as_str()),
         ("--stage", simple.stage.as_str()),
@@ -890,8 +904,9 @@ fn findings_and_their_context_outlive_the_task() {
             .as_array()
             .expect("evidence")
             .len(),
-        1
+        2
     );
+    assert_eq!(attempt_evidence_list["evidence"][1]["late"], json!(true));
     let attempt_refs = succeeded(
         &sandbox.run(&["ref", "list", "--attempt", &attempt]),
         "ref.list",
@@ -971,6 +986,9 @@ fn worktree_binding_is_explicit_and_status_stays_read_only() {
             "1",
             "--outcome",
             "succeeded",
+            "--no-evidence",
+            "--reason",
+            "legacy test fixture has no evidence",
             "--actor",
             "owner-1",
             "--idempotency-key",
@@ -1060,7 +1078,35 @@ fn worktree_binding_is_explicit_and_status_stays_read_only() {
     let stamp_before = file_stamp(&sandbox.db_path());
     let summary = workflow(&sandbox, &registered.path);
     let summary_again = workflow(&sandbox, &registered.path);
-    assert_eq!(summary, summary_again, "status must not mutate state");
+    // Claim age is intentionally computed against each read's snapshot time;
+    // compare the stable status shape while checking ages remain populated.
+    let mut stable_summary = summary.clone();
+    let mut stable_summary_again = summary_again.clone();
+    for (first, second) in [(&mut stable_summary, &mut stable_summary_again)] {
+        for task in first["summary"]["active_tasks"]
+            .as_array_mut()
+            .expect("active tasks")
+        {
+            for stage in task["stages"].as_array_mut().expect("stages") {
+                if !stage["claim_age_ms"].is_null() {
+                    assert!(stage["claim_age_ms"].as_i64().unwrap() >= 0);
+                    stage["claim_age_ms"] = Value::Null;
+                }
+            }
+        }
+        for task in second["summary"]["active_tasks"]
+            .as_array_mut()
+            .expect("active tasks")
+        {
+            for stage in task["stages"].as_array_mut().expect("stages") {
+                stage["claim_age_ms"] = Value::Null;
+            }
+        }
+    }
+    assert_eq!(
+        stable_summary, stable_summary_again,
+        "status must not mutate state"
+    );
     assert_eq!(
         file_stamp(&sandbox.db_path()),
         stamp_before,
@@ -1081,6 +1127,7 @@ fn worktree_binding_is_explicit_and_status_stays_read_only() {
             "submitted": 1,
             "blocked_by_dependencies": 1,
             "externally_blocked": 0,
+            "externally_blocked_unclassified": 0,
             "deferred": 0,
             "accepted": 0,
         })

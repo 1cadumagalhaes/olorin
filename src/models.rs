@@ -374,10 +374,76 @@ pub fn validate_optional_reason(reason: Option<&str>) -> Result<Option<String>, 
     }
 }
 
+/// Validate a required operational unblock action for a blocked submission.
+///
+/// Non-empty, at most [`MAX_REASON_BYTES`] bytes, newlines and tabs allowed, no
+/// other control characters, and no leading or trailing whitespace.
+pub fn validate_unblock_action(action: &str) -> Result<String, OlorError> {
+    validate_text("unblock_action", action, MAX_REASON_BYTES, true)?;
+    Ok(action.to_owned())
+}
+
 /// Validate an evidence kind token (1–64 bytes, ASCII alphanumeric + `-`, `_`, `.`, `:`).
 pub fn validate_evidence_kind(kind: &str) -> Result<String, OlorError> {
     validate_token("kind", kind, MAX_EVIDENCE_KIND_BYTES, true)?;
     Ok(kind.to_owned())
+}
+
+/// Validated artifact URI, digest, and media type.
+pub type ValidatedEvidenceArtifact = (Option<String>, Option<String>, Option<String>);
+
+/// Validate artifact evidence and its tier-kind pairing.
+pub fn validate_evidence_artifact(
+    kind: &str,
+    uri: Option<&str>,
+    sha256: Option<&str>,
+    media_type: Option<&str>,
+) -> Result<ValidatedEvidenceArtifact, OlorError> {
+    if uri.is_some() != sha256.is_some() {
+        return Err(
+            OlorError::usage("--artifact and --sha256 must be provided together").with_detail(
+                "field",
+                serde_json::json!(if uri.is_none() { "artifact" } else { "sha256" }),
+            ),
+        );
+    }
+    if media_type.is_some() && uri.is_none() {
+        return Err(
+            OlorError::usage("--media-type requires --artifact and --sha256")
+                .with_detail("field", serde_json::json!("media_type")),
+        );
+    }
+    let tier = matches!(kind, "frame" | "measurement" | "artifact");
+    if tier && uri.is_none() {
+        return Err(
+            OlorError::usage("this evidence kind requires --artifact and --sha256")
+                .with_detail("field", serde_json::json!("artifact")),
+        );
+    }
+    if !tier && uri.is_some() {
+        return Err(OlorError::usage(
+            "--artifact is only valid for frame, measurement, or artifact evidence",
+        )
+        .with_detail("field", serde_json::json!("kind")));
+    }
+    let uri = uri
+        .map(|value| validate_reference("artifact", value))
+        .transpose()?;
+    let digest = sha256
+        .map(|value| {
+            if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(OlorError::usage(
+                    "sha256 must contain exactly 64 hexadecimal characters",
+                )
+                .with_detail("field", serde_json::json!("sha256")));
+            }
+            Ok(value.to_ascii_lowercase())
+        })
+        .transpose()?;
+    let media = media_type
+        .map(|v| validate_reference("media_type", v))
+        .transpose()?;
+    Ok((uri, digest, media))
 }
 
 /// Validate an external reference system token (1–64 bytes, ASCII alphanumeric + `-`, `_`, `.`).
@@ -1029,6 +1095,10 @@ pub enum AttemptSubmission {
     Blocked {
         reason: String,
         submitted_at_ms: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocker: Option<BlockerClass>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unblock_action: Option<String>,
     },
 }
 
@@ -1082,6 +1152,34 @@ pub struct StageDefinitionSnapshot {
     pub required: bool,
 }
 
+/// Classification used when parking a submitted attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockerClass {
+    External,
+    Deprioritized,
+    Failed,
+}
+
+impl BlockerClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Deprioritized => "deprioritized",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Persisted external blocker metadata, injected by the batch attempt loader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockerRecord {
+    pub class: BlockerClass,
+    pub unblock_action: String,
+    pub recorded_at_ms: Timestamp,
+    pub recorded_by: ActorMetadata,
+}
+
 /// One immutable execution attempt of a stage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
@@ -1097,6 +1195,10 @@ pub struct AttemptRecord {
     pub state: AttemptLifecycle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<BlockerRecord>,
+    #[serde(default)]
+    pub evidence_waived: bool,
 }
 
 impl AttemptRecord {
@@ -1196,6 +1298,24 @@ pub enum StageExecutionState {
     TaskClosed,
     Deferred,
     ExternallyBlocked,
+}
+
+impl StageExecutionState {
+    /// Stable wire spelling of the state, identical to its JSON form.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BlockedByDependencies => "blocked_by_dependencies",
+            Self::Eligible => "eligible",
+            Self::Claimed => "claimed",
+            Self::Stale => "stale",
+            Self::Submitted => "submitted",
+            Self::Accepted => "accepted",
+            Self::Superseded => "superseded",
+            Self::TaskClosed => "task_closed",
+            Self::Deferred => "deferred",
+            Self::ExternallyBlocked => "externally_blocked",
+        }
+    }
 }
 
 /// Per-stage execution summary embedded in `TaskDetail`.
@@ -1375,8 +1495,11 @@ pub struct SubmitAttemptRequest {
     pub generation: Generation,
     pub outcome: SubmitOutcomeKind,
     pub reason: Option<String>,
+    pub blocker_class: Option<BlockerClass>,
+    pub unblock_action: Option<String>,
     pub self_accept: bool,
     pub complete_task: bool,
+    pub no_evidence: bool,
 }
 
 /// Outcome of `olor stage submit`.
@@ -1591,6 +1714,13 @@ pub enum EvidenceTarget {
 
 /// One lightweight evidence record attached to an attempt or finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceArtifact {
+    pub uri: String,
+    pub sha256: String,
+    pub media_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceRecord {
     pub id: EvidenceId,
     pub target: EvidenceTarget,
@@ -1601,6 +1731,10 @@ pub struct EvidenceRecord {
     pub source: Option<String>,
     pub created_at_ms: Timestamp,
     pub created_by: ActorMetadata,
+    #[serde(default)]
+    pub artifact: Option<EvidenceArtifact>,
+    #[serde(default)]
+    pub late: bool,
 }
 
 /// Request for `olor evidence add`.
@@ -1614,12 +1748,17 @@ pub struct AddEvidenceRequest {
     pub inline_text: Option<String>,
     pub description: Option<String>,
     pub source: Option<String>,
+    pub artifact: Option<String>,
+    pub sha256: Option<String>,
+    pub media_type: Option<String>,
 }
 
 /// Outcome of `olor evidence add`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddEvidenceOutcome {
     pub evidence: EvidenceRecord,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_actions: Vec<crate::error::NextAction>,
     #[serde(skip)]
     pub replayed: bool,
 }
@@ -1734,6 +1873,7 @@ pub struct UnbindWorktreeOutcome {
 pub struct WorkflowStageCounts {
     pub eligible: i64,
     pub externally_blocked: i64,
+    pub externally_blocked_unclassified: i64,
     pub deferred: i64,
     pub accepted: i64,
     pub claimed: i64,
@@ -1904,6 +2044,12 @@ pub struct EvidenceItemSpec {
     pub description: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddEvidenceBatchRequest {
@@ -1915,6 +2061,8 @@ pub struct AddEvidenceBatchRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddEvidenceBatchOutcome {
     pub evidence: Vec<EvidenceRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_actions: Vec<crate::error::NextAction>,
     #[serde(skip)]
     pub replayed: bool,
 }
@@ -1980,12 +2128,62 @@ pub struct StatusStageItem {
     pub assignee: Option<String>,
     pub effective_approver: String,
     pub blocker_reason: Option<String>,
+    pub blocker_class: Option<String>,
+    pub unblock_action: Option<String>,
     pub deferral: Option<DeferralRecord>,
+    #[serde(default)]
+    pub holder: Option<String>,
+    #[serde(default)]
+    pub claim_age_ms: Option<i64>,
+    #[serde(default)]
+    pub claim_expires_at_ms: Option<Timestamp>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusWorkflowFilter {
     pub work_item_id: Option<WorkItemId>,
     pub owner: Option<String>,
+}
+
+/// One open stage as the `gate` decision reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateStage {
+    pub stage_id: StageId,
+    pub task_id: TaskId,
+    pub title: String,
+    pub required: bool,
+    pub state: StageExecutionState,
+    pub assignee: Option<String>,
+    pub holder: Option<String>,
+    pub claim_age_ms: Option<i64>,
+}
+
+/// One open stage plus the two facts the decision needs but the wire shape
+/// does not carry: how long a deferral lasts and what would unblock it.
+///
+/// Absent values are meaningful: a deferral without `until_ms` never comes back
+/// on its own, and a blocked attempt without an `unblock_action` names no way
+/// out, so neither satisfies the gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateStageRecord {
+    pub stage: GateStage,
+    pub deferred_until_ms: Option<Timestamp>,
+    pub unblock_action: Option<String>,
+}
+
+/// The answer `olor gate` gives: may this turn stop, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateDecision {
+    pub can_stop: bool,
+    /// Stages this turn may work now: `eligible`, `submitted` awaiting review,
+    /// or `stale` (a claim whose lease expired).
+    pub runnable: Vec<GateStage>,
+    /// Every other open stage, including one that is not runnable itself but
+    /// still holds the gate: a live claim, a deferral without a deadline, or an
+    /// external block without an unblock action.
+    pub blocked: Vec<GateStage>,
+    pub reason: String,
+    /// Human summary, present only with `--explain`.
+    pub explanation: Option<String>,
 }
 
 #[cfg(test)]

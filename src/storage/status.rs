@@ -10,8 +10,8 @@ use crate::error::OlorError;
 use crate::execution::evaluate_task_eligibility;
 use crate::ids::{RepositoryId, WorkItemId, WorktreeId};
 use crate::models::{
-    ActiveTaskSummary, RepositoryWorkflowSummary, StageExecutionState, StatusStageItem,
-    StatusWorkflowFilter, TaskRecord, TaskStatus, WorkflowStageCounts,
+    ActiveTaskSummary, GateStage, GateStageRecord, RepositoryWorkflowSummary, StageExecutionState,
+    StatusStageItem, StatusWorkflowFilter, TaskRecord, TaskStatus, WorkflowStageCounts,
 };
 use crate::time::Timestamp;
 
@@ -54,39 +54,13 @@ impl Database {
         now: Timestamp,
     ) -> Result<RepositoryWorkflowSummary, OlorError> {
         self.read_snapshot(|database| {
-            let bound_work_item_id = match worktree_id {
-                Some(worktree_id) => query_optional_id(
-                    &database.conn,
-                    &database.db_path,
-                    SQL_BOUND_WORK_ITEM,
-                    worktree_id.to_blob().to_vec(),
-                    "worktree_work_item_bindings",
-                    "work_item_id",
-                    codec::work_item_id,
-                )?,
-                None => None,
-            };
-
-            let mut relevant_work_items = query_ids(
+            let (bound_work_item_id, relevant_work_items) = relevant_work_items(
                 &database.conn,
                 &database.db_path,
-                SQL_REPOSITORY_WORK_ITEMS,
-                repository_id.to_blob().to_vec(),
-                "work_item_repositories",
-                "work_item_id",
-                codec::work_item_id,
+                repository_id,
+                worktree_id,
+                filter,
             )?;
-            if let Some(work_item_id) = bound_work_item_id {
-                relevant_work_items.insert(work_item_id);
-            }
-            if let Some(work_id) = filter.work_item_id {
-                if relevant_work_items.contains(&work_id) {
-                    relevant_work_items.clear();
-                    relevant_work_items.insert(work_id);
-                } else {
-                    relevant_work_items.clear();
-                }
-            }
 
             let unresolved_findings: i64 = database
                 .conn
@@ -205,6 +179,13 @@ impl Database {
                             StageExecutionState::ExternallyBlocked => {
                                 summary.externally_blocked_stage_ids.push(state.stage_id);
                                 stage_counts.externally_blocked += 1;
+                                if state
+                                    .latest_attempt
+                                    .as_ref()
+                                    .is_none_or(|attempt| attempt.blocker.is_none())
+                                {
+                                    stage_counts.externally_blocked_unclassified += 1;
+                                }
                             }
                             StageExecutionState::Deferred => {
                                 summary.deferred_stage_ids.push(state.stage_id);
@@ -236,8 +217,39 @@ impl Database {
                                     &summary.owner,
                                 )
                                 .to_owned(),
+                                blocker_class: (state.state
+                                    == StageExecutionState::ExternallyBlocked)
+                                    .then(|| {
+                                        state
+                                            .latest_attempt
+                                            .as_ref()
+                                            .and_then(|attempt| attempt.blocker.as_ref())
+                                            .map(|blocker| blocker.class.as_str().to_owned())
+                                    })
+                                    .flatten(),
+                                unblock_action: (state.state
+                                    == StageExecutionState::ExternallyBlocked)
+                                    .then(|| {
+                                        state
+                                            .latest_attempt
+                                            .as_ref()
+                                            .and_then(|attempt| attempt.blocker.as_ref())
+                                            .map(|blocker| blocker.unblock_action.clone())
+                                    })
+                                    .flatten(),
                                 blocker_reason: state.blocker_reason,
                                 deferral: state.deferral,
+                                holder: open_claims
+                                    .get(&stage.id)
+                                    .map(|claim| claim.holder.actor.clone()),
+                                claim_age_ms: open_claims.get(&stage.id).map(|claim| {
+                                    now.unix_millis()
+                                        .saturating_sub(claim.acquired_at_ms.unix_millis())
+                                        .max(0)
+                                }),
+                                claim_expires_at_ms: open_claims
+                                    .get(&stage.id)
+                                    .map(|claim| claim.expires_at_ms),
                             });
                         }
                     }
@@ -266,6 +278,179 @@ impl Database {
             })
         })
     }
+
+    /// Every open stage of the tasks relevant to `repository_id`, without
+    /// paging.
+    ///
+    /// `status` truncates `active_tasks` to one page because it is a report; the
+    /// gate cannot, because a decision taken on a partial page would let a turn
+    /// stop while runnable work waits just past the page boundary. The stages
+    /// are returned in task creation order, then definition order, so the
+    /// decision is deterministic.
+    pub fn repository_gate_stages(
+        &self,
+        repository_id: RepositoryId,
+        worktree_id: Option<WorktreeId>,
+        now: Timestamp,
+    ) -> Result<Vec<GateStageRecord>, OlorError> {
+        self.read_snapshot(|database| {
+            let (_, relevant_work_items) = relevant_work_items(
+                &database.conn,
+                &database.db_path,
+                repository_id,
+                worktree_id,
+                &StatusWorkflowFilter::default(),
+            )?;
+            let mut tasks =
+                load_open_tasks(&database.conn, &database.db_path, &relevant_work_items)?;
+            tasks.sort_by_key(|task| (task.created_at_ms, task.id));
+
+            let mut records = Vec::new();
+            for task_batch in tasks.chunks(super::MAX_PAGE_LIMIT as usize) {
+                let batch = super::task::load_task_summary_data(
+                    &database.conn,
+                    &database.db_path,
+                    task_batch,
+                    now,
+                )?;
+                for task in task_batch.iter().cloned() {
+                    let stages = batch.stages.get(&task.id).cloned().unwrap_or_default();
+                    let dependencies = batch
+                        .dependencies
+                        .get(&task.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let assignments = batch.assignments.get(&task.id).cloned().unwrap_or_default();
+                    let supersessions = batch
+                        .supersessions
+                        .get(&task.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let open_claims = batch.open_claims.get(&task.id).cloned().unwrap_or_default();
+                    let attempts = batch.attempts.get(&task.id).cloned().unwrap_or_default();
+                    let task_deferral = batch.task_deferrals.get(&task.id).cloned();
+                    let stage_deferrals = batch
+                        .stage_deferrals
+                        .get(&task.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let (_, stage_states) = evaluate_task_eligibility(
+                        &TaskStatus::Open,
+                        &stages,
+                        &dependencies,
+                        &assignments,
+                        &supersessions,
+                        &open_claims,
+                        &attempts,
+                        task_deferral.as_ref(),
+                        &stage_deferrals,
+                        now,
+                    );
+
+                    for (stage, state) in stages.iter().zip(stage_states) {
+                        if matches!(
+                            state.state,
+                            StageExecutionState::Accepted
+                                | StageExecutionState::Superseded
+                                | StageExecutionState::TaskClosed
+                        ) {
+                            continue;
+                        }
+                        let open_claim = open_claims.get(&stage.id);
+                        let deferred_until_ms = if state.state == StageExecutionState::Deferred {
+                            let active_task =
+                                task_deferral.as_ref().filter(|d| d.is_active_at(now));
+                            let active_stage = stage_deferrals
+                                .get(&stage.id)
+                                .filter(|d| d.is_active_at(now));
+                            match (active_task, active_stage) {
+                                (Some(task_def), Some(stage_def)) => {
+                                    match (task_def.until_ms, stage_def.until_ms) {
+                                        (Some(a), Some(b)) => {
+                                            if a.unix_millis() >= b.unix_millis() {
+                                                Some(a)
+                                            } else {
+                                                Some(b)
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                (Some(deferral), None) | (None, Some(deferral)) => {
+                                    deferral.until_ms
+                                }
+                                (None, None) => None,
+                            }
+                        } else {
+                            None
+                        };
+                        records.push(GateStageRecord {
+                            stage: GateStage {
+                                stage_id: stage.id,
+                                task_id: task.id,
+                                title: stage.title.clone(),
+                                required: stage.required,
+                                state: state.state,
+                                assignee: state.assignee,
+                                holder: open_claim.map(|claim| claim.holder.actor.clone()),
+                                claim_age_ms: open_claim.map(|claim| {
+                                    now.unix_millis()
+                                        .saturating_sub(claim.acquired_at_ms.unix_millis())
+                                        .max(0)
+                                }),
+                            },
+                            deferred_until_ms,
+                            unblock_action: state
+                                .latest_attempt
+                                .as_ref()
+                                .and_then(|attempt| attempt.blocker.as_ref())
+                                .map(|blocker| blocker.unblock_action.clone()),
+                        });
+                    }
+                }
+            }
+            Ok(records)
+        })
+    }
+}
+
+/// Resolve which work items the repository summary and the gate both speak for.
+fn relevant_work_items(
+    conn: &Connection,
+    db_path: &Path,
+    repository_id: RepositoryId,
+    worktree_id: Option<WorktreeId>,
+    filter: &StatusWorkflowFilter,
+) -> Result<(Option<WorkItemId>, BTreeSet<WorkItemId>), OlorError> {
+    let bound_work_item_id = match worktree_id {
+        Some(worktree_id) => query_optional_id(
+            conn,
+            db_path,
+            SQL_BOUND_WORK_ITEM,
+            worktree_id.to_blob().to_vec(),
+            "worktree_work_item_bindings",
+            "work_item_id",
+            codec::work_item_id,
+        )?,
+        None => None,
+    };
+
+    let mut relevant = query_ids(
+        conn,
+        db_path,
+        SQL_REPOSITORY_WORK_ITEMS,
+        repository_id.to_blob().to_vec(),
+        "work_item_repositories",
+        "work_item_id",
+        codec::work_item_id,
+    )?;
+    if let Some(work_item_id) = bound_work_item_id {
+        relevant.insert(work_item_id);
+    }
+    if let Some(work_id) = filter.work_item_id {
+        relevant.retain(|id| *id == work_id);
+    }
+    Ok((bound_work_item_id, relevant))
 }
 
 fn count_open_tasks(
@@ -417,7 +602,7 @@ mod tests {
     use std::process;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rusqlite::Connection;
+    use rusqlite::{Connection, params};
 
     use crate::idempotency::IdempotencyKey;
     use crate::ids::WorkItemId;
@@ -591,9 +776,12 @@ mod tests {
                 claim_id: c1.claim.id,
                 generation: c1.claim.generation,
                 outcome: SubmitOutcomeKind::Succeeded,
-                reason: None,
+                reason: Some("docs only".to_owned()),
+                blocker_class: None,
+                unblock_action: None,
                 self_accept: false,
                 complete_task: false,
+                no_evidence: true,
             })
             .expect("submit s1");
         db.accept_attempt(&AcceptAttemptRequest {
@@ -643,8 +831,11 @@ mod tests {
             generation: c2.claim.generation,
             outcome: SubmitOutcomeKind::Blocked,
             reason: Some("waiting on CI".to_owned()),
+            blocker_class: Some(crate::models::BlockerClass::External),
+            unblock_action: Some("fix CI and rerun".to_owned()),
             self_accept: false,
             complete_task: false,
+            no_evidence: false,
         })
         .expect("block s2");
 
@@ -654,7 +845,7 @@ mod tests {
             actor: actor("alice"),
             stage_id: s3.id,
             reason: "later".to_owned(),
-            until_ms: None,
+            until_ms: Some(crate::time::Timestamp::from_unix_millis(9_999_999_999_999)),
             snooze_ms: None,
             expected_stage_version: s3.version,
             claim_id: None,
@@ -674,18 +865,18 @@ mod tests {
                 default_approver: None,
             })
             .expect("task 2");
+        let now = Timestamp::now().expect("now");
         db.defer_task(&DeferTaskRequest {
             idempotency_key: key("status-deft2"),
             actor: actor("bob"),
             task_id: task_2_out.task.id,
             reason: "paused".to_owned(),
-            until_ms: None,
+            until_ms: Some(Timestamp::from_unix_millis(now.unix_millis() + 60_000)),
             snooze_ms: None,
             expected_version: task_2_out.task.version,
         })
         .expect("defer task 2");
 
-        let now = Timestamp::now().expect("now");
         let full = db
             .repository_workflow_summary(repo.id, None, now)
             .expect("full summary");
@@ -713,6 +904,11 @@ mod tests {
         assert_eq!(
             t1.stages[0].blocker_reason.as_deref(),
             Some("waiting on CI")
+        );
+        assert_eq!(t1.stages[0].blocker_class.as_deref(), Some("external"));
+        assert_eq!(
+            t1.stages[0].unblock_action.as_deref(),
+            Some("fix CI and rerun")
         );
         assert_eq!(t1.stages[1].stage_id, s3.id);
         assert_eq!(t1.stages[1].state, StageExecutionState::Deferred);
@@ -776,6 +972,138 @@ mod tests {
         assert_eq!(empty.stage_counts.deferred, 0);
     }
 
+    fn status_fixture(
+        label: &str,
+    ) -> (
+        Scratch,
+        Database,
+        crate::ids::RepositoryId,
+        crate::ids::StageId,
+    ) {
+        let scratch = Scratch::new();
+        let mut db = Database::open_read_write(&scratch.db_path()).expect("open db");
+        let (root, git_dir) = bare_root(label);
+        let repo = db
+            .register_repository(&RegisterRepositoryRequest {
+                idempotency_key: key(&format!("{label}-repo")),
+                actor: actor("owner"),
+                context: PhysicalGitContext {
+                    input_path: root,
+                    location: GitLocation::Bare {
+                        git_dir,
+                        head_commit: None,
+                    },
+                    remotes: Vec::new(),
+                },
+            })
+            .expect("register repo")
+            .repository;
+        let work = db
+            .create_work_item(&CreateWorkItemRequest {
+                idempotency_key: key(&format!("{label}-work")),
+                actor: actor("owner"),
+                title: "Work".to_owned(),
+                description: None,
+                repository_ids: vec![repo.id],
+            })
+            .expect("create work")
+            .work_item;
+        let task = db
+            .create_task(&CreateTaskRequest {
+                idempotency_key: key(&format!("{label}-task")),
+                actor: actor("owner"),
+                work_item_id: work.id,
+                title: "Task".to_owned(),
+                description: None,
+                simple: false,
+                default_approver: None,
+            })
+            .expect("create task")
+            .task;
+        let stage = db
+            .add_stage(&AddStageRequest {
+                idempotency_key: key(&format!("{label}-stage")),
+                actor: actor("owner"),
+                task_id: task.id,
+                title: "Stage".to_owned(),
+                description: None,
+                required: true,
+                expected_task_version: task.version,
+            })
+            .expect("add stage")
+            .stage
+            .expect("stage record");
+        (scratch, db, repo.id, stage.id)
+    }
+
+    fn status_stage(
+        db: &Database,
+        repository_id: crate::ids::RepositoryId,
+        stage_id: crate::ids::StageId,
+        now: Timestamp,
+    ) -> crate::models::StatusStageItem {
+        db.repository_workflow_summary(repository_id, None, now)
+            .expect("status summary")
+            .active_tasks[0]
+            .stages
+            .iter()
+            .find(|stage| stage.stage_id == stage_id)
+            .expect("stage in status")
+            .clone()
+    }
+
+    #[test]
+    fn a_claimed_stage_reports_holder_age_and_expiry() {
+        let (_scratch, mut db, repo_id, stage_id) = status_fixture("status-claim-fields");
+        let claim = db
+            .claim_stage(&ClaimStageRequest {
+                idempotency_key: key("status-claim-fields-claim"),
+                actor: actor("worker"),
+                stage_id,
+                lease_ms: None,
+                resume_blocked: false,
+                resume_deferred: false,
+            })
+            .expect("claim stage")
+            .claim;
+        let now = Timestamp::from_unix_millis(claim.acquired_at_ms.unix_millis() + 25);
+        let item = status_stage(&db, repo_id, stage_id, now);
+        assert_eq!(item.holder.as_deref(), Some("worker"));
+        assert_eq!(item.claim_age_ms, Some(25));
+        assert_eq!(item.claim_expires_at_ms, Some(claim.expires_at_ms));
+    }
+
+    #[test]
+    fn a_stage_without_a_claim_reports_no_holder() {
+        let (_scratch, db, repo_id, stage_id) = status_fixture("status-no-claim");
+        let item = status_stage(&db, repo_id, stage_id, Timestamp::now().expect("now"));
+        assert_eq!(item.holder, None);
+        assert_eq!(item.claim_age_ms, None);
+        assert_eq!(item.claim_expires_at_ms, None);
+    }
+
+    #[test]
+    fn an_expired_claim_still_reports_its_holder_and_age() {
+        let (_scratch, mut db, repo_id, stage_id) = status_fixture("status-expired-claim");
+        let claim = db
+            .claim_stage(&ClaimStageRequest {
+                idempotency_key: key("status-expired-claim-claim"),
+                actor: actor("abandoned-worker"),
+                stage_id,
+                lease_ms: Some(crate::time::LeaseDuration::from_millis(1).expect("lease")),
+                resume_blocked: false,
+                resume_deferred: false,
+            })
+            .expect("claim stage")
+            .claim;
+        let now = Timestamp::from_unix_millis(claim.expires_at_ms.unix_millis() + 10);
+        let item = status_stage(&db, repo_id, stage_id, now);
+        assert_eq!(item.state, StageExecutionState::Stale);
+        assert_eq!(item.holder.as_deref(), Some("abandoned-worker"));
+        assert!(item.claim_age_ms.unwrap() >= 10);
+        assert_eq!(item.claim_expires_at_ms, Some(claim.expires_at_ms));
+    }
+
     #[test]
     fn indexed_summary_lookups_avoid_full_table_scans() {
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
@@ -811,6 +1139,81 @@ mod tests {
             !binding_plan.contains("SCAN worktree_work_item_bindings"),
             "{binding_plan}"
         );
+    }
+
+    #[test]
+    fn gate_stages_combine_task_and_stage_deferrals_without_masking() {
+        let (_scratch, mut db, repo_id, stage_id) = status_fixture("status-deferral-masking");
+        let stage = db.describe_stage(stage_id).expect("describe stage").stage;
+        let task = db.describe_task(stage.task_id).expect("describe task").task;
+        let base = Timestamp::now().expect("now").unix_millis();
+        let stage_until = Timestamp::from_unix_millis(base + 60_000);
+        let later_task_until = Timestamp::from_unix_millis(base + 120_000);
+
+        db.defer_stage(&DeferStageRequest {
+            idempotency_key: key("gate-defer-stage"),
+            actor: actor("owner"),
+            stage_id,
+            reason: "stage pause".to_owned(),
+            until_ms: Some(stage_until),
+            snooze_ms: None,
+            expected_stage_version: stage.version,
+            claim_id: None,
+            generation: None,
+        })
+        .expect("defer stage");
+        db.defer_task(&DeferTaskRequest {
+            idempotency_key: key("gate-defer-task"),
+            actor: actor("owner"),
+            task_id: task.id,
+            reason: "longer task pause".to_owned(),
+            until_ms: Some(later_task_until),
+            snooze_ms: None,
+            expected_version: task.version,
+        })
+        .expect("defer task");
+
+        let check_now = Timestamp::from_unix_millis(base + 1_000);
+        let gate_records = db
+            .repository_gate_stages(repo_id, None, check_now)
+            .expect("gate stages");
+        assert_eq!(gate_records.len(), 1);
+        assert_eq!(gate_records[0].deferred_until_ms, Some(later_task_until));
+
+        // Legacy undated task deferral (`until_ms IS NULL`) must not be masked by a dated stage deferral.
+        db.conn
+            .execute(
+                "UPDATE task_deferrals SET until_ms = NULL WHERE task_id = ?1",
+                params![task.id.to_blob().to_vec()],
+            )
+            .expect("clear task deferral deadline");
+        let undated = db
+            .repository_gate_stages(repo_id, None, check_now)
+            .expect("gate stages undated");
+        assert_eq!(undated[0].deferred_until_ms, None);
+    }
+
+    #[test]
+    fn claim_age_clamps_to_zero_when_now_precedes_acquired_at() {
+        let (_scratch, mut db, repo_id, stage_id) = status_fixture("status-claim-age-clamp");
+        let claim = db
+            .claim_stage(&ClaimStageRequest {
+                idempotency_key: key("claim-age-clamp"),
+                actor: actor("worker"),
+                stage_id,
+                lease_ms: None,
+                resume_blocked: false,
+                resume_deferred: false,
+            })
+            .expect("claim")
+            .claim;
+        let earlier = Timestamp::from_unix_millis(claim.acquired_at_ms.unix_millis() - 500);
+        let item = status_stage(&db, repo_id, stage_id, earlier);
+        assert_eq!(item.claim_age_ms, Some(0));
+        let gate_records = db
+            .repository_gate_stages(repo_id, None, earlier)
+            .expect("gate stages");
+        assert_eq!(gate_records[0].stage.claim_age_ms, Some(0));
     }
 
     fn query_plan(conn: &Connection, sql: &str) -> String {

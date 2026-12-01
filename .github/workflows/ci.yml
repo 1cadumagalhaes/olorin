@@ -24,6 +24,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -34,6 +37,8 @@ jobs:
         run: make llms-check
       - name: Install script check
         run: make install-check
+      - name: Gate contract check
+        run: make gate-check
       - name: Build release binary
         run: cargo build --locked --workspace --release
 

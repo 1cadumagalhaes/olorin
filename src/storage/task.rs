@@ -983,6 +983,17 @@ fn load_task_summaries_for_records(
         } else {
             None
         };
+        counts.externally_blocked_unclassified = stages
+            .iter()
+            .zip(&states)
+            .filter(|(stage, state)| {
+                state.state == StageExecutionState::ExternallyBlocked
+                    && attempts
+                        .get(&stage.id)
+                        .and_then(|items| items.iter().max_by_key(|attempt| attempt.attempt_number))
+                        .is_none_or(|attempt| attempt.blocker.is_none())
+            })
+            .count() as i64;
         summaries.push(TaskSummary {
             task,
             status,
@@ -1164,6 +1175,17 @@ pub(super) fn load_task_summaries_by_work_items(
         } else {
             None
         };
+        counts.externally_blocked_unclassified = stages
+            .iter()
+            .zip(&states)
+            .filter(|(stage, state)| {
+                state.state == StageExecutionState::ExternallyBlocked
+                    && attempts
+                        .get(&stage.id)
+                        .and_then(|items| items.iter().max_by_key(|attempt| attempt.attempt_number))
+                        .is_none_or(|attempt| attempt.blocker.is_none())
+            })
+            .count() as i64;
         grouped
             .entry(task.work_item_id)
             .or_insert_with(|| (Vec::new(), 0))
@@ -1398,6 +1420,7 @@ fn load_task_summary_data_chunk(
     let attempts_sql = format!(
         "SELECT id, task_id, stage_id, attempt_number, claim_id, generation, executor_actor, executor_session, executor_harness, definition_revision, definition_title, definition_description, definition_required, started_at_ms, lifecycle, interruption_reason, interruption_note, interrupted_at_ms, interrupted_by_actor, interrupted_by_session, interrupted_by_harness, execution_outcome, outcome_reason, submitted_at_ms, review_state, review_reason, reviewed_at_ms, reviewed_by_actor, reviewed_by_session, reviewed_by_harness FROM attempts WHERE task_id IN ({marks}) ORDER BY task_id, stage_id, attempt_number"
     );
+    let mut attempts = Vec::new();
     for attempt in batch_rows(
         conn,
         db_path,
@@ -1406,6 +1429,10 @@ fn load_task_summary_data_chunk(
         "read task summary attempts",
         codec::attempt_record,
     )? {
+        attempts.push(attempt);
+    }
+    super::execution::enrich_attempts(conn, db_path, &mut attempts)?;
+    for attempt in attempts {
         data.attempts
             .entry(attempt.task_id)
             .or_default()

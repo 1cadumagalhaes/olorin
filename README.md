@@ -62,7 +62,7 @@ From source:
 ```sh
 cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked
 olor migrate          # upgrades an existing state file; no-op when absent
-olor --version        # olor 0.2.0
+olor --version        # olor 0.3.0
 olor status --path .  # read-only; prints state, never creates it
 ```
 
@@ -82,8 +82,8 @@ olor <COMMAND> [flags]
 | `--db-path <PATH>` | override the state database; defaults to `<state_root>/olorin/olorin.sqlite3` |
 | `--limit <N>` / `--cursor <CURSOR>` | page a list verb: `--limit` defaults to 50, caps at 200 |
 | `--repository <ID>` / `--all-repositories` | choose the scope of a list verb |
-| `--idempotency-key <KEY>` / `--actor <NAME>` | required on every write |
-| `--session <ID>` / `--harness <NAME>` | optional attribution on writes |
+| `--idempotency-key <KEY>` | required on every write |
+| `--actor <NAME>` / `--session <ID>` / `--harness <ID>` | required attribution on every write (fall back to `OLOR_ACTOR`, `OLOR_SESSION`, `OLOR_HARNESS`) |
 | `--expected-version`, `--expected-task-version`, `--expected-stage-version` | optimistic concurrency, per entity |
 
 `<state_root>` is `$XDG_STATE_HOME` else `~/.local/state` on Linux, `$XDG_STATE_HOME` else `~/Library/Application Support` on macOS, `%LOCALAPPDATA%` else `%APPDATA%` on Windows. See [installation](docs/installation.md#default-location) for the full rules.
@@ -91,6 +91,7 @@ olor <COMMAND> [flags]
 ## Quick start
 
 ```sh
+$ export OLOR_SESSION=quick-1 OLOR_HARNESS=cli
 $ olor repo register --path . --idempotency-key reg-1 --actor me
 {"schema_version":1,"ok":true,"command":"repo.register","result":{"repository":{"id":"repo_01a1eca4-…","canonical_git_common_dir":"/home/me/app/.git","created_at_ms":1794971561367},"worktrees":[{"id":"wt_01a1eca4-…","linked":false}]}}
 
@@ -103,8 +104,8 @@ $ olor task create --work work_01a1ecb2-… --title "Write the task vertical" \
 {"schema_version":1,"ok":true,"command":"task.create","result":{"task":{"id":"task_01a1ecd4-…","version":1,…},"stages":[{"id":"stage_01a1ed10-…","required":true}],"initial_claim":{"claim":{"id":"claim_01a1ed13-…","generation":1}}}}
 
 $ olor stage submit stage_01a1ed10-… --claim-id claim_01a1ed13-… --generation 1 \
-    --outcome succeeded --self-accept --complete-task \
-    --idempotency-key submit-1 --actor me
+    --outcome succeeded --no-evidence --reason "docs updated" \
+    --self-accept --complete-task --idempotency-key submit-1 --actor me
 {"schema_version":1,"ok":true,"command":"stage.submit","result":{"attempt":{"id":"att_01a1ed14-…","state":{"lifecycle":"submitted","submission":{"outcome":"succeeded","review":{"state":"accepted",…}}}},"task":{"id":"task_01a1ecd4-…","status":{"state":"completed"}},…}}
 ```
 
@@ -118,13 +119,13 @@ $ olor work list --db-path /nonexistent/state.sqlite3
 
 ## Command surface
 
-Ten families, 50 leaf subcommands. Exact flags for each live in
+Eleven families, 51 leaf subcommands. Exact flags for each live in
 [`integrations/skills/olorin/references/commands.md`](integrations/skills/olorin/references/commands.md);
 worked examples in [`docs/cli-examples.md`](docs/cli-examples.md).
 
 | family | what it does | verbs |
 |---|---|---|
-| `status`, `migrate` | orient in a repository; upgrade a state file | 2 |
+| `status`, `gate`, `migrate` | orient in a repository; decide whether a turn may stop; upgrade a state file | 3 |
 | `repo`, `worktree` | register repositories, bind worktrees explicitly | 7 |
 | `work` | objectives spanning tasks | 3 |
 | `task` | task lifecycle, deferral, roles, graph authoring | 10 |
@@ -137,7 +138,7 @@ worked examples in [`docs/cli-examples.md`](docs/cli-examples.md).
 - One JSON document on stdout, `stderr` always empty. The payload is `.result`, never `.data`.
 - `command` is the dotted id of what ran (`stage.submit`); it is `null` when parsing failed.
 - Every error is `.error.{code,message,details,next_actions}`; `next_actions` entries are `{code,hint}` objects — read `hint` before retrying.
-- Reads take no `--idempotency-key`, no `--actor`, and never write.
+- Reads take no `--idempotency-key` and never write (only `olor gate` accepts optional `--actor` / `OLOR_ACTOR` to flag live claims you hold).
 
 | exit | class |
 |---:|---|
@@ -149,6 +150,7 @@ worked examples in [`docs/cli-examples.md`](docs/cli-examples.md).
 | 6 | `storage` — missing, older, newer, or corrupt state |
 | 7 | `not_implemented` |
 | 8 | `internal` — a bug |
+| 10 | runnable work remains (`olor gate` only) — a decision inside a success envelope, not an error |
 
 ## Reading state: scope and pagination
 
@@ -179,28 +181,29 @@ Two version numbers, both additive-only:
 
 | | value | meaning |
 |---|---|---|
-| storage schema | **5** | SQLite `user_version`; 0.2.0 writes v5, 0.1.0 wrote v4 |
+| storage schema | **6** | SQLite `user_version`; 0.3.0 writes v6, 0.2.0 wrote v5, 0.1.0 wrote v4 |
 | envelope | **1** | `schema_version` on every JSON document |
 
-A v1–v4 database is upgraded to v5 additively, inside one transaction, preserving
+A v1–v5 database is upgraded to v6 additively, inside one transaction, preserving
 every row and idempotency receipt. Reads never migrate: an older file is
 `migration_required` (exit 6) until `olor migrate` runs.
 
-## Upgrading from 0.1.0
+## Upgrading from an older release
 
 ```sh
-olor migrate    # {applied: true, from: 4, to: 5} after the upgrade
+olor migrate    # {applied: true, from: 5, to: 6} after the upgrade
 ```
 
-Either path upgrades an existing v4 state file in place: the install script runs
+Either path upgrades an existing state file in place: the install script runs
 `olor migrate` at the end, and a `cargo install` (or `cargo install --path .`)
-needs only an explicit `olor migrate` afterwards. The migration is atomic and
-keeps every row and idempotency receipt.
+needs only an explicit `olor migrate` afterwards. A v4 file from 0.1.0 goes
+straight to v6 in one call. The migration is atomic and keeps every row and
+idempotency receipt.
 
-`migrate` is idempotent: on a current file it answers `{applied: false, from: 5, to: 5}`.
-The upgrade is one-way — v0.1.0 cannot read a v5 file — so copy the state file
-first if you may need to go back. `olor status` on a v4 file still refuses with
-`migration_required`, by design.
+`migrate` is idempotent: on a current file it answers `{applied: false, from: 6, to: 6}`.
+The upgrade is one-way — an older binary cannot read a newer schema — so copy
+the state file first if you may need to go back. `olor status` on an older file
+still refuses with `migration_required`, by design.
 
 ## Design principles
 
@@ -215,7 +218,7 @@ first if you may need to go back. `olor status` on a v4 file still refuses with
 
 | | |
 |---|---|
-| [CLI reference](integrations/skills/olorin/references/commands.md) | all 50 subcommands with exact flags |
+| [CLI reference](integrations/skills/olorin/references/commands.md) | all 51 subcommands with exact flags |
 | [CLI examples](docs/cli-examples.md) | worked flows, including graph authoring and replay |
 | [State machine](docs/state-machine.md) | derived states, precedence, claim and review lifecycle |
 | [Specification](docs/spec/olorin.md) | product scope and the 15 release invariants |
@@ -248,13 +251,13 @@ machine: the binary contains no network code.
   idempotency keys, or any argument value.
 
 The event schema is frozen at `schema_version: 1` and is documented in
-[`integrations/README.md`](integrations/README.md#4-local-telemetry-inspection),
+[`integrations/README.md`](integrations/README.md#5-local-telemetry-inspection),
 which also has `jq` recipes for reading it.
 
 ## Development
 
 ```sh
-make check      # fmt --check, clippy -D warnings, cargo test, llms-check
+make check      # fmt-check, clippy -D warnings, cargo test, llms-check, install-check, gate-check
 make release    # cargo build --workspace --release
 cargo install --path . --locked && olor migrate
 ./target/release/olor --help

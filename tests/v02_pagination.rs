@@ -31,8 +31,14 @@ impl Sandbox {
             .args(args)
             .env_remove("HOME")
             .env_remove("XDG_STATE_HOME")
+            .env_remove("OLOR_ACTOR")
+            .env_remove("OLOR_SESSION")
+            .env_remove("OLOR_HARNESS")
             .env("HOME", self.0.join("home"))
             .env("XDG_STATE_HOME", self.0.join("state"))
+            .env("OLOR_ACTOR", "test-agent")
+            .env("OLOR_SESSION", "test-session")
+            .env("OLOR_HARNESS", "test-harness")
             .env("OLOR_TELEMETRY", "0")
             .output()
             .unwrap();
@@ -95,6 +101,8 @@ impl Sandbox {
             &self.db(),
             "--reason",
             "test",
+            "--snooze-ms",
+            "600000",
             "--expected-version",
             "1",
             "--idempotency-key",
@@ -524,6 +532,8 @@ fn deferred_only_uses_canonical_active_stage_state_across_filtered_rows() {
         &s.db(),
         "--reason",
         "test",
+        "--snooze-ms",
+        "600000",
         "--expected-stage-version",
         "1",
         "--idempotency-key",

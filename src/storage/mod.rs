@@ -87,7 +87,7 @@ use crate::models::{
 use crate::time::Timestamp;
 
 /// Schema version this binary writes and requires.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub(crate) const DEFAULT_PAGE_LIMIT: i64 = 50;
 pub(crate) const MAX_PAGE_LIMIT: i64 = 200;

@@ -17,6 +17,13 @@ discovery, explicit repository registration, read-only status/inspection. **Not*
 in scope: work items, tasks, stages, DAGs, claims, attempts, reviews, findings,
 evidence, execution verbs, packaging, human-readable output.
 
+> Current schema progression is v1–v6. All three additive v6 side tables
+> specified in [phase-6-contract.md](phase-6-contract.md) (`attempt_blockers`,
+> `attempt_evidence_waivers`, and `evidence_artifacts`) are wired in v0.3.0 /
+> schema v6: blocker rows are inserted atomically with blocked attempts,
+> waivers are recorded in successful submit transactions, and artifact metadata
+> is inserted beside immutable evidence rows.
+
 ---
 
 ## Integration freeze — normative corrections to scaffold
@@ -681,6 +688,8 @@ pub fn run(args: Vec<OsString>) -> std::process::ExitCode;
 
 ```
 olor status            [--path PATH] [--db-path PATH]   → command "status"
+olor gate              [--path PATH] [--db-path PATH] [--explain] [--actor NAME]
+                                                        → command "gate"
 olor repo register     --idempotency-key KEY --actor NAME
                        [--path PATH] [--db-path PATH] [--session ID] [--harness ID]
                                                           → command "repo.register"

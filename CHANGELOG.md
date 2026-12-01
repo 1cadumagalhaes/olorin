@@ -2,6 +2,25 @@
 
 Release history for Olorin, with the storage schema version and the upgrade path for each release.
 
+## v0.3.0 (2026-11-30)
+
+Schema: v6, envelope v1
+
+### Behavior changes
+
+- A write resolves `--actor`, `--session` and `--harness` from `OLOR_ACTOR`, `OLOR_SESSION` and `OLOR_HARNESS`; a write missing any of them is refused with `usage` before the state file is opened.
+- `stage submit --outcome blocked` requires `--blocker-class external` and `--unblock-action`; `deprioritized` points at `stage defer`, `failed` at `--outcome failed`, which returns the stage to `eligible`.
+- `stage defer` and `task defer` require `--until` or `--snooze-ms`.
+- `stage submit --outcome succeeded` requires evidence on the attempt, or `--no-evidence --reason`, recorded as a waiver.
+- Evidence carries `--artifact` and `--sha256` for the `frame`, `measurement` and `artifact` kinds, and evidence added after closure is accepted, marked `late`.
+- `status` reports `blocker_class`, `unblock_action`, `holder`, `claim_age_ms` and `claim_expires_at_ms`.
+- `olor gate [--path PATH] [--explain] [--actor NAME]` answers whether a turn may stop: exit 0, or exit 10 while work remains. `integrations/pi/` attaches it to Pi's `agent_before_settle`.
+
+### Upgrade notes
+
+- v5 to v6 is additive: three side tables, no `ALTER TABLE`, no row rewritten; a v4 file goes straight to v6.
+- Run `olor migrate`, or `make install`. Pre-v6 blocked attempts read as unclassified.
+
 ## v0.2.0 (2026-11-27)
 
 Schema: v5, envelope v1
