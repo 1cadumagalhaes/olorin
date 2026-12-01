@@ -101,6 +101,8 @@ impl Sandbox {
             &self.db(),
             "--reason",
             "test",
+            "--snooze-ms",
+            "600000",
             "--expected-version",
             "1",
             "--idempotency-key",

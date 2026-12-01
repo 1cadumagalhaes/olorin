@@ -113,7 +113,7 @@ pub(crate) const V5_TABLES: [&str; 21] = [
     "task_deferrals",
 ];
 
-/// Every table and index this binary owns, in creation order.
+/// Every table this binary owns, in creation order.
 pub(crate) const OWNED_TABLES: [&str; 24] = [
     "repositories",
     "repository_remotes",
@@ -803,7 +803,7 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<i64
         return Err(OlorError::schema_too_new(db_path, found, SCHEMA_VERSION));
     }
     if found == SCHEMA_VERSION {
-        ensure_tables_present(&tx, db_path, &OWNED_TABLES)?;
+        ensure_tables_present(&tx, db_path, found, &OWNED_TABLES)?;
         tx.commit()
             .map_err(|error| conn::sql_failure(db_path, "close the schema check", error))?;
         return Ok(found);
@@ -820,51 +820,50 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<i64
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
-            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
         1 => {
-            ensure_tables_present(&tx, db_path, &V1_TABLES)?;
+            ensure_tables_present(&tx, db_path, found, &V1_TABLES)?;
             refuse_collision(&tx, db_path, &V2_OBJECT_NAMES, 2)?;
             refuse_collision(&tx, db_path, &V3_OBJECT_NAMES, 3)?;
             refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
             refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
+            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
             apply_ddl(&tx, db_path, V2_DDL, "apply schema v2")?;
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
-            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
         2 => {
-            ensure_tables_present(&tx, db_path, &V2_TABLES)?;
+            ensure_tables_present(&tx, db_path, found, &V2_TABLES)?;
             refuse_collision(&tx, db_path, &V3_OBJECT_NAMES, 3)?;
             refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
             refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
+            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
-            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
         3 => {
-            ensure_tables_present(&tx, db_path, &V3_TABLES)?;
+            ensure_tables_present(&tx, db_path, found, &V3_TABLES)?;
             refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
             refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
+            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
-            refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
         4 => {
-            ensure_tables_present(&tx, db_path, &V4_TABLES)?;
+            ensure_tables_present(&tx, db_path, found, &V4_TABLES)?;
             refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
-            apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
             refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
         5 => {
-            ensure_tables_present(&tx, db_path, &V5_TABLES)?;
+            ensure_tables_present(&tx, db_path, found, &V5_TABLES)?;
             refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
         }
@@ -896,6 +895,7 @@ fn apply_ddl(conn: &Connection, db_path: &Path, ddl: &str, context: &str) -> Res
 fn ensure_tables_present(
     conn: &Connection,
     db_path: &Path,
+    found: i64,
     expected: &[&str],
 ) -> Result<(), OlorError> {
     let existing = existing_objects(conn, db_path)?;
@@ -907,10 +907,11 @@ fn ensure_tables_present(
     match missing {
         None => Ok(()),
         Some(table) => Err(OlorError::storage(format!(
-            "the database declares schema v{SCHEMA_VERSION} but a table is missing"
+            "the database declares schema v{found} but a table is missing"
         ))
         .with_detail("db_path", conn::path_detail(db_path))
         .with_detail("reason", json!("schema_incomplete"))
+        .with_detail("found_version", json!(found))
         .with_detail("table", json!(table))
         .with_next_action(
             "recreate",

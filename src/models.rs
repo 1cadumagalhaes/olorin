@@ -374,6 +374,15 @@ pub fn validate_optional_reason(reason: Option<&str>) -> Result<Option<String>, 
     }
 }
 
+/// Validate a required operational unblock action for a blocked submission.
+///
+/// Non-empty, at most [`MAX_REASON_BYTES`] bytes, newlines and tabs allowed, no
+/// other control characters, and no leading or trailing whitespace.
+pub fn validate_unblock_action(action: &str) -> Result<String, OlorError> {
+    validate_text("unblock_action", action, MAX_REASON_BYTES, true)?;
+    Ok(action.to_owned())
+}
+
 /// Validate an evidence kind token (1–64 bytes, ASCII alphanumeric + `-`, `_`, `.`, `:`).
 pub fn validate_evidence_kind(kind: &str) -> Result<String, OlorError> {
     validate_token("kind", kind, MAX_EVIDENCE_KIND_BYTES, true)?;
@@ -396,6 +405,12 @@ pub fn validate_evidence_artifact(
                 "field",
                 serde_json::json!(if uri.is_none() { "artifact" } else { "sha256" }),
             ),
+        );
+    }
+    if media_type.is_some() && uri.is_none() {
+        return Err(
+            OlorError::usage("--media-type requires --artifact and --sha256")
+                .with_detail("field", serde_json::json!("media_type")),
         );
     }
     let tier = matches!(kind, "frame" | "measurement" | "artifact");
@@ -1161,7 +1176,7 @@ impl BlockerClass {
 pub struct BlockerRecord {
     pub class: BlockerClass,
     pub unblock_action: String,
-    pub recorded_at: Timestamp,
+    pub recorded_at_ms: Timestamp,
     pub recorded_by: ActorMetadata,
 }
 
@@ -2023,18 +2038,18 @@ pub struct EvidenceItemSpec {
     pub kind: String,
     #[serde(default, alias = "ref")]
     pub reference: Option<String>,
-    #[serde(default)]
-    pub artifact: Option<String>,
-    #[serde(default)]
-    pub sha256: Option<String>,
-    #[serde(default)]
-    pub media_type: Option<String>,
     #[serde(default, alias = "inline")]
     pub inline_text: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddEvidenceBatchRequest {
@@ -2046,6 +2061,8 @@ pub struct AddEvidenceBatchRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddEvidenceBatchOutcome {
     pub evidence: Vec<EvidenceRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_actions: Vec<crate::error::NextAction>,
     #[serde(skip)]
     pub replayed: bool,
 }
@@ -2166,7 +2183,6 @@ pub struct GateDecision {
     pub blocked: Vec<GateStage>,
     pub reason: String,
     /// Human summary, present only with `--explain`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
 }
 

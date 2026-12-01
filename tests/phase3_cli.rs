@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
-use olorin::ids::{ClaimId, StageId};
+use olorin::ids::{ClaimId, StageId, TaskId};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -2888,6 +2888,14 @@ fn failed_and_blocked_submissions_require_their_reason() {
         shown["attempts"][0]["blocker"]["unblock_action"],
         json!("resume after dependency publishes")
     );
+    assert!(
+        shown["attempts"][0]["blocker"]["recorded_at_ms"].is_i64(),
+        "expected recorded_at_ms on blocker: {shown}"
+    );
+    assert!(
+        shown["attempts"][0]["blocker"].get("recorded_at").is_none(),
+        "unexpected legacy recorded_at key: {shown}"
+    );
     let refused = sandbox
         .run(&[
             "stage",
@@ -2945,4 +2953,233 @@ fn failed_and_blocked_submissions_require_their_reason() {
         again["attempts"][1]["blocker"]["unblock_action"],
         json!("publish dependency version 2")
     );
+}
+
+#[test]
+fn defer_missing_deadline_and_invalid_submit_blocker_flags_fail_before_opening_db() {
+    let sandbox = Sandbox::new("pre-db-usage");
+    assert!(!sandbox.db_path().exists());
+
+    let stage_id = StageId::generate().to_string();
+    let stage_defer = sandbox
+        .run(&[
+            "stage",
+            "defer",
+            &stage_id,
+            "--reason",
+            "later",
+            "--expected-stage-version",
+            "1",
+            "--idempotency-key",
+            "pre-db-stage-defer",
+            "--actor",
+            "planner",
+        ])
+        .failure(2, "usage");
+    assert_eq!(stage_defer["details"]["field"], json!("until"));
+    assert!(!sandbox.db_path().exists());
+
+    let task_id = TaskId::generate().to_string();
+    let task_defer = sandbox
+        .run(&[
+            "task",
+            "defer",
+            &task_id,
+            "--reason",
+            "later",
+            "--expected-version",
+            "1",
+            "--idempotency-key",
+            "pre-db-task-defer",
+            "--actor",
+            "planner",
+        ])
+        .failure(2, "usage");
+    assert_eq!(task_defer["details"]["field"], json!("until"));
+    assert!(!sandbox.db_path().exists());
+
+    let claim_id = ClaimId::generate().to_string();
+    let bad_blocker_class = sandbox
+        .run(&[
+            "stage",
+            "submit",
+            &stage_id,
+            "--claim-id",
+            &claim_id,
+            "--generation",
+            "1",
+            "--outcome",
+            "succeeded",
+            "--blocker-class",
+            "external",
+            "--idempotency-key",
+            "pre-db-submit-blocker-class",
+            "--actor",
+            "worker",
+        ])
+        .failure(2, "usage");
+    assert_eq!(
+        bad_blocker_class["details"]["field"],
+        json!("blocker_class")
+    );
+    assert!(!sandbox.db_path().exists());
+
+    let bad_unblock_action = sandbox
+        .run(&[
+            "stage",
+            "submit",
+            &stage_id,
+            "--claim-id",
+            &claim_id,
+            "--generation",
+            "1",
+            "--outcome",
+            "succeeded",
+            "--unblock-action",
+            "do something else",
+            "--idempotency-key",
+            "pre-db-submit-unblock-action",
+            "--actor",
+            "worker",
+        ])
+        .failure(2, "usage");
+    assert_eq!(
+        bad_unblock_action["details"]["field"],
+        json!("unblock_action")
+    );
+    assert!(!sandbox.db_path().exists());
+}
+
+#[test]
+fn succeeded_submit_enforces_evidence_until_artifact_or_waiver_is_recorded() {
+    let sandbox = Sandbox::new("submit-evidence");
+    let work = seed_work_item(&sandbox);
+    let (task, version) = create_task(&sandbox, &work, "Evidence gate", "task-evidence-gate");
+    let (artifact_stage, version) = add_stage(
+        &sandbox,
+        &task,
+        "artifact stage",
+        true,
+        version,
+        "add-artifact-stage",
+    );
+    let (waived_stage, _) = add_stage(
+        &sandbox,
+        &task,
+        "waived stage",
+        true,
+        version,
+        "add-waived-stage",
+    );
+
+    let claimed_artifact = claim(
+        &sandbox,
+        &artifact_stage,
+        "worker-1",
+        "claim-artifact-stage",
+        None,
+    );
+    let artifact_claim_id = id_of(&claimed_artifact, "/claim/id");
+    let artifact_attempt_id = id_of(&claimed_artifact, "/attempt/id");
+
+    sandbox
+        .run(&[
+            "stage",
+            "submit",
+            &artifact_stage,
+            "--claim-id",
+            &artifact_claim_id,
+            "--generation",
+            "1",
+            "--outcome",
+            "succeeded",
+            "--actor",
+            "worker-1",
+            "--idempotency-key",
+            "submit-missing-evidence",
+        ])
+        .failure_reason(5, "invalid_transition", "evidence_required");
+
+    let digest = "a".repeat(64);
+    let added = sandbox
+        .run(&[
+            "evidence",
+            "add",
+            "--attempt",
+            &artifact_attempt_id,
+            "--kind",
+            "artifact",
+            "--artifact",
+            "https://artifacts.example/report.json",
+            "--sha256",
+            &digest,
+            "--media-type",
+            "application/json",
+            "--actor",
+            "worker-1",
+            "--idempotency-key",
+            "add-artifact-evidence",
+        ])
+        .ok();
+    assert_eq!(
+        added["evidence"]["reference"],
+        json!("https://artifacts.example/report.json")
+    );
+
+    let submitted_artifact = sandbox
+        .run(&[
+            "stage",
+            "submit",
+            &artifact_stage,
+            "--claim-id",
+            &artifact_claim_id,
+            "--generation",
+            "1",
+            "--outcome",
+            "succeeded",
+            "--actor",
+            "worker-1",
+            "--idempotency-key",
+            "submit-with-artifact-evidence",
+        ])
+        .ok();
+    assert_eq!(
+        submitted_artifact["attempt"]["state"]["submission"]["review"]["state"],
+        json!("pending_review")
+    );
+
+    let claimed_waived = claim(
+        &sandbox,
+        &waived_stage,
+        "worker-1",
+        "claim-waived-stage",
+        None,
+    );
+    let waived_claim_id = id_of(&claimed_waived, "/claim/id");
+    let submitted_waived = sandbox
+        .run(&[
+            "stage",
+            "submit",
+            &waived_stage,
+            "--claim-id",
+            &waived_claim_id,
+            "--generation",
+            "1",
+            "--outcome",
+            "succeeded",
+            "--no-evidence",
+            "--reason",
+            "verified without standalone artifact",
+            "--actor",
+            "worker-1",
+            "--idempotency-key",
+            "submit-with-no-evidence",
+        ])
+        .ok();
+    assert_eq!(
+        submitted_waived["attempt"]["state"]["submission"]["review"]["state"],
+        json!("pending_review")
+    );
+    let shown_waived = show_stage(&sandbox, &waived_stage);
+    assert_eq!(shown_waived["attempts"][0]["evidence_waived"], json!(true));
 }

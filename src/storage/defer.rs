@@ -247,6 +247,12 @@ impl Database {
                     .with_detail("field", json!("until")),
             );
         }
+        if request.until_ms.is_none() && request.snooze_ms.is_none() {
+            return Err(
+                OlorError::usage("task defer requires --until or --snooze-ms")
+                    .with_detail("field", json!("until")),
+            );
+        }
         let bytes = serialize(&CanonicalDeferTask {
             operation: DEFER_TASK_OPERATION,
             actor: &actor,
@@ -687,7 +693,7 @@ mod tests {
                 actor: Fixture::actor(),
                 task_id: f.task,
                 reason: "pause".into(),
-                until_ms: None,
+                until_ms: Some(Timestamp::from_unix_millis(9_999_999_999_999)),
                 snooze_ms: None,
                 expected_version: Version::new(1).unwrap(),
             })
@@ -720,7 +726,7 @@ mod tests {
                 actor: Fixture::actor(),
                 task_id: f.task,
                 reason: "pause".into(),
-                until_ms: None,
+                until_ms: Some(Timestamp::from_unix_millis(9_999_999_999_999)),
                 snooze_ms: None,
                 expected_version: Version::new(1).unwrap(),
             })
@@ -735,5 +741,23 @@ mod tests {
             .unwrap();
         assert!(resumed.applied);
         assert!(resumed.deferral.is_none());
+    }
+
+    #[test]
+    fn task_defer_requires_deadline() {
+        let mut f = Fixture::new();
+        let err =
+            f.db.defer_task(&DeferTaskRequest {
+                idempotency_key: Fixture::key("task-no-deadline"),
+                actor: Fixture::actor(),
+                task_id: f.task,
+                reason: "pause".into(),
+                until_ms: None,
+                snooze_ms: None,
+                expected_version: Version::new(1).unwrap(),
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), crate::error::ErrorCode::Usage);
+        assert_eq!(err.details().get("field"), Some(&json!("until")));
     }
 }

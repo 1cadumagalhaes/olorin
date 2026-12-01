@@ -1,4 +1,5 @@
 //! Lightweight evidence, external references, and explicit worktree bindings.
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -6,8 +7,9 @@ use serde_json::json;
 
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
-use crate::ids::{EvidenceId, ExternalRefId, WorktreeId};
+use crate::ids::{AttemptId, EvidenceId, ExternalRefId, WorktreeId};
 use crate::models::*;
+use crate::time::Timestamp;
 
 use super::{Database, codec};
 
@@ -45,49 +47,46 @@ impl Database {
         let source = request.source.as_deref().map(validate_source).transpose()?;
         let reference = reference.or_else(|| artifact_uri.clone());
         if reference.is_none() && inline.is_none() {
-            return Err(
-                OlorError::usage("evidence requires at least one of --ref or --inline")
-                    .with_detail("field", json!("evidence")),
-            );
+            return Err(OlorError::usage(
+                "evidence requires at least one of --ref, --inline, or --artifact",
+            )
+            .with_detail("field", json!("evidence")));
         }
-        let bytes = serde_json::to_vec(&(
-            ADD_EVIDENCE_OPERATION,
-            &actor,
-            request.target,
-            &kind,
-            &reference,
-            &inline,
-            &description,
-            &source,
-            &artifact_uri,
-            &sha256,
-            &media_type,
-        ))
+        let bytes = if artifact_uri.is_none() && sha256.is_none() && media_type.is_none() {
+            serde_json::to_vec(&(
+                ADD_EVIDENCE_OPERATION,
+                &actor,
+                request.target,
+                &kind,
+                &reference,
+                &inline,
+                &description,
+                &source,
+            ))
+        } else {
+            serde_json::to_vec(&(
+                ADD_EVIDENCE_OPERATION,
+                &actor,
+                request.target,
+                &kind,
+                &reference,
+                &inline,
+                &description,
+                &source,
+                &artifact_uri,
+                &sha256,
+                &media_type,
+            ))
+        }
         .map_err(|e| OlorError::internal(e.to_string()))?;
         let result = self.mutate_idempotent(
             ADD_EVIDENCE_OPERATION,
             key.as_str(),
             &bytes,
             |conn, path, now| {
-                match request.target {
-                    EvidenceTarget::Attempt { attempt_id } => {
-                        let attempt = super::execution::load_attempt_by_id(conn, path, attempt_id)?
-                            .ok_or_else(|| unknown("attempt", attempt_id, "unknown_attempt"))?;
-                        let _task = super::task::load_task(conn, path, attempt.task_id)?
-                            .ok_or_else(|| unknown("task", attempt.task_id, "unknown_task"))?;
-                    }
-                    EvidenceTarget::Finding { finding_id } => ensure_exists(
-                        conn,
-                        path,
-                        "findings",
-                        "id",
-                        finding_id.to_blob().as_slice(),
-                        "finding",
-                        finding_id,
-                        "unknown_finding",
-                    )?,
-                }
-                let mut record = EvidenceRecord {
+                let (created_at_ms, late) =
+                    verify_evidence_target_and_timestamp(conn, path, request.target, now)?;
+                let record = EvidenceRecord {
                     id: EvidenceId::generate(),
                     target: request.target,
                     kind: kind.clone(),
@@ -95,7 +94,7 @@ impl Database {
                     inline_text: inline.clone(),
                     description: description.clone(),
                     source: source.clone(),
-                    created_at_ms: now,
+                    created_at_ms,
                     created_by: actor.clone(),
                     artifact: artifact_uri
                         .as_ref()
@@ -105,11 +104,10 @@ impl Database {
                             sha256: sha256.clone(),
                             media_type: media_type.clone(),
                         }),
-                    late: false,
+                    late,
                 };
                 insert_evidence(conn, path, &record)?;
                 insert_evidence_artifact(conn, path, &record)?;
-                mark_evidence_late(conn, path, &mut record)?;
                 let next_actions = if record.late {
                     vec![crate::error::NextAction::new(
                         "finding-add",
@@ -166,7 +164,7 @@ impl Database {
             let reference = reference.or_else(|| artifact.clone());
             if reference.is_none() && inline_text.is_none() {
                 return Err(OlorError::usage(
-                    "evidence requires at least one of --ref or --inline",
+                    "evidence requires at least one of --ref, --inline, or --artifact",
                 )
                 .with_detail("field", json!("evidence")));
             }
@@ -189,25 +187,9 @@ impl Database {
             key.as_str(),
             &bytes,
             |conn, path, now| {
-                match request.target {
-                    EvidenceTarget::Attempt { attempt_id } => {
-                        let attempt = super::execution::load_attempt_by_id(conn, path, attempt_id)?
-                            .ok_or_else(|| unknown("attempt", attempt_id, "unknown_attempt"))?;
-                        let _task = super::task::load_task(conn, path, attempt.task_id)?
-                            .ok_or_else(|| unknown("task", attempt.task_id, "unknown_task"))?;
-                    }
-                    EvidenceTarget::Finding { finding_id } => ensure_exists(
-                        conn,
-                        path,
-                        "findings",
-                        "id",
-                        finding_id.to_blob().as_slice(),
-                        "finding",
-                        finding_id,
-                        "unknown_finding",
-                    )?,
-                }
-                let mut evidence = items
+                let (created_at_ms, late) =
+                    verify_evidence_target_and_timestamp(conn, path, request.target, now)?;
+                let evidence = items
                     .iter()
                     .map(|item| EvidenceRecord {
                         id: EvidenceId::generate(),
@@ -217,7 +199,7 @@ impl Database {
                         inline_text: item.inline_text.clone(),
                         description: item.description.clone(),
                         source: item.source.clone(),
-                        created_at_ms: now,
+                        created_at_ms,
                         created_by: actor.clone(),
                         artifact: item.artifact.as_ref().zip(item.sha256.as_ref()).map(
                             |(uri, sha256)| EvidenceArtifact {
@@ -226,18 +208,24 @@ impl Database {
                                 media_type: item.media_type.clone(),
                             },
                         ),
-                        late: false,
+                        late,
                     })
                     .collect::<Vec<_>>();
                 for record in &evidence {
                     insert_evidence(conn, path, record)?;
                     insert_evidence_artifact(conn, path, record)?;
                 }
-                for record in &mut evidence {
-                    mark_evidence_late(conn, path, record)?;
-                }
+                let next_actions = if evidence.iter().any(|r| r.late) {
+                    vec![crate::error::NextAction::new(
+                        "finding-add",
+                        "Record a defect discovered after closure with olor finding add",
+                    )]
+                } else {
+                    Vec::new()
+                };
                 Ok(AddEvidenceBatchOutcome {
                     evidence,
+                    next_actions,
                     replayed: false,
                 })
             },
@@ -551,19 +539,55 @@ fn insert_evidence_artifact(
     Ok(())
 }
 
-fn mark_evidence_late(
+fn verify_evidence_target_and_timestamp(
     conn: &Connection,
     path: &Path,
-    r: &mut EvidenceRecord,
-) -> Result<(), OlorError> {
-    if let EvidenceTarget::Attempt { attempt_id } = r.target {
-        let closed: Option<i64> = conn.query_row(
-            "SELECT c.closed_at_ms FROM task_closures c JOIN attempts a ON a.task_id=c.task_id WHERE a.id=?1",
-            [attempt_id.to_blob().to_vec()], |row| row.get(0),
-        ).optional().map_err(|e| super::conn::sql_failure(path, "read task closure for evidence", e))?;
-        r.late = closed.is_some_and(|at| r.created_at_ms.unix_millis() > at);
+    target: EvidenceTarget,
+    now: Timestamp,
+) -> Result<(Timestamp, bool), OlorError> {
+    match target {
+        EvidenceTarget::Attempt { attempt_id } => {
+            let attempt = super::execution::load_attempt_by_id(conn, path, attempt_id)?
+                .ok_or_else(|| unknown("attempt", attempt_id, "unknown_attempt"))?;
+            let _task = super::task::load_task(conn, path, attempt.task_id)?
+                .ok_or_else(|| unknown("task", attempt.task_id, "unknown_task"))?;
+            let closed_at: Option<i64> = conn
+                .query_row(
+                    "SELECT closed_at_ms FROM task_closures WHERE task_id = ?1",
+                    [attempt.task_id.to_blob().to_vec()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| super::conn::sql_failure(path, "read task closure for evidence", e))?;
+            match closed_at {
+                Some(at) => {
+                    let created_at_ms = if now.unix_millis() <= at {
+                        Timestamp::from_unix_millis(
+                            at.checked_add(1)
+                                .ok_or_else(|| OlorError::internal("closed_at_ms overflow"))?,
+                        )
+                    } else {
+                        now
+                    };
+                    Ok((created_at_ms, true))
+                }
+                None => Ok((now, false)),
+            }
+        }
+        EvidenceTarget::Finding { finding_id } => {
+            ensure_exists(
+                conn,
+                path,
+                "findings",
+                "id",
+                finding_id.to_blob().as_slice(),
+                "finding",
+                finding_id,
+                "unknown_finding",
+            )?;
+            Ok((now, false))
+        }
     }
-    Ok(())
 }
 
 pub(super) fn enrich_evidence(
@@ -571,23 +595,85 @@ pub(super) fn enrich_evidence(
     path: &Path,
     records: &mut [EvidenceRecord],
 ) -> Result<(), OlorError> {
-    for record in records {
-        let artifact = conn
-            .query_row(
-                "SELECT uri,sha256,media_type FROM evidence_artifacts WHERE evidence_id=?1",
-                [record.id.to_blob().to_vec()],
-                |row| {
-                    Ok(EvidenceArtifact {
-                        uri: row.get(0)?,
-                        sha256: row.get(1)?,
-                        media_type: row.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| super::conn::sql_failure(path, "read evidence artifact", e))?;
-        record.artifact = artifact;
-        mark_evidence_late(conn, path, record)?;
+    if records.is_empty() {
+        return Ok(());
+    }
+    let chunk_size = super::MAX_PAGE_LIMIT as usize;
+
+    let mut artifacts = HashMap::new();
+    for chunk in records.chunks(chunk_size) {
+        let marks = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT evidence_id, uri, sha256, media_type FROM evidence_artifacts WHERE evidence_id IN ({marks})"
+        );
+        let ids: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .map(|record| rusqlite::types::Value::Blob(record.id.to_blob().to_vec()))
+            .collect();
+        let mut statement = conn
+            .prepare(&sql)
+            .map_err(|e| super::conn::sql_failure(path, "prepare evidence artifact batch", e))?;
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(ids.iter()))
+            .map_err(|e| super::conn::sql_failure(path, "read evidence artifacts", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| super::conn::sql_failure(path, "read evidence artifacts", e))?
+        {
+            let (id, artifact) = codec::evidence_artifact_row(row)?;
+            artifacts.insert(id, artifact);
+        }
+    }
+    for record in records.iter_mut() {
+        record.artifact = artifacts.get(&record.id).cloned();
+    }
+
+    let attempt_ids: Vec<AttemptId> = records
+        .iter()
+        .filter_map(|record| match record.target {
+            EvidenceTarget::Attempt { attempt_id } => Some(attempt_id),
+            EvidenceTarget::Finding { .. } => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut closed_at_by_attempt = HashMap::new();
+    for chunk in attempt_ids.chunks(chunk_size) {
+        let marks = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT a.id, c.closed_at_ms FROM attempts a JOIN task_closures c ON c.task_id = a.task_id WHERE a.id IN ({marks})"
+        );
+        let ids: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .map(|id| rusqlite::types::Value::Blob(id.to_blob().to_vec()))
+            .collect();
+        let mut statement = conn.prepare(&sql).map_err(|e| {
+            super::conn::sql_failure(path, "prepare task closure batch for evidence", e)
+        })?;
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(ids.iter()))
+            .map_err(|e| super::conn::sql_failure(path, "read task closures for evidence", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| super::conn::sql_failure(path, "read task closures for evidence", e))?
+        {
+            let id = codec::attempt_id(row, "attempts", "id")?;
+            let closed_at = codec::integer(row, "task_closures", "closed_at_ms")?;
+            closed_at_by_attempt.insert(id, closed_at);
+        }
+    }
+    for record in records.iter_mut() {
+        record.late = match record.target {
+            EvidenceTarget::Attempt { attempt_id } => closed_at_by_attempt
+                .get(&attempt_id)
+                .copied()
+                .is_some_and(|at| record.created_at_ms.unix_millis() > at),
+            EvidenceTarget::Finding { .. } => false,
+        };
     }
     Ok(())
 }
@@ -728,22 +814,22 @@ mod tests {
                 EvidenceItemSpec {
                     kind: "note".into(),
                     reference: None,
-                    artifact: None,
-                    sha256: None,
-                    media_type: None,
                     inline_text: Some("first".into()),
                     description: None,
                     source: None,
+                    artifact: None,
+                    sha256: None,
+                    media_type: None,
                 },
                 EvidenceItemSpec {
                     kind: "note".into(),
                     reference: None,
-                    artifact: None,
-                    sha256: None,
-                    media_type: None,
                     inline_text: Some("second".into()),
                     description: None,
                     source: None,
+                    artifact: None,
+                    sha256: None,
+                    media_type: None,
                 },
             ],
         };

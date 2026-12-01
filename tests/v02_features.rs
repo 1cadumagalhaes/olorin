@@ -647,6 +647,8 @@ fn task_defer_resume_accepts_duration_and_deadline_and_replays_receipts() {
         sandbox.db().to_str().unwrap(),
         "--reason",
         "closed task",
+        "--snooze-ms",
+        "600000",
         "--expected-version",
         "6",
         "--idempotency-key",

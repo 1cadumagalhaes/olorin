@@ -181,7 +181,7 @@ use crate::models::{
     UnbindWorktreeRequest, UpdateFindingRequest, WorkItemList, validate_actor,
     validate_description, validate_evidence_artifact, validate_evidence_kind, validate_external_id,
     validate_external_system, validate_inline_evidence, validate_optional_reason, validate_reason,
-    validate_reference, validate_source, validate_title,
+    validate_reference, validate_source, validate_title, validate_unblock_action,
 };
 use crate::output::{ErrorDocument, SuccessDocument, render};
 use crate::status;
@@ -1737,9 +1737,9 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         } else {
             error.code().as_str()
         });
-        event.actor = attribution.0.as_deref();
-        event.session = attribution.1.as_deref();
-        event.harness = attribution.2.as_deref();
+        event.actor = attribution.actor.as_deref();
+        event.session = attribution.session.as_deref();
+        event.harness = attribution.harness.as_deref();
         telemetry::record(&event);
         return exit_code;
     }
@@ -1749,7 +1749,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             let mut event =
                 TelemetryEvent::new(TelemetryKind::Command, telemetry::elapsed_ms(started));
             event.command = Some(command_id);
-            event.ok = recorded_exit == 0;
+            event.ok = recorded_exit == 0 || recorded_exit == GATE_EXIT_WORK_REMAINS;
             event.exit_code = recorded_exit;
             if recorded_exit != 0 && recorded_exit != GATE_EXIT_WORK_REMAINS {
                 // A non-zero `Ok` that is not the gate refusing a stop is the
@@ -1757,9 +1757,9 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 // failure is always `internal`.
                 event.error_code = Some(ErrorCode::Internal.as_str());
             }
-            event.actor = attribution.0.as_deref();
-            event.session = attribution.1.as_deref();
-            event.harness = attribution.2.as_deref();
+            event.actor = attribution.actor.as_deref();
+            event.session = attribution.session.as_deref();
+            event.harness = attribution.harness.as_deref();
             telemetry::record(&event);
             ExitCode::from(recorded_exit)
         }
@@ -1777,24 +1777,31 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 event.error_code = Some(error.code().as_str());
                 event.error_reason = error_reason(&error);
             }
-            event.actor = attribution.0.as_deref();
-            event.session = attribution.1.as_deref();
-            event.harness = attribution.2.as_deref();
+            event.actor = attribution.actor.as_deref();
+            event.session = attribution.session.as_deref();
+            event.harness = attribution.harness.as_deref();
             telemetry::record(&event);
             exit_code
         }
     }
 }
 
+struct CommandAttribution {
+    actor: Option<String>,
+    session: Option<String>,
+    harness: Option<String>,
+    require_write_attribution: bool,
+}
+
 /// Refuse writes without complete, nonblank attribution before opening storage.
-fn missing_attribution(
-    attribution: &(Option<String>, Option<String>, Option<String>),
-) -> Option<OlorError> {
-    attribution.0.as_ref()?;
+fn missing_attribution(attribution: &CommandAttribution) -> Option<OlorError> {
+    if !attribution.require_write_attribution {
+        return None;
+    }
     [
-        ("actor", "--actor", "OLOR_ACTOR", &attribution.0),
-        ("session", "--session", "OLOR_SESSION", &attribution.1),
-        ("harness", "--harness", "OLOR_HARNESS", &attribution.2),
+        ("actor", "--actor", "OLOR_ACTOR", &attribution.actor),
+        ("session", "--session", "OLOR_SESSION", &attribution.session),
+        ("harness", "--harness", "OLOR_HARNESS", &attribution.harness),
     ]
     .into_iter()
     .find_map(|(field, flag, variable, value)| {
@@ -1814,13 +1821,19 @@ fn missing_attribution(
 
 /// Owned copy of [`command_attribution`], so the parsed command can be moved
 /// into [`dispatch`] while telemetry still records who acted.
-fn owned_attribution(command: &Command) -> (Option<String>, Option<String>, Option<String>) {
-    let (actor, session, harness) = command_attribution(command);
-    (
-        actor.map(str::to_owned),
-        session.map(str::to_owned),
-        harness.map(str::to_owned),
-    )
+fn owned_attribution(command: &Command) -> CommandAttribution {
+    let (actor, session, harness, require_write_attribution) = command_attribution(command);
+    let actor = if require_write_attribution {
+        actor.map(str::to_owned)
+    } else {
+        actor.and_then(|value| validate_actor(value).ok())
+    };
+    CommandAttribution {
+        actor,
+        session: session.map(str::to_owned),
+        harness: harness.map(str::to_owned),
+        require_write_attribution,
+    }
 }
 
 /// Exit status of a command that already emitted its success document.
@@ -1838,28 +1851,33 @@ fn error_reason(error: &OlorError) -> Option<&str> {
         .and_then(serde_json::Value::as_str)
 }
 
-/// Advisory `(actor, session, harness)` of a parsed command.
+/// Advisory `(actor, session, harness)` and whether write attribution is required.
 ///
-/// Read verbs carry none; every write verb carries the required attribution
+/// Read verbs carry none; `gate` carries optional `--actor` without requiring
+/// `--session`/`--harness`; every write verb carries the required attribution
 /// trio, resolved by clap from explicit flags or the corresponding environment.
-fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option<&str>) {
+fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option<&str>, bool) {
     match command {
-        Command::Status { .. } | Command::Gate { .. } | Command::Migrate { .. } => {
-            (None, None, None)
-        }
+        Command::Status { .. } | Command::Migrate { .. } => (None, None, None, false),
+        Command::Gate { actor, .. } => (actor.as_deref(), None, None, false),
         Command::Repo { command } => match command {
             RepoCommand::Register {
                 actor,
                 session,
                 harness,
                 ..
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
             RepoCommand::List | RepoCommand::Show { .. } | RepoCommand::Inspect { .. } => {
-                (None, None, None)
+                (None, None, None, false)
             }
         },
         Command::Worktree { command } => match command {
-            WorktreeCommand::Inspect { .. } => (None, None, None),
+            WorktreeCommand::Inspect { .. } => (None, None, None, false),
             WorktreeCommand::Bind {
                 actor,
                 session,
@@ -1871,7 +1889,12 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 session,
                 harness,
                 ..
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
         },
         Command::Work { command } => match command {
             WorkCommand::Create {
@@ -1879,8 +1902,13 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 session,
                 harness,
                 ..
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
-            WorkCommand::List { .. } | WorkCommand::Show { .. } => (None, None, None),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
+            WorkCommand::List { .. } | WorkCommand::Show { .. } => (None, None, None, false),
         },
         Command::Task { command } => match command {
             TaskCommand::Create {
@@ -1918,7 +1946,12 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 session,
                 harness,
                 ..
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
             TaskCommand::Editors {
                 command:
                     TaskEditorsCommand::Set {
@@ -1936,11 +1969,16 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                         harness,
                         ..
                     },
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
-            TaskCommand::Show { .. } | TaskCommand::List { .. } => (None, None, None),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
+            TaskCommand::Show { .. } | TaskCommand::List { .. } => (None, None, None, false),
         },
         Command::Stage { command } => match command {
-            StageCommand::Show { .. } => (None, None, None),
+            StageCommand::Show { .. } => (None, None, None, false),
             StageCommand::Add {
                 actor,
                 session,
@@ -1967,7 +2005,12 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                         harness,
                         ..
                     },
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
             StageCommand::Depends {
                 command:
                     StageDependsCommand::Add {
@@ -1982,7 +2025,12 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                         harness,
                         ..
                     },
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
             StageCommand::Graph {
                 command:
                     StageGraphCommand::Apply {
@@ -2003,7 +2051,12 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 session,
                 harness,
                 ..
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
             StageCommand::Assign {
                 actor,
                 session,
@@ -2063,7 +2116,12 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 session,
                 harness,
                 ..
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
         },
         Command::Finding { command } => match command {
             FindingCommand::Add {
@@ -2077,8 +2135,13 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 session,
                 harness,
                 ..
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
-            FindingCommand::List { .. } | FindingCommand::Show { .. } => (None, None, None),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
+            FindingCommand::List { .. } | FindingCommand::Show { .. } => (None, None, None, false),
         },
         Command::Evidence { command } => match command {
             EvidenceCommand::Add {
@@ -2086,8 +2149,13 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 session,
                 harness,
                 ..
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
-            EvidenceCommand::List { .. } => (None, None, None),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
+            EvidenceCommand::List { .. } => (None, None, None, false),
         },
         Command::Ref { command } => match command {
             RefCommand::Add {
@@ -2095,8 +2163,13 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 session,
                 harness,
                 ..
-            } => (Some(actor.as_str()), session.as_deref(), harness.as_deref()),
-            RefCommand::List { .. } => (None, None, None),
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
+            RefCommand::List { .. } => (None, None, None, false),
         },
     }
 }
@@ -2206,6 +2279,7 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
             explain,
             actor,
         } => {
+            let actor = actor.map(|value| validate_actor(&value)).transpose()?;
             let db_path = resolve_db_path(db_path.as_deref())?;
             let target = resolve_path(path)?;
             let decision = status::gate(&db_path, &target, explain, actor.as_deref())?;
@@ -2618,6 +2692,12 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
                         "--snooze-ms and --until are mutually exclusive",
                     ));
                 }
+                if snooze_ms.is_none() && until_ms.is_none() {
+                    return Err(
+                        OlorError::usage("task defer requires --until or --snooze-ms")
+                            .with_detail("field", json!("until")),
+                    );
+                }
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let mut database = Database::open_read_write(&db_path)?;
                 let outcome = database.defer_task(&DeferTaskRequest {
@@ -2786,6 +2866,12 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
                     return Err(OlorError::usage(
                         "--snooze-ms and --until are mutually exclusive",
                     ));
+                }
+                if snooze_ms.is_none() && until_ms.is_none() {
+                    return Err(
+                        OlorError::usage("stage defer requires --until or --snooze-ms")
+                            .with_detail("field", json!("until")),
+                    );
                 }
                 let idempotency_key = parse_idempotency_key(&idempotency_key)?;
                 let actor = ActorMetadata::parse(actor, session, harness)?;
@@ -3334,38 +3420,59 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
                 let (stage_id, claim_id, generation) =
                     parse_claim_fence(&stage, &claim_id, generation)?;
                 let outcome = outcome.kind();
-                if outcome == SubmitOutcomeKind::Blocked && blocker_class.is_none() {
-                    return Err(
-                        OlorError::usage("blocked submissions require --blocker-class")
-                            .with_detail("field", json!("blocker_class")),
-                    );
+                if outcome != SubmitOutcomeKind::Blocked && blocker_class.is_some() {
+                    return Err(OlorError::usage(
+                        "--blocker-class is only valid for blocked submissions",
+                    )
+                    .with_detail("field", json!("blocker_class")));
                 }
-                match blocker_class {
-                    Some(BlockerClassArg::Deprioritized) => return Err(
-                        OlorError::usage("deprioritization must use stage defer")
-                            .with_detail("reason", json!("blocker_class_deprioritized"))
-                            .with_next_action("stage-defer", "olor stage defer <STAGE> --until <RFC3339> --expected-stage-version <N> --reason ...")),
-                    Some(BlockerClassArg::Failed) => return Err(
-                        OlorError::usage("failure must use --outcome failed")
-                            .with_detail("reason", json!("blocker_class_failed"))
-                            .with_next_action("stage-submit", "olor stage submit <STAGE> --outcome failed --reason ...")),
-                    _ => {}
+                if outcome != SubmitOutcomeKind::Blocked && unblock_action.is_some() {
+                    return Err(OlorError::usage(
+                        "--unblock-action is only valid for blocked submissions",
+                    )
+                    .with_detail("field", json!("unblock_action")));
                 }
-                if outcome == SubmitOutcomeKind::Blocked && unblock_action.is_none() {
-                    return Err(
-                        OlorError::usage("blocked submissions require --unblock-action")
-                            .with_detail("field", json!("unblock_action")),
-                    );
-                }
-                if let Some(action) = unblock_action.as_deref() {
-                    let action = validate_reason(action)?;
-                    if reason.as_deref() == Some(action.as_str())
-                        || outcome != SubmitOutcomeKind::Blocked
-                    {
-                        return Err(OlorError::usage("--unblock-action must differ from --reason and requires --outcome blocked")
-                            .with_detail("field", json!("unblock_action")));
+                let unblock_action = if outcome == SubmitOutcomeKind::Blocked {
+                    match blocker_class {
+                        Some(BlockerClassArg::Deprioritized) => {
+                            return Err(OlorError::usage("deprioritization must use stage defer")
+                                .with_detail("reason", json!("blocker_class_deprioritized"))
+                                .with_next_action(
+                                    "stage-defer",
+                                    "olor stage defer <STAGE> --until <RFC3339> --expected-stage-version <N> --reason ...",
+                                ));
+                        }
+                        Some(BlockerClassArg::Failed) => {
+                            return Err(OlorError::usage("failure must use --outcome failed")
+                                .with_detail("reason", json!("blocker_class_failed"))
+                                .with_next_action(
+                                    "stage-submit",
+                                    "olor stage submit <STAGE> --outcome failed --reason ...",
+                                ));
+                        }
+                        None => {
+                            return Err(OlorError::usage(
+                                "blocked submissions require --blocker-class",
+                            )
+                            .with_detail("field", json!("blocker_class")));
+                        }
+                        Some(BlockerClassArg::External) => {}
                     }
-                }
+                    let action = unblock_action.as_deref().ok_or_else(|| {
+                        OlorError::usage("blocked submissions require --unblock-action")
+                            .with_detail("field", json!("unblock_action"))
+                    })?;
+                    let action = validate_unblock_action(action)?;
+                    if reason.as_deref() == Some(action.as_str()) {
+                        return Err(
+                            OlorError::usage("--unblock-action must differ from --reason")
+                                .with_detail("field", json!("unblock_action")),
+                        );
+                    }
+                    Some(action)
+                } else {
+                    None
+                };
                 if no_evidence && outcome != SubmitOutcomeKind::Succeeded {
                     return Err(OlorError::usage(
                         "--no-evidence is only valid with --outcome succeeded",
@@ -3757,7 +3864,7 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
                 )?;
                 if reference.is_none() && inline_text.is_none() && artifact.is_none() {
                     return Err(OlorError::usage(
-                        "at least one of --ref TEXT or --inline TEXT is required",
+                        "at least one of --ref TEXT, --inline TEXT, or --artifact URI is required",
                     )
                     .with_detail("field", json!("evidence")));
                 }

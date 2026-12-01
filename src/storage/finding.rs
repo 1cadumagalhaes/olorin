@@ -512,9 +512,9 @@ impl Database {
             while let Some(row) = rows.next().map_err(|e| super::conn::sql_failure(&db.db_path, "read evidence listing", e))? { evidence.push(codec::evidence_record(row)?); }
             drop(rows);
             drop(stmt);
-            super::context::enrich_evidence(&db.conn, &db.db_path, &mut evidence)?;
             let has_more = evidence.len() > limit as usize;
             if has_more { evidence.pop(); }
+            super::context::enrich_evidence(&db.conn, &db.db_path, &mut evidence)?;
             let next_cursor = if has_more { evidence.last().map(|item| { let mut key = item.created_at_ms.unix_millis().to_be_bytes().to_vec(); key.extend_from_slice(&item.id.to_blob()); super::encode_page_cursor(b'e', &key) }) } else { None };
             Ok((evidence, next_cursor, has_more))
         })

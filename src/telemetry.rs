@@ -161,7 +161,17 @@ where
     let first = next_token()?;
     if !matches!(
         first.as_str(),
-        "status" | "repo" | "worktree" | "work" | "task" | "stage" | "finding" | "evidence" | "ref"
+        "status"
+            | "gate"
+            | "migrate"
+            | "repo"
+            | "worktree"
+            | "work"
+            | "task"
+            | "stage"
+            | "finding"
+            | "evidence"
+            | "ref"
     ) {
         return None;
     }
@@ -350,6 +360,18 @@ mod tests {
             Some(vec!["stage".to_owned()])
         );
         assert_eq!(argv_hint(Vec::<String>::new()), None);
+    }
+
+    #[test]
+    fn argv_hint_recognizes_gate_and_migrate() {
+        assert_eq!(
+            argv_hint(["gate", "--bogus"]),
+            Some(vec!["gate".to_owned()])
+        );
+        assert_eq!(
+            argv_hint(["migrate", "--bogus"]),
+            Some(vec!["migrate".to_owned()])
+        );
     }
 
     #[test]

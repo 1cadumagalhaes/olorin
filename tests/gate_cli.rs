@@ -589,3 +589,282 @@ fn gate_exit_code_is_ten_when_work_remains() {
     assert_eq!(value["ok"], json!(true));
     assert!(value["error"].is_null());
 }
+
+#[test]
+fn gate_scans_past_status_page_boundary_for_runnable_work() {
+    let sandbox = Sandbox::new("page-boundary");
+    let repo = sandbox.repo("repo");
+    let mut db = sandbox.open();
+    let repository = register(&mut db, &repo, "register");
+    let work = make_work(&mut db, repository, "work");
+
+    for index in 0..55 {
+        make_task(
+            &mut db,
+            work,
+            &format!("earlier task {index}"),
+            &format!("task-{index}"),
+        );
+    }
+    // Ensure the 56th open task sorts past the 50-task `status` page boundary.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let tail_task = make_task(&mut db, work, "tail task", "task-55");
+    let tail_stage = add_stage(
+        &mut db,
+        &tail_task,
+        "past page boundary",
+        true,
+        Version::INITIAL,
+        "stage-55",
+    )
+    .stage
+    .expect("tail stage");
+    drop(db);
+
+    let status = sandbox.status(&repo);
+    let summary = &status["result"]["workflow"]["summary"];
+    assert_eq!(summary["active_tasks_total"], json!(56));
+    assert_eq!(summary["active_tasks_has_more"], json!(true));
+    let page = summary["active_tasks"].as_array().expect("active_tasks");
+    assert_eq!(page.len(), 50);
+    assert!(
+        page.iter()
+            .all(|item| item["task_id"] != json!(tail_task.id)),
+        "tail task should sit past the 50-task status page"
+    );
+
+    let (code, value) = sandbox.run(&repo, &[]);
+    assert_eq!(code, 10, "{value}");
+    assert_eq!(gate(&value)["can_stop"], json!(false));
+    let runnable = gate(&value)["runnable"].as_array().expect("runnable");
+    assert_eq!(runnable.len(), 1, "{value}");
+    assert_eq!(runnable[0]["stage_id"], json!(tail_stage.id));
+    assert_eq!(runnable[0]["task_id"], json!(tail_task.id));
+}
+
+#[test]
+fn gate_holds_for_legacy_v5_unclassified_externally_blocked_attempt() {
+    let sandbox = Sandbox::new("legacy-blocked");
+    let repo = sandbox.repo("repo");
+    let mut db = sandbox.open();
+    let repository = register(&mut db, &repo, "register");
+    let work = make_work(&mut db, repository, "work");
+    let task = make_task(&mut db, work, "legacy blocked task", "task");
+    let stage = add_stage(
+        &mut db,
+        &task,
+        "unclassified block",
+        true,
+        Version::INITIAL,
+        "stage",
+    )
+    .stage
+    .expect("stage");
+    let claim = claim_request(&mut db, stage.id, None, "worker");
+    submit(
+        &mut db,
+        stage.id,
+        &claim,
+        "worker",
+        SubmitOutcomeKind::Blocked,
+        Some(BlockerClass::External),
+        Some("publish artifact"),
+    );
+    drop(db);
+
+    let conn = rusqlite::Connection::open(sandbox.db_path()).expect("open sqlite");
+    conn.execute("DELETE FROM attempt_blockers", [])
+        .expect("remove v6 blocker row to simulate legacy v5 attempt");
+    drop(conn);
+
+    let (code, value) = sandbox.run(&repo, &[]);
+    assert_eq!(code, 10, "{value}");
+    assert_eq!(gate(&value)["can_stop"], json!(false));
+    assert_eq!(gate(&value)["runnable"], json!([]));
+    let blocked = gate(&value)["blocked"].as_array().expect("blocked");
+    assert_eq!(blocked.len(), 1, "{value}");
+    assert_eq!(blocked[0]["stage_id"], json!(stage.id));
+    assert_eq!(blocked[0]["state"], json!("externally_blocked"));
+}
+
+#[test]
+fn gate_holds_for_indefinite_task_deferral_even_with_dated_stage_deferral() {
+    let sandbox = Sandbox::new("indefinite-task-deferral");
+    let repo = sandbox.repo("repo");
+    let mut db = sandbox.open();
+    let repository = register(&mut db, &repo, "register");
+    let work = make_work(&mut db, repository, "work");
+    let task = make_task(&mut db, work, "indefinitely deferred task", "task");
+    let stage = add_stage(
+        &mut db,
+        &task,
+        "deferred stage",
+        true,
+        Version::INITIAL,
+        "stage",
+    )
+    .stage
+    .expect("stage");
+    drop(db);
+
+    let now = Timestamp::now().expect("now").unix_millis();
+    let conn = rusqlite::Connection::open(sandbox.db_path()).expect("open sqlite");
+    conn.execute(
+        "INSERT INTO task_deferrals (task_id, reason, until_ms, deferred_at_ms, deferred_by_actor) \
+         VALUES (?1, 'indefinite deferral', NULL, ?2, 'planner')",
+        rusqlite::params![task.id.to_blob().to_vec(), now],
+    )
+    .expect("seed indefinite task deferral");
+    drop(conn);
+
+    let (code, value) = sandbox.run(&repo, &[]);
+    assert_eq!(code, 10, "{value}");
+    assert_eq!(gate(&value)["can_stop"], json!(false));
+    assert_eq!(gate(&value)["runnable"], json!([]));
+    let blocked = gate(&value)["blocked"].as_array().expect("blocked");
+    assert_eq!(blocked.len(), 1, "{value}");
+    assert_eq!(blocked[0]["stage_id"], json!(stage.id));
+    assert_eq!(blocked[0]["state"], json!("deferred"));
+
+    let mut db = sandbox.open();
+    db.defer_stage(&DeferStageRequest {
+        idempotency_key: key("defer-stage-with-future-deadline"),
+        actor: actor("planner"),
+        stage_id: stage.id,
+        reason: "stage deadline added on top of indefinite task deferral".to_owned(),
+        until_ms: Some(Timestamp::from_unix_millis(now + 3_600_000)),
+        snooze_ms: None,
+        expected_stage_version: stage.version,
+        claim_id: None,
+        generation: None,
+    })
+    .expect("defer stage");
+    drop(db);
+
+    let (code, value) = sandbox.run(&repo, &[]);
+    assert_eq!(code, 10, "{value}");
+    assert_eq!(gate(&value)["can_stop"], json!(false));
+    assert_eq!(gate(&value)["runnable"], json!([]));
+    let blocked = gate(&value)["blocked"].as_array().expect("blocked");
+    assert_eq!(blocked.len(), 1, "{value}");
+    assert_eq!(blocked[0]["stage_id"], json!(stage.id));
+    assert_eq!(blocked[0]["state"], json!("deferred"));
+}
+
+#[test]
+fn gate_in_non_git_directory_allows_a_stop() {
+    let sandbox = Sandbox::new("non-git");
+    let plain_dir = sandbox.0.join("plain");
+    fs::create_dir_all(&plain_dir).expect("create non-git directory");
+
+    let (code, value) = sandbox.run(&plain_dir, &[]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(gate(&value)["can_stop"], json!(true));
+    assert_eq!(gate(&value)["runnable"], json!([]));
+    assert_eq!(gate(&value)["blocked"], json!([]));
+    assert!(!sandbox.db_path().exists());
+}
+
+#[test]
+fn gate_refuses_an_older_v5_database_without_migrating() {
+    let sandbox = Sandbox::new("older-v5");
+    let repo = sandbox.repo("repo");
+    let mut db = sandbox.open();
+    register(&mut db, &repo, "register");
+    drop(db);
+
+    let conn = rusqlite::Connection::open(sandbox.db_path()).expect("open sqlite");
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF; \
+         DROP TABLE attempt_blockers; \
+         DROP TABLE attempt_evidence_waivers; \
+         DROP TABLE evidence_artifacts; \
+         PRAGMA user_version = 5;",
+    )
+    .expect("downgrade fixture to v5");
+    drop(conn);
+
+    let (code, value) = sandbox.run(&repo, &[]);
+    assert_eq!(code, 6, "{value}");
+    assert_eq!(value["ok"], json!(false));
+    assert_eq!(value["error"]["code"], json!("migration_required"));
+
+    let version: i64 = rusqlite::Connection::open(sandbox.db_path())
+        .expect("reopen sqlite")
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, 5, "gate must never migrate an older database");
+}
+
+#[test]
+fn gate_rejects_blank_actor_without_creating_state() {
+    let sandbox = Sandbox::new("blank-actor");
+    let repo = sandbox.repo("repo");
+    let db_path = sandbox.db_path();
+    assert!(!db_path.exists());
+
+    let (code, value) = sandbox.run(&repo, &["--actor", ""]);
+    assert_eq!(code, 2, "{value}");
+    assert_eq!(value["ok"], json!(false));
+    assert_eq!(value["error"]["code"], json!("usage"));
+    assert!(!db_path.exists(), "blank actor must not create state");
+    assert!(
+        !db_path.parent().expect("db parent").exists(),
+        "blank actor must not create state directory"
+    );
+}
+
+#[test]
+fn gate_includes_explicit_null_explanation_when_explain_is_omitted() {
+    let sandbox = Sandbox::new("null-explanation");
+    let repo = sandbox.repo("repo");
+    drop(seed_classed_state(&sandbox, &repo));
+
+    let (code, value) = sandbox.run(&repo, &[]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(
+        gate(&value)
+            .as_object()
+            .expect("gate object")
+            .get("explanation"),
+        Some(&Value::Null),
+        "explanation key must be serialized as explicit null when --explain is omitted: {value}"
+    );
+}
+
+#[test]
+fn gate_holds_for_optional_eligible_stage_with_zero_required_count() {
+    let sandbox = Sandbox::new("optional-eligible");
+    let repo = sandbox.repo("repo");
+    let mut db = sandbox.open();
+    let repository = register(&mut db, &repo, "register");
+    let work = make_work(&mut db, repository, "work");
+    let task = make_task(&mut db, work, "optional work", "task");
+    let stage = add_stage(
+        &mut db,
+        &task,
+        "optional check",
+        false,
+        Version::INITIAL,
+        "stage",
+    )
+    .stage
+    .expect("stage");
+    drop(db);
+
+    let (code, value) = sandbox.run(&repo, &[]);
+    assert_eq!(code, 10, "{value}");
+    assert_eq!(gate(&value)["can_stop"], json!(false));
+    let runnable = gate(&value)["runnable"].as_array().expect("runnable");
+    assert_eq!(runnable.len(), 1, "{value}");
+    assert_eq!(runnable[0]["stage_id"], json!(stage.id));
+    assert_eq!(runnable[0]["required"], json!(false));
+    assert_eq!(runnable[0]["state"], json!("eligible"));
+    assert!(
+        gate(&value)["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("1 runnable stage (0 required)"),
+        "{value}"
+    );
+}

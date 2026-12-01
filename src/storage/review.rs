@@ -120,8 +120,12 @@ const SQL_INSERT_TASK_CLOSURE: &str = "INSERT INTO task_closures \
 // Canonical request bytes (§6.3 replay comparison)
 // ---------------------------------------------------------------------------
 
-/// Canonical `stage submit` bytes: fixed field order, no field skipped, ids as
-/// their canonical strings, and the already-validated reason.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Canonical `stage submit` bytes: fixed field order, pre-v6 fields first and
+/// v6 optional/default-false fields skipped when absent so pre-v6 receipts replay.
 #[derive(Serialize)]
 struct CanonicalSubmitAttemptRequest<'a> {
     operation: &'a str,
@@ -131,10 +135,13 @@ struct CanonicalSubmitAttemptRequest<'a> {
     generation: i64,
     outcome: &'a str,
     reason: Option<&'a str>,
-    blocker_class: Option<&'a str>,
-    unblock_action: Option<&'a str>,
     self_accept: bool,
     complete_task: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocker_class: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unblock_action: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_false")]
     no_evidence: bool,
 }
 
@@ -151,12 +158,12 @@ fn canonical_submit_bytes(
         generation: request.generation.get(),
         outcome: request.outcome.as_str(),
         reason,
+        self_accept: request.self_accept,
+        complete_task: request.complete_task,
         blocker_class: request
             .blocker_class
             .map(crate::models::BlockerClass::as_str),
         unblock_action: request.unblock_action.as_deref(),
-        self_accept: request.self_accept,
-        complete_task: request.complete_task,
         no_evidence: request.no_evidence,
     };
     serde_json::to_vec(&canonical).map_err(|error| {
@@ -289,10 +296,11 @@ impl Database {
                     )
                     .with_detail("field", json!("blocker_class")));
                 }
-                let action = validate_reason(unblock_action.ok_or_else(|| {
-                    OlorError::usage("unblock action is required for blocked submissions")
-                        .with_detail("field", json!("unblock_action"))
-                })?)?;
+                let action =
+                    crate::models::validate_unblock_action(unblock_action.ok_or_else(|| {
+                        OlorError::usage("unblock action is required for blocked submissions")
+                            .with_detail("field", json!("unblock_action"))
+                    })?)?;
                 if Some(action.as_str()) == reason.as_deref() {
                     return Err(OlorError::usage("unblock action must differ from reason")
                         .with_detail("field", json!("unblock_action")));
@@ -481,13 +489,12 @@ impl Database {
                 let eligible_stage_ids =
                     eligible_stage_ids(conn, db_path, task.id, &task_status, now)?;
                 let attempt_id = claim.attempt_id;
-                let mut attempt = execution::load_attempt_by_id(conn, db_path, attempt_id)?
+                let attempt = execution::load_attempt_by_id(conn, db_path, attempt_id)?
                     .ok_or_else(|| {
                         OlorError::internal(
                             "the submitted attempt disappeared inside its transaction",
                         )
                     })?;
-                attempt.evidence_waived = waiver_reason.is_some();
                 // The claim the caller fenced is reported as it now stands: ended
                 // by this submission, at this transaction's instant.
                 let ended_claim = ClaimRecord {

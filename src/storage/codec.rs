@@ -18,10 +18,11 @@ use crate::ids::{
 };
 use crate::models::{
     ActorMetadata, AttemptInterruptionReason, AttemptLifecycle, AttemptRecord, AttemptSubmission,
-    ClaimEndReason, ClaimRecord, DeferralRecord, EvidenceRecord, EvidenceTarget, ExternalRefRecord,
-    ExternalRefTarget, FindingDisposition, FindingOrigin, FindingRecord, GitLocation,
-    PhysicalGitContext, RepositoryRecord, ReviewState, StageDefinitionSnapshot, StageDependency,
-    StageRecord, TaskRecord, TaskStatus, WorkItemRecord, WorktreeBindingRecord, WorktreeRecord,
+    BlockerClass, BlockerRecord, ClaimEndReason, ClaimRecord, DeferralRecord, EvidenceArtifact,
+    EvidenceRecord, EvidenceTarget, ExternalRefRecord, ExternalRefTarget, FindingDisposition,
+    FindingOrigin, FindingRecord, GitLocation, PhysicalGitContext, RepositoryRecord, ReviewState,
+    StageDefinitionSnapshot, StageDependency, StageRecord, TaskRecord, TaskStatus, WorkItemRecord,
+    WorktreeBindingRecord, WorktreeRecord,
 };
 use crate::time::{LeaseDuration, Timestamp};
 use crate::version::{Generation, Version};
@@ -1455,6 +1456,75 @@ pub(crate) fn worktree_binding_record(row: &Row<'_>) -> Result<WorktreeBindingRe
             "bound_by_harness",
         )?,
     })
+}
+
+/// Decode one `attempt_blockers` row.
+pub(crate) fn attempt_blocker_row(row: &Row<'_>) -> Result<(AttemptId, BlockerRecord), OlorError> {
+    const TABLE: &str = "attempt_blockers";
+
+    let id = attempt_id(row, TABLE, "attempt_id")?;
+    let class_text = required_text(row, TABLE, "class")?;
+    let class = match class_text.as_str() {
+        "external" => BlockerClass::External,
+        other => {
+            return Err(invalid(
+                TABLE,
+                "class",
+                "unknown_blocker_class",
+                format!("stored {TABLE}.class is not a known blocker class: `{other}`"),
+            ));
+        }
+    };
+    let unblock_action = required_text(row, TABLE, "unblock_action")?;
+    let recorded_at_ms = timestamp(row, TABLE, "recorded_at_ms")?;
+    let recorded_by = actor(
+        row,
+        TABLE,
+        "recorded_by_actor",
+        "recorded_by_session",
+        "recorded_by_harness",
+    )?;
+    Ok((
+        id,
+        BlockerRecord {
+            class,
+            unblock_action,
+            recorded_at_ms,
+            recorded_by,
+        },
+    ))
+}
+
+/// Decode one `evidence_artifacts` row.
+pub(crate) fn evidence_artifact_row(
+    row: &Row<'_>,
+) -> Result<(EvidenceId, EvidenceArtifact), OlorError> {
+    const TABLE: &str = "evidence_artifacts";
+
+    let id = evidence_id(row, TABLE, "evidence_id")?;
+    let uri = required_text(row, TABLE, "uri")?;
+    let sha256 = required_text(row, TABLE, "sha256")?;
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid(
+            TABLE,
+            "sha256",
+            "invalid_sha256",
+            format!("stored {TABLE}.sha256 is not a 64-character lowercase hex digest"),
+        ));
+    }
+    let media_type = optional_non_empty_text(row, TABLE, "media_type")?;
+    Ok((
+        id,
+        EvidenceArtifact {
+            uri,
+            sha256,
+            media_type,
+        },
+    ))
 }
 
 #[cfg(test)]

@@ -1431,7 +1431,7 @@ fn load_task_summary_data_chunk(
     )? {
         attempts.push(attempt);
     }
-    super::execution::inject_attempt_blockers(conn, db_path, &mut attempts)?;
+    super::execution::enrich_attempts(conn, db_path, &mut attempts)?;
     for attempt in attempts {
         data.attempts
             .entry(attempt.task_id)

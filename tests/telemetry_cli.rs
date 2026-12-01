@@ -557,6 +557,8 @@ fn v02_commands_and_stage_add_record_telemetry_attribution() {
         &task_id,
         "--reason",
         "later",
+        "--snooze-ms",
+        "100000",
         "--expected-version",
         "1",
         "--idempotency-key",
@@ -1005,4 +1007,126 @@ fn concurrent_processes_append_independent_valid_lines() {
         assert_eq!(event["command"], json!("status"));
         assert_eq!(event["ok"], json!(true));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Gate telemetry & attribution
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gate_records_telemetry_without_session_or_harness_and_marks_exit_10_ok() {
+    let sandbox = Sandbox::new("gate");
+    let repository = sandbox.git_repo("repository");
+    let log = sandbox.events_file();
+
+    let allow = sandbox.run_env(
+        &["gate", "--path", text(&repository)],
+        &[
+            ("OLOR_ACTOR", None),
+            ("OLOR_SESSION", None),
+            ("OLOR_HARNESS", None),
+            ("OLOR_TELEMETRY_LOG", Some(text(&log))),
+        ],
+    );
+    assert_eq!(allow.exit, 0, "{}", allow.stdout);
+    assert!(allow.stderr.is_empty(), "{}", allow.stderr);
+
+    let registered = sandbox.run_logged(&[
+        "repo",
+        "register",
+        "--idempotency-key",
+        "gate-register",
+        "--actor",
+        "owner",
+        "--path",
+        text(&repository),
+    ]);
+    assert_eq!(registered.exit, 0, "{}", registered.stdout);
+    let repository_id = registered.json()["result"]["repository"]["id"]
+        .as_str()
+        .expect("repository id")
+        .to_owned();
+
+    let work = sandbox.run_logged(&[
+        "work",
+        "create",
+        "--idempotency-key",
+        "gate-work",
+        "--actor",
+        "owner",
+        "--title",
+        "Gate telemetry",
+        "--repository",
+        &repository_id,
+    ]);
+    assert_eq!(work.exit, 0, "{}", work.stdout);
+    let work_id = work.json()["result"]["work_item"]["id"]
+        .as_str()
+        .expect("work id")
+        .to_owned();
+
+    let task = sandbox.run_logged(&[
+        "task",
+        "create",
+        "--idempotency-key",
+        "gate-task",
+        "--actor",
+        "owner",
+        "--work",
+        &work_id,
+        "--title",
+        "Runnable gate task",
+        "--simple",
+    ]);
+    assert_eq!(task.exit, 0, "{}", task.stdout);
+
+    let hold = sandbox.run_env(
+        &["gate", "--path", text(&repository), "--actor", "pi-adapter"],
+        &[
+            ("OLOR_ACTOR", None),
+            ("OLOR_SESSION", None),
+            ("OLOR_HARNESS", None),
+            ("OLOR_TELEMETRY_LOG", Some(text(&log))),
+        ],
+    );
+    assert_eq!(hold.exit, 10, "{}", hold.stdout);
+    assert!(hold.stderr.is_empty(), "{}", hold.stderr);
+    assert_eq!(hold.json()["ok"], json!(true));
+
+    let events = read_events(&log);
+    let allow_event = &events[0];
+    assert_eq!(allow_event["kind"], json!("command"));
+    assert_eq!(allow_event["command"], json!("gate"));
+    assert_eq!(allow_event["ok"], json!(true));
+    assert_eq!(allow_event["exit_code"], json!(0));
+    assert_eq!(allow_event["error_code"], Value::Null);
+    assert_eq!(allow_event["actor"], Value::Null);
+
+    let hold_event = events.last().expect("gate exit-10 event");
+    assert_eq!(hold_event["kind"], json!("command"));
+    assert_eq!(hold_event["command"], json!("gate"));
+    assert_eq!(hold_event["ok"], json!(true));
+    assert_eq!(hold_event["exit_code"], json!(10));
+    assert_eq!(hold_event["error_code"], Value::Null);
+    assert_eq!(hold_event["actor"], json!("pi-adapter"));
+    assert_eq!(hold_event["session"], Value::Null);
+    assert_eq!(hold_event["harness"], Value::Null);
+}
+
+#[test]
+fn gate_parse_error_records_argv_hint() {
+    let sandbox = Sandbox::new("gate-parse-error");
+    let invalid = sandbox.run_logged(&["gate", "--bogus"]);
+    assert_eq!(invalid.exit, 2, "{}", invalid.stdout);
+    assert!(invalid.stderr.is_empty(), "{}", invalid.stderr);
+
+    let events = read_events(&sandbox.events_file());
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event["kind"], json!("parse_error"));
+    assert_eq!(event["command"], Value::Null);
+    assert_eq!(event["argv_hint"], json!(["gate"]));
+    assert_eq!(event["ok"], json!(false));
+    assert_eq!(event["exit_code"], json!(2));
+    assert_eq!(event["error_code"], json!("usage"));
 }

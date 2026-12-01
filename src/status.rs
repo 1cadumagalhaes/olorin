@@ -320,7 +320,7 @@ fn gate_explanation(
     out.push('\n');
     out.push_str("reason: ");
     out.push_str(reason);
-    for (label, stages) in [("runnable", runnable), ("not runnable", blocked)] {
+    for (label, stages) in [("runnable", runnable), ("blocked", blocked)] {
         for stage in stages {
             out.push_str(&format!(
                 "\n- {label}: {} [{}] {} ({})",
