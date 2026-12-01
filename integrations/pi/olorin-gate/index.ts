@@ -25,7 +25,10 @@ const MAX_CONTINUATIONS = 2;
  * operator exporting anything; `OLOR_ACTOR` overrides it for a session that
  * writes under its own name.
  */
-const GATE_ACTOR = process.env.OLOR_ACTOR ?? "pi-adapter";
+export function resolveGateActor(env: Record<string, string | undefined> = process.env): string {
+  const raw = env.OLOR_ACTOR?.trim();
+  return raw && raw.length > 0 ? raw : "pi-adapter";
+}
 
 export type GateStage = {
   stage_id: string;
@@ -74,7 +77,10 @@ export function decide(run: GateRun): Gate | null {
   if (typeof gate !== "object" || gate === null) return null;
   const decision = gate as Gate;
   if (decision.can_stop !== false) return null;
-  if (!Array.isArray(decision.runnable) || decision.runnable.length === 0) {
+  if (!Array.isArray(decision.runnable) || !Array.isArray(decision.blocked)) {
+    return null;
+  }
+  if (decision.runnable.length === 0 && decision.blocked.length === 0) {
     return null;
   }
   return decision;
@@ -82,6 +88,7 @@ export function decide(run: GateRun): Gate | null {
 
 function humanAge(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return "an unknown time";
+  if (ms <= 0) return "0s";
   const minutes = Math.floor(ms / 60_000);
   if (minutes < 1) return `${Math.max(1, Math.floor(ms / 1000))}s`;
   if (minutes < 60) return `${minutes}m`;
@@ -90,21 +97,44 @@ function humanAge(ms: number | null): string {
   return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
-/** The model-facing message: one line per runnable stage, then the exits. */
-export function summarize(gate: Gate): string {
+function formatStageLine(stage: GateStage, tag?: string): string {
+  const facts = [stage.state];
+  if (tag) facts.push(tag);
+  facts.push(stage.required ? "required" : "optional");
+  if (stage.assignee) facts.push(`assignee ${stage.assignee}`);
+  if (stage.holder) {
+    facts.push(`held by ${stage.holder} for ${humanAge(stage.claim_age_ms)}`);
+  }
+  return `- ${stage.stage_id} "${stage.title}" (${facts.join(", ")})`;
+}
+
+/** The model-facing message: one line per holding stage, then the exits. */
+export function summarize(gate: Gate, actor: string = resolveGateActor()): string {
   const lines = [`olor gate: this turn may not stop yet (${gate.reason}).`];
+  let stageLines = 0;
   for (const stage of gate.runnable) {
-    const facts = [stage.state, stage.required ? "required" : "optional"];
-    if (stage.assignee) facts.push(`assignee ${stage.assignee}`);
-    if (stage.holder) {
-      facts.push(`held by ${stage.holder} for ${humanAge(stage.claim_age_ms)}`);
+    lines.push(formatStageLine(stage));
+    stageLines += 1;
+  }
+  for (const stage of gate.blocked) {
+    if (stage.state === "claimed" && stage.holder === actor) {
+      lines.push(formatStageLine(stage, "your live claim"));
+      stageLines += 1;
     }
-    lines.push(`- ${stage.stage_id} "${stage.title}" (${facts.join(", ")})`);
+  }
+  const hasUnsettledReason =
+    typeof gate.reason === "string" && gate.reason.includes("no deadline or unblock action");
+  if (hasUnsettledReason || stageLines === 0) {
+    for (const stage of gate.blocked) {
+      if (stage.state === "deferred" || stage.state === "externally_blocked") {
+        lines.push(formatStageLine(stage, "unsettled"));
+        stageLines += 1;
+      }
+    }
   }
   lines.push(
-    "Work one of these now, or make stopping legal: `stage defer --until`, " +
-      "`stage submit --outcome blocked --blocker-class external --unblock-action \"<exact action>\"`, " +
-      "`stage accept`, or `stage release` a claim this session no longer holds.",
+    "Work one of these now, or make stopping legal: `stage renew`, `stage release`, or `stage submit` a live claim held by this session; " +
+      "`stage defer --until`, `stage submit --outcome blocked --blocker-class external --unblock-action \"<exact action>\"`, or `stage accept`.",
   );
   return lines.join("\n");
 }
@@ -118,8 +148,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_before_settle", async (event, ctx) => {
     try {
-      if (continuations >= MAX_CONTINUATIONS) return;
-      const args = ["gate", "--path", ctx.cwd, "--actor", GATE_ACTOR];
+      const actor = resolveGateActor();
+      const args = ["gate", "--path", ctx.cwd, "--actor", actor];
       const run = await pi.exec(GATE_BINARY, args, {
         cwd: ctx.cwd,
         timeout: GATE_TIMEOUT_MS,
@@ -127,19 +157,20 @@ export default function (pi: ExtensionAPI) {
       const gate = decide({ code: run.code, stdout: run.stdout, killed: run.killed });
       if (!gate) return;
 
-      continuations += 1;
-      return {
-        entries: [
-          ...event.entries,
-          {
-            type: "custom_message" as const,
-            customType: "olorin-gate",
-            content: summarize(gate),
-            display: false,
-          },
-        ],
-        continue: true,
+      const message = {
+        type: "custom_message" as const,
+        customType: "olorin-gate",
+        content: summarize(gate, actor),
+        display: false,
       };
+      const entries = [...event.entries, message];
+
+      if (continuations >= MAX_CONTINUATIONS) {
+        return { entries, continue: false };
+      }
+
+      continuations += 1;
+      return { entries, continue: true };
     } catch {
       // Fail open: the gate is an attachment, never a blocker.
       return;

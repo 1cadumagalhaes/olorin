@@ -12,7 +12,7 @@ const MAX_PAGE_TRANSFER = 61440;
 // the fixed weight: script, stylesheet, image, font. That is what this caps.
 // The per-page transfer ceiling above still bounds the text itself.
 const MAX_PAYLOAD_WEIGHT = 40960;
-const PAYLOAD_EXTENSIONS = ['.js', '.mjs', '.css', '.svg', '.woff', '.woff2', '.png', '.jpg', '.webp', '.avif'];
+const PAYLOAD_EXTENSIONS = ['.js', '.mjs', '.css', '.svg', '.woff', '.woff2', '.png', '.jpg', '.jpeg', '.webp', '.avif', '.ico', '.gif', '.ttf', '.otf', '.wasm'];
 
 const pages = [
   'index.html',
@@ -310,7 +310,7 @@ for (const page of pages) {
 // independent of how much text the site carries.
 let payloadBytes = 0;
 for (const file of allDistFiles) {
-  if (!PAYLOAD_EXTENSIONS.includes(path.extname(file))) continue;
+  if (!PAYLOAD_EXTENSIONS.includes(path.extname(file).toLowerCase())) continue;
   payloadBytes += (await stat(file)).size;
 }
 if (payloadBytes > MAX_PAYLOAD_WEIGHT) {

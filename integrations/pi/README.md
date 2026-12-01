@@ -1,9 +1,10 @@
 # Pi attachment: `olorin-gate`
 
 A Pi 1.7 extension that attaches the `olor gate` decision to the last point
-where Pi will listen: `agent_before_settle`. When the ledger says a runnable
-stage remains, the turn does not settle quietly — Pi asks the model once more,
-with the stages named.
+where Pi will listen: `agent_before_settle`. When the ledger says stopping is
+not allowed (a runnable stage, your live claim, or an unsettled
+blocked/deferred stage remains), the turn does not settle quietly — Pi asks
+the model to resolve or settle it, with those stages named.
 
 `olor` stays harness-agnostic; this file and the binary are the whole contract.
 
@@ -25,19 +26,25 @@ ln -s ../../integrations/pi/olorin-gate .pi/extensions/olorin-gate   # from repo
 ```
 
 Reload with `/reload`, or restart Pi. Requirements: `olor` on `PATH`, and the
-repository registered (`olor repo register --path .`) with state in the default
-location or a `--db-path` the extension can reach.
+repository registered (`olor repo register --path . ...`) with state in the
+default database under your OS state directory (e.g.
+`$XDG_STATE_HOME/olorin/olorin.sqlite3` on Linux/Unix).
 
 ## What it does
 
 On every `agent_before_settle`:
 
-1. runs `olor gate --path <ctx.cwd>` with a 1500 ms timeout;
+1. runs `olor gate --path <ctx.cwd> --actor <identity>` (`pi-adapter` by default) with a 1500 ms timeout;
 2. on exit **10** with `result.gate.can_stop: false`, appends a
    `custom_message` (`customType: "olorin-gate"`, not shown in the TUI) that
-   names each runnable stage — id, title, state, `required`, and the holder with
-   how long the claim has been open — plus the verbs that make stopping legal;
-3. sets `continue: true`, once.
+   names each holding stage — `runnable` stages, live `claimed` stages held by
+   your resolved actor (`your live claim`), and unsettled `deferred` or
+   `externally_blocked` stages lacking a deadline or unblock action — with id,
+   title, state, `required`, `assignee` (when set), holder, and claim age, plus
+   the verbs that make stopping legal;
+3. sets `continue: true` for up to **2** forced continuations per operator
+   instruction; on the 3rd settle attempt it still runs `olor gate` and
+   appends the `custom_message` summary, returning `continue: false`.
 
 At most **2** forced continuations per operator instruction. The counter resets
 on the next user input (`input` from `interactive` or `rpc`, never from an
@@ -68,8 +75,11 @@ make gate-check          # builds the binary, then runs the fixture
 # or: OLOR_BIN=/path/to/olor sh integrations/pi/selftest.sh
 ```
 
-It asserts exit 0 with no state and no state created, exit 10 with one eligible
-required stage, and exit 0 again once that stage is deferred with a deadline.
+It asserts all five CLI cases (exit 0 with no state and nothing created, exit 10
+on an eligible required stage, exit 0 once deferred with a deadline, exit 10 for
+`pi-adapter`'s own live claim, and exit 0 when held by another actor) plus
+direct verification of `decide()`, `summarize()`, `resolveGateActor()`, and the
+3rd-settle cap in `olorin-gate/index.ts`.
 
 ## Why the cap exists
 
@@ -94,3 +104,8 @@ distinguish two situations that look identical from the outside:
 For the first rule to fire, writes made in the same session have to carry the
 same name: when `OLOR_ACTOR` is unset, write with `--actor pi-adapter`. A live
 claim under any other actor is reported and never refuses.
+
+When running concurrent Pi sessions in the same repository, export a distinct
+`OLOR_ACTOR` value in each session so two sessions do not share the
+`pi-adapter` claim identity. Otherwise the gate treats another session's live
+claim as yours and refuses settlement for both sessions.

@@ -13,7 +13,9 @@
 #      the extension stays quiet;
 #   4. a live claim held by `pi-adapter` — the identity the extension passes —
 #      answers `can_stop: false`, because settling it is the session's own work,
-#      while the same claim held by another actor allows the stop.
+#      while the same claim held by another actor allows the stop;
+#   5. the TypeScript extension (`decide`, `summarize`, `resolveGateActor`, and
+#      the 3rd-settle continuation cap) is verified directly with `node`.
 #
 # Usage: sh integrations/pi/selftest.sh   (OLOR_BIN=/path/to/olor overrides)
 set -eu
@@ -34,6 +36,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 
 # One isolated state root and one throwaway repository; nothing else is touched.
+unset OLOR_ACTOR
 HOME="$work/home"
 XDG_STATE_HOME="$work/state"
 OLOR_TELEMETRY=0
@@ -109,4 +112,226 @@ CLAIM_STAGE=$(printf '%s' "$CLAIM_JSON" | first_id stage)
 expect "the adapter's own live claim refuses a stop" 10 false --actor pi-adapter
 expect "a live claim held elsewhere allows a stop" 0 true --actor someone-else
 
-echo "gate-selftest: ok (5/5)"
+# 5. Direct verification of the TypeScript extension (`decide`, `summarize`,
+#    `resolveGateActor`, and the 3rd-settle continuation cap).
+command -v node >/dev/null 2>&1 || fail "node is required to verify integrations/pi/olorin-gate/index.ts"
+ext="$root/integrations/pi/olorin-gate/index.ts"
+node_flag=""
+if ! node -e 'import("node:url").then(({ pathToFileURL }) => import(pathToFileURL(process.argv[1]).href)).catch(() => process.exit(1))' "$ext" >/dev/null 2>&1; then
+  if node --experimental-strip-types -e 'import("node:url").then(({ pathToFileURL }) => import(pathToFileURL(process.argv[1]).href)).catch(() => process.exit(1))' "$ext" >/dev/null 2>&1; then
+    node_flag="--experimental-strip-types"
+  else
+    fail "node cannot import $ext (Node >= 22.6 with TypeScript strip-types required)"
+  fi
+fi
+
+cat <<'EOF' > "$work/check-extension.mjs"
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+const extUrl = pathToFileURL(process.argv[2]).href;
+const mod = await import(extUrl);
+const { decide, summarize, resolveGateActor } = mod;
+const registerExtension = mod.default;
+
+const wrapGate = (gate) => JSON.stringify({ ok: true, command: "gate", result: { gate } });
+
+const runnableStage = {
+  stage_id: "stg_runnable",
+  task_id: "tsk_1",
+  title: "write the parser",
+  required: true,
+  state: "eligible",
+  assignee: null,
+  holder: null,
+  claim_age_ms: null,
+};
+
+const ownClaimStage = {
+  stage_id: "stg_own_claim",
+  task_id: "tsk_2",
+  title: "finish own lease",
+  required: true,
+  state: "claimed",
+  assignee: null,
+  holder: "pi-adapter",
+  claim_age_ms: 0,
+};
+
+const peerClaimStage = {
+  stage_id: "stg_peer_claim",
+  task_id: "tsk_3",
+  title: "peer work",
+  required: true,
+  state: "claimed",
+  assignee: null,
+  holder: "someone-else",
+  claim_age_ms: 120_000,
+};
+
+const unsettledBlockedStage = {
+  stage_id: "stg_unsettled_ext",
+  task_id: "tsk_4",
+  title: "wait for external approval",
+  required: true,
+  state: "externally_blocked",
+  assignee: null,
+  holder: null,
+  claim_age_ms: null,
+};
+
+const unsettledDeferredStage = {
+  stage_id: "stg_unsettled_def",
+  task_id: "tsk_5",
+  title: "deferred without deadline",
+  required: false,
+  state: "deferred",
+  assignee: null,
+  holder: null,
+  claim_age_ms: null,
+};
+
+// 1 & 2. decide() accepts exit 10 when runnable is empty and blocked holds own claim or unsettled stages.
+const ownClaimGate = {
+  can_stop: false,
+  runnable: [],
+  blocked: [ownClaimStage, peerClaimStage],
+  reason: "you hold a live claim on 1 stage: renew, release or submit it",
+};
+assert.equal(decide({ code: 10, stdout: wrapGate(ownClaimGate) })?.blocked.length, 2);
+
+const unsettledGate = {
+  can_stop: false,
+  runnable: [],
+  blocked: [unsettledBlockedStage, unsettledDeferredStage],
+  reason: "2 open stages with no deadline or unblock action; defer with --until or submit --outcome blocked --blocker-class external",
+};
+assert.equal(decide({ code: 10, stdout: wrapGate(unsettledGate) })?.blocked.length, 2);
+
+// 3. decide() returns null on non-10 exits, killed, bad JSON, can_stop: true, or empty runnable+blocked.
+const runnableGate = {
+  can_stop: false,
+  runnable: [runnableStage],
+  blocked: [],
+  reason: "1 runnable stage (1 required): work, defer or class it before stopping",
+};
+for (const code of [0, 2, 6]) {
+  assert.equal(decide({ code, stdout: wrapGate(runnableGate) }), null);
+}
+assert.equal(decide({ code: 10, killed: true, stdout: wrapGate(runnableGate) }), null);
+assert.equal(decide({ code: 10, stdout: "{not-json" }), null);
+assert.equal(decide({ code: 10, stdout: wrapGate({ ...runnableGate, can_stop: true }) }), null);
+assert.equal(decide({ code: 10, stdout: wrapGate({ can_stop: false, runnable: [], blocked: [], reason: "empty" }) }), null);
+
+// 4. summarize() names runnable stages, own live claims, and unsettled stages.
+const runnableSummary = summarize(runnableGate, "pi-adapter");
+assert.match(runnableSummary, /stg_runnable/);
+assert.match(runnableSummary, /write the parser/);
+
+const ownSummary = summarize(ownClaimGate, "pi-adapter");
+assert.match(ownSummary, /stg_own_claim/);
+assert.match(ownSummary, /finish own lease/);
+assert.match(ownSummary, /your live claim/);
+assert.match(ownSummary, /held by pi-adapter for 0s/);
+assert.doesNotMatch(ownSummary, /stg_peer_claim/);
+assert.match(ownSummary, /stage renew/);
+assert.match(ownSummary, /stage release/);
+assert.match(ownSummary, /stage submit/);
+
+const unsettledSummary = summarize(unsettledGate, "pi-adapter");
+assert.match(unsettledSummary, /stg_unsettled_ext/);
+assert.match(unsettledSummary, /wait for external approval/);
+assert.match(unsettledSummary, /stg_unsettled_def/);
+assert.match(unsettledSummary, /deferred without deadline/);
+assert.match(unsettledSummary, /unsettled/);
+
+// 5. resolveGateActor() trims and falls back to pi-adapter.
+assert.equal(resolveGateActor({}), "pi-adapter");
+assert.equal(resolveGateActor({ OLOR_ACTOR: undefined }), "pi-adapter");
+assert.equal(resolveGateActor({ OLOR_ACTOR: "" }), "pi-adapter");
+assert.equal(resolveGateActor({ OLOR_ACTOR: "   " }), "pi-adapter");
+assert.equal(resolveGateActor({ OLOR_ACTOR: "custom" }), "custom");
+assert.equal(resolveGateActor({ OLOR_ACTOR: "  custom  " }), "custom");
+
+// 6. Extension handler lifecycle: 2 continuations, 3rd settle still runs gate + appends message + continue: false.
+const handlers = new Map();
+const execCalls = [];
+let mockRun = { code: 10, stdout: wrapGate(runnableGate), killed: false };
+const mockPi = {
+  on(event, fn) {
+    handlers.set(event, fn);
+  },
+  async exec(binary, args, options) {
+    execCalls.push({ binary, args, options });
+    return mockRun;
+  },
+};
+
+registerExtension(mockPi);
+const onInput = handlers.get("input");
+const onBeforeSettle = handlers.get("agent_before_settle");
+assert.equal(typeof onInput, "function");
+assert.equal(typeof onBeforeSettle, "function");
+
+const savedActor = process.env.OLOR_ACTOR;
+try {
+  delete process.env.OLOR_ACTOR;
+
+  const s1 = await onBeforeSettle({ entries: [{ type: "assistant" }] }, { cwd: "/repo" });
+  assert.equal(execCalls.length, 1);
+  assert.deepEqual(execCalls[0].args, ["gate", "--path", "/repo", "--actor", "pi-adapter"]);
+  assert.equal(s1?.continue, true);
+  assert.equal(s1?.entries.length, 2);
+  assert.equal(s1?.entries[1].type, "custom_message");
+  assert.equal(s1?.entries[1].customType, "olorin-gate");
+  assert.equal(s1?.entries[1].display, false);
+  assert.match(s1?.entries[1].content, /stg_runnable/);
+
+  const s2 = await onBeforeSettle({ entries: [] }, { cwd: "/repo" });
+  assert.equal(execCalls.length, 2);
+  assert.equal(s2?.continue, true);
+  assert.equal(s2?.entries.length, 1);
+  assert.equal(s2?.entries[0].type, "custom_message");
+
+  // 3rd settle: STILL calls pi.exec, appends custom_message, and sets continue: false.
+  process.env.OLOR_ACTOR = "custom-session";
+  const s3 = await onBeforeSettle({ entries: [] }, { cwd: "/repo" });
+  assert.equal(execCalls.length, 3);
+  assert.deepEqual(execCalls[2].args, ["gate", "--path", "/repo", "--actor", "custom-session"]);
+  assert.equal(s3?.continue, false);
+  assert.equal(s3?.entries.length, 1);
+  assert.equal(s3?.entries[0].type, "custom_message");
+  assert.equal(s3?.entries[0].customType, "olorin-gate");
+
+  // extension-sourced input does NOT reset the cap.
+  onInput({ source: "extension" });
+  const s4 = await onBeforeSettle({ entries: [] }, { cwd: "/repo" });
+  assert.equal(execCalls.length, 4);
+  assert.equal(s4?.continue, false);
+  assert.equal(s4?.entries.length, 1);
+
+  // interactive input DOES reset the cap.
+  onInput({ source: "interactive" });
+  const s5 = await onBeforeSettle({ entries: [] }, { cwd: "/repo" });
+  assert.equal(execCalls.length, 5);
+  assert.equal(s5?.continue, true);
+  assert.equal(s5?.entries.length, 1);
+
+  // quiet stop on exit 0 even after cap is reached.
+  mockRun = { code: 0, stdout: wrapGate({ ...runnableGate, can_stop: true, runnable: [] }), killed: false };
+  const s6 = await onBeforeSettle({ entries: [] }, { cwd: "/repo" });
+  assert.equal(execCalls.length, 6);
+  assert.equal(s6, undefined);
+} finally {
+  if (savedActor === undefined) delete process.env.OLOR_ACTOR;
+  else process.env.OLOR_ACTOR = savedActor;
+}
+EOF
+
+if [ -n "$node_flag" ]; then
+  node "$node_flag" "$work/check-extension.mjs" "$ext" || fail "pi extension node verification failed"
+else
+  node "$work/check-extension.mjs" "$ext" || fail "pi extension node verification failed"
+fi
+echo "ok - pi extension decide, summarize, resolveGateActor, and 3rd-settle cap"
+echo "gate-selftest: ok (5/5 cli, 6/6 extension)"
