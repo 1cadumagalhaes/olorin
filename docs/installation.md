@@ -89,7 +89,7 @@ olor migrate
 ## Installing with Cargo
 
 Install directly from Git without cloning manually, then run `olor migrate` once so
-any existing v4 database is upgraded in place:
+any existing v4 or v5 database is upgraded to v6 in place:
 
 ```sh
 cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked
@@ -181,7 +181,8 @@ never redirect state:
 ```sh
 olor --db-path /srv/olorin/state.sqlite3 status
 OLORIN_DB=/srv/olorin/state.sqlite3
-olor repo register --db-path "$OLORIN_DB" --idempotency-key ci-1 --actor ci
+olor repo register --db-path "$OLORIN_DB" --idempotency-key ci-1 \
+  --actor ci --session ci-1 --harness ci
 ```
 
 ### Who creates it
@@ -211,29 +212,30 @@ There are two independent version numbers:
 
 | Version | Where | Current value |
 |---|---|---|
-| Storage schema | `PRAGMA user_version` in the SQLite file | **5** |
+| Storage schema | `PRAGMA user_version` in the SQLite file | **6** |
 | JSON envelope | `schema_version` in every response | **1** |
 
-Schema v1 → v2 → v3 → v4 → v5 are strictly **additive**: later versions add
+Schema v1 → v2 → v3 → v4 → v5 → v6 are strictly **additive**: later versions add
 tables and indexes and never `ALTER` or rewrite an earlier object.
 
 ### Migration happens on `olor migrate` or the first write
 
 Running `olor migrate` after `cargo install` (or `make install` from a checkout,
 or the [install scripts](#installing-a-prebuilt-binary), which run it for you)
-upgrades existing v4 state files in place once. Opening a database for writing
+upgrades existing v4 and v5 state files to v6 in place once (a v4 file goes
+straight to v6 in one call). Opening a database for writing
 (`olor migrate`, `repo register`, or any write verb) compares the stored version
 with the binary's:
 
 * equal → the schema is verified as present and the command proceeds;
-* older (v0/v1/v2/v3/v4) → the missing steps are applied and `user_version` is
-  set to 5, all inside **one `BEGIN IMMEDIATE` transaction**. A second process
+* older (v0/v1/v2/v3/v4/v5) → the missing steps are applied and `user_version` is
+  set to 6 (v4 files go straight to v6 in one call), all inside **one `BEGIN IMMEDIATE` transaction**. A second process
   that queues behind it observes the finished schema and takes the no-op path,
   so concurrent first-time initialisation cannot replay DDL;
 * newer than the binary → refused with `schema_too_new` / exit 6.
 
 Unlike ledger write verbs, `olor migrate` does not create a missing database
-file: when absent it exits `0` with `applied: false`, `from: null`, `to: 5`, and
+file: when absent it exits `0` with `applied: false`, `from: null`, `to: 6`, and
 `reason: "storage_not_initialized"`.
 
 A file that declares an older schema is never migrated by a read. Every read —
@@ -247,7 +249,7 @@ file with an older schema is an error, not a reported state.)
 {
   "code": "migration_required",
   "message": "database schema is older than this binary; only an explicit write path migrates it",
-  "details": {"db_path": "…", "found_version": 4, "required_version": 5},
+  "details": {"db_path": "…", "found_version": 5, "required_version": 6},
   "next_actions": [
     {"code": "write-path", "hint": "run an explicit write command (for example `olor repo register`) to migrate"}
   ]
@@ -268,9 +270,9 @@ olor migrate --db-path "$OLORIN_DB"
 Notes:
 
 * The migration is not reversible. Keep a copy if you may need to downgrade —
-  an older binary against a v5 file returns `schema_too_new`.
+  `0.2.0` refuses a v6 file with `schema_too_new` (exit 6).
 * A database whose objects are not Olorin's own is refused, not adopted
-  (`storage` / exit 6). An incomplete or hand-edited v5 file reports
+  (`storage` / exit 6). An incomplete or hand-edited v6 file reports
   `schema_incomplete` naming the missing table.
 * A stored version this binary has no migration path for reports
   `unsupported_version`.
@@ -281,19 +283,19 @@ Notes:
 
 | Symptom | Meaning | Fix |
 |---|---|---|
-| `{"code":"storage","details":{"reason":"missing"}}`, exit 6 | A read ran against a database file that does not exist. Reads never create it. | Run `olor repo register --db-path … --idempotency-key … --actor …` first. |
+| `{"code":"storage","details":{"reason":"missing"}}`, exit 6 | A read ran against a database file that does not exist. Reads never create it. | Run `olor repo register --db-path … --idempotency-key … --actor … --session … --harness …` first (or set `OLOR_ACTOR` / `OLOR_SESSION` / `OLOR_HARNESS`). |
 | `status` shows `"storage":{"state":"not_initialized"}` | Nothing has been registered yet. Not an error: exit 0. | Same as above when you are ready to persist state. |
 | `migration_required`, exit 6 | The file holds an older schema and the command was a read. | Run any write verb; it migrates atomically. |
 | `schema_too_new`, exit 6 | The file was written by a newer Olorin. | Upgrade the binary, or use a different `--db-path`. |
-| `schema_incomplete`, exit 6 | A v4 file is missing a table (damaged or partially restored). | Restore the file from backup, or move it aside and register again. |
+| `schema_incomplete`, exit 6 | A v5 or v6 file is missing a table (damaged or partially restored). | Restore the file from backup, or move it aside and register again. |
 | `conflict` with `details.idempotency_key`, `stored_operation`, `requested_operation` (no `details.reason`), exit 4 | The same `--idempotency-key` was reused with different request bytes or a different command. | Retry the new intent with a fresh key. Replaying the *same* request is not an error. |
 | `conflict` / `stale_version`, exit 4 | `--expected-version`, `--expected-task-version` or `--expected-stage-version` is out of date. | Re-read the entity (`task show`, `stage show`, `finding show`) and retry with `details.current_version`. |
 | `conflict` / `claim_fenced`, exit 4 | The `(claim_id, generation)` pair is no longer the stage's current claim — you were recovered, transferred or superseded. | Stop working: re-read the stage, and only reclaim if it is eligible again. |
 | `conflict` / `stage_claim_stale`, exit 4 | You tried to claim a stage whose previous lease expired but whose claim is still open. | The owner/editor must `stage recover` (or `release`/`transfer`) first. |
 | A lease looks expired but nothing happened | Correct behaviour. Expiry changes the reported state (`stale`) and nothing else. | `stage recover` (owner/editor), `stage release`, or `stage transfer`. |
-| `status` reports `context.state = "unregistered"` | Git facts were found but this path is not in the registry. | `olor repo register --path <PATH>`. |
+| `status` reports `context.state = "unregistered"` | Git facts were found but this path is not in the registry. | `olor repo register --path <PATH> --idempotency-key … --actor … --session … --harness …` (or set `OLOR_*`). |
 | `status` reports `context.state = "needs_selection"` | More than one plausible registry match; Olorin refuses to guess. | Choose the repository/worktree explicitly (`olor repo show <REPO_ID>`). |
-| A linked worktree is not associated with a work item | Registration never binds; binding is always explicit. | `olor worktree bind <WORKTREE_ID> --work <WORK_ITEM_ID> --idempotency-key … --actor …`. |
+| A linked worktree is not associated with a work item | Registration never binds; binding is always explicit. | `olor worktree bind <WORKTREE_ID> --work <WORK_ITEM_ID> --idempotency-key … --actor … --session … --harness …`. |
 | `details.reason = "git_unavailable"` | `git` is not on `PATH` for the process. | Install Git or fix `PATH`. |
 | `status` / `repo inspect` shows `context.reason = "not_a_git_repository"` (exit 0), or `repo register` fails with `usage` (exit 2) | The path is not inside a Git working tree (reported as `unavailable` on reads, refused as `usage` on registration). | Point `--path` at the checkout. |
 | Two repositories appear as one | Repository identity is the canonical `git_common_dir`, not the path or the remote URL. | That is by design; a linked worktree is a second worktree of the same repository. |

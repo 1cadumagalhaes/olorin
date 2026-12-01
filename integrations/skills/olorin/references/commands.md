@@ -1,6 +1,6 @@
 # `olor` CLI reference — all 51 leaf subcommands
 
-Verified against `olor 0.2.0`. If this file and `olor <cmd> --help` disagree,
+Verified against `olor 0.3.0`. If this file and `olor <cmd> --help` disagree,
 the binary is right and this file is a bug.
 
 ## Reading this file
@@ -9,11 +9,11 @@ the binary is right and this file is a bug.
 - Positional ids (the one after the verb) are mandatory and come last:
   `olor task show <TASK>`.
 - `W` marks a **write** verb. Every write also requires, exactly once:
-  `--idempotency-key <KEY> --actor <NAME>`. Those two are not repeated below.
-- Every write verb also accepts `--session <ID> --harness <ID>` uniformly.
-  The required `--actor`, `--session`, and `--harness` values fall back to
-  `OLOR_ACTOR`, `OLOR_SESSION`, and `OLOR_HARNESS`; explicit flags take precedence,
-  and every write is refused if any resolved value is blank.
+  `--idempotency-key <KEY>` plus the attribution trio `--actor <NAME>`,
+  `--session <ID>`, and `--harness <ID>`. Those four are not repeated below.
+- `--actor`, `--session`, and `--harness` fall back to `OLOR_ACTOR`,
+  `OLOR_SESSION`, and `OLOR_HARNESS`; explicit flags take precedence, and any
+  missing or blank value is refused with `usage` (exit 2) before opening storage.
 - `--db-path <PATH>` is global: it may appear before or after the subcommand.
 - Read verbs (`status`, `gate`, `inspect`, `list`, `show`) take no key and never
   write. `gate --actor` is the one exception: there the actor is a filter for the
@@ -101,7 +101,11 @@ carries `task_id`, `work_item_id`, `title`, `owner`, `default_approver`,
 `claimed_stage_ids`, `stale_stage_ids`, `submitted_stage_ids`,
 `externally_blocked_stage_ids`, `deferred_stage_ids`, and `stages` (active
 stages with `stage_id`, `title`, `required`, `state`, `assignee`,
-`effective_approver`, `blocker_reason`, `blocker_class`, `unblock_action`, `deferral`). Blocker fields are null outside `externally_blocked` and for legacy v5 attempts. `--work` restricts to one
+`effective_approver`, `blocker_reason`, `blocker_class`, `unblock_action`,
+`deferral`, `holder`, `claim_age_ms`, `claim_expires_at_ms`). Blocker fields are
+null outside `externally_blocked` and for legacy v5 attempts; claim fields are
+populated when an open claim exists (`active` or `stale`) and null otherwise.
+`--work` restricts to one
 work item; `--owner` restricts `active_tasks` (and `stage_counts`) to tasks
 owned by that actor.
 
@@ -111,17 +115,24 @@ owned by that actor.
 olor gate [--path <PATH>] [--explain] [--actor <NAME>]                          # read-only decision, exit 10 while work remains
 ```
 
-`result.gate`: `can_stop`, `runnable`, `blocked`, `reason`, and (`--explain`
-only) `explanation`. Both stage lists carry `stage_id`, `task_id`, `title`,
-`required`, `state`, `assignee`, `holder`, `claim_age_ms`. `runnable` is
-`eligible`, `submitted` awaiting review, or `stale`; `blocked` is every other
-open stage (`deferred`, `externally_blocked`, `blocked_by_dependencies`, a live
-`claimed`). `can_stop` is true only when every open stage is deferred with an
-`until_ms`, externally blocked with an `unblock_action`, transitively blocked by
-one of those, or accepted. Exit **10** when `can_stop` is false, exit 0 when it
-is true: 10 is a decision inside the success envelope, never an `error.code`. A
-missing state file, a non-Git path, and an unregistered repository all answer
-`can_stop: true`, exit 0; the gate never creates or migrates storage.
+`result.gate`: `can_stop`, `runnable`, `blocked`, `reason`, and (non-null only
+with `--explain`) `explanation`. Every open stage on an open task (both `required` and
+`optional`) is evaluated until `accepted`, `superseded`, or `task_closed`. Both
+stage lists carry `stage_id`, `task_id`, `title`, `required`, `state`,
+`assignee`, `holder`, `claim_age_ms`. `runnable` is `eligible`, `submitted`
+awaiting review, or `stale`; `blocked` is every other open stage (`deferred`,
+`externally_blocked`, `blocked_by_dependencies`, a live `claimed`). `--actor`
+also reads `OLOR_ACTOR`: a live `claimed` stage held by that actor holds the
+gate (`can_stop: false`, exit 10), while a live claim held by a peer is
+reported under `blocked` and allows stop (`can_stop: true`, exit 0); when
+`--actor` / `OLOR_ACTOR` is unset, every live claim is reported under `blocked`
+and none holds the gate. `can_stop` is true when there are no `runnable`
+stages, no unclassed `deferred`/`externally_blocked` stages (lacking
+`until_ms` or `unblock_action`), and no live claim held by `--actor` (`OLOR_ACTOR`).
+Exit **10** when `can_stop` is false, exit 0 when it is true: 10 is a decision
+inside the success envelope, never an `error.code`. A missing state file, a
+non-Git path, and an unregistered repository all answer `can_stop: true`, exit
+0; the gate never creates or migrates storage.
 
 ## migrate (1)
 
@@ -129,13 +140,14 @@ missing state file, a non-Git path, and an unregistered repository all answer
 olor migrate [--path <PATH>]                                                   # infrastructure write (no key/actor)
 ```
 
-Upgrades an existing state database to the current schema (`to: 5`) inside one
+Upgrades an existing state database to the current schema (`to: 6`) inside one
 atomic transaction without modifying ledger rows. Because schema migration is an
 explicit infrastructure write rather than a ledger mutation, it takes neither
-`--idempotency-key` nor `--actor`. When the database does not exist yet, it
-exits `0` with `{"applied":false,"from":null,"to":5,"reason":"storage_not_initialized"}`
+`--idempotency-key` nor attribution (`--actor`, `--session`, `--harness`). When
+the database does not exist yet, it exits `0` with
+`{"applied":false,"from":null,"to":6,"reason":"storage_not_initialized"}`
 without creating a file; when already current, it returns `applied: false`,
-`from: 5`, `to: 5`, `reason: null`.
+`from: 6`, `to: 6`, `reason: null`.
 
 ## repo (4)
 
@@ -205,7 +217,7 @@ olor task create --work <WORK_ITEM_ID> --title <TITLE> [--description <TEXT>]
 olor task list [--work <WORK_ID>] [--repository <REPO_ID> | --all-repositories]
                [--path <PATH>] [--status <all|open|completed|failed|cancelled>]
                [--owner <ACTOR>] [--deferred-only] [--limit <N>] [--cursor <CURSOR>] # read
-olor task defer <TASK> --reason <TEXT> [--snooze-ms <MS> | --until <RFC3339>]
+olor task defer <TASK> --reason <TEXT> (--snooze-ms <MS> | --until <RFC3339>)
                 --expected-version <N>                                         W
 olor task resume <TASK> --expected-version <N>                                 W
 olor task show <TASK>                                                          # read
@@ -232,13 +244,16 @@ olor task cancel <TASK> --expected-version <N> --reason <TEXT>                 W
   entries ordered by `created_at_ms` then id); `--deferred-only` keeps tasks
   that have an active task deferral or at least one deferred stage.
 - `task defer` / `task resume` require owner or editor authority. `task defer`
-  refuses while any stage on the task has an open claim (`task_has_open_claims`,
-  5) or if `--until` is `<= now` (`defer_until_in_past`, 5). Repeating an
-  identical active deferral or resuming without an active deferral returns
-  `applied: false`.
+  requires exactly one of `--until` (RFC3339 timestamp, `> now`, else
+  `defer_until_in_past`, 5) or `--snooze-ms` (positive milliseconds, capped at
+  365 days), and refuses while any stage on the task has an open claim
+  (`task_has_open_claims`, 5). Repeating an identical active deferral or resuming
+  without an active deferral returns `applied: false`.
 - `show` returns `task`, `deferral`, `stages`, `dependencies`, `status`,
   `eligible_stage_ids`, `stage_states` (`latest_attempt` includes
-  `evidence_count`; stages also surface `deferral` and `blocker_reason`).
+  `evidence_count`, `evidence_waived`, and `blocker` with `class`,
+  `unblock_action`, `recorded_at_ms`, `recorded_by`; stages also surface
+  `deferral` and `blocker_reason`).
   **Only ids in `eligible_stage_ids` may be claimed** (unless resuming a blocked
   or stage-deferred stage via `stage claim --resume-blocked|--resume-deferred`).
 - `editors set` and `approver set` are owner-only; `complete`/`fail`/`cancel`
@@ -285,8 +300,8 @@ olor stage transfer <STAGE> --claim-id <CLAIM_ID> --generation <G> --to <ACTOR>
                     [--lease-ms <MS>] [--reason <TEXT>]                          W
 olor stage submit <STAGE> --claim-id <CLAIM_ID> --generation <G>
                   --outcome <succeeded|failed|blocked> [--reason <TEXT>]
-                  [--blocker-class <external|deprioritized|failed>] [--unblock-action <TEXT>]
-                  [--self-accept] [--complete-task]                              W
+                  [--no-evidence] [--blocker-class <external|deprioritized|failed>]
+                  [--unblock-action <TEXT>] [--self-accept] [--complete-task]  W
 ```
 
 Review — effective approver:
@@ -340,13 +355,14 @@ olor stage reject <STAGE> --attempt <ATTEMPT_ID> --reason <TEXT>                
   `release` is holder, owner or editor (`actor_not_holder_or_editor`, 5);
   `recover`/`transfer` are owner or editor; `claim` is the assignee when one is
   set, anyone when unassigned (`actor_not_assignee`, 5; `actor_not_owner_or_editor`, 5).
-- `--reason` is mandatory for `--outcome failed|blocked`, `stage defer`, `task defer`, and `stage reject`. `blocked` also requires `--blocker-class external` and a distinct `--unblock-action`; deprioritized must use `stage defer`, while failed must use `--outcome failed`.
+- `--reason` is mandatory for `--outcome failed|blocked`, `--outcome succeeded --no-evidence`, `stage defer`, `task defer`, and `stage reject`. `--outcome succeeded` requires at least one evidence row on the attempt (`evidence_required`, 5) unless `--no-evidence --reason <TEXT>` records a waiver in `attempt_evidence_waivers` (`--no-evidence` is invalid outside `succeeded`). `blocked` also requires `--blocker-class external` and a distinct `--unblock-action` (recorded in `attempt_blockers` with `recorded_at_ms`); `deprioritized` must use `stage defer`, while `failed` must use `--outcome failed`.
 - Fencing: every post-claim verb takes the `(claim_id, generation)` pair from
   the claim response. A superseded pair → `conflict`/4 `claim_fenced`.
 - `stage show` returns `stage`, `dependencies`, `effective_approver`,
   `task_status`, `state`, `eligible`, `assignee`, `superseded_by`,
-  `open_claim`, `attempts` (each with `evidence_count`), `deferral`,
-  `blocker_reason`.
+  `open_claim`, `attempts` (each with `evidence_count`, `evidence_waived`, and
+  `blocker` carrying `class`, `unblock_action`, `recorded_at_ms`,
+  `recorded_by`), `deferral`, `blocker_reason`.
 
 ## finding (4)
 
@@ -378,6 +394,7 @@ inferred. Only `open` counts as unresolved (`status.unresolved_findings`).
 ```text
 olor evidence add (--attempt <ATTEMPT_ID> | --finding <FINDING_ID>)
                   (--kind <KIND> [--ref <TEXT>] [--inline <TEXT>]
+                   [--artifact <URI>] [--sha256 <HEX>] [--media-type <TEXT>]
                    [--description <TEXT>] [--source <TEXT>]
                    | --batch-file <PATH> | --batch-json <JSON>)                  W
 olor evidence list (--attempt <ATTEMPT_ID> | --finding <FINDING_ID>)
@@ -385,14 +402,23 @@ olor evidence list (--attempt <ATTEMPT_ID> | --finding <FINDING_ID>)
 ```
 
 Exactly one target (`--attempt` or `--finding`). In single-item mode, `--kind`
-is a free token (`log`, `snippet`, `screenshot`, …) and at least one of `--ref`
-/ `--inline` is required. In batch mode, pass `--batch-file <PATH>` (`-` for
-stdin) or `--batch-json <JSON>` with a non-empty JSON array of objects
-`{"kind": "...", "ref"?: "...", "inline"?: "...", "description"?: "...", "source"?: "..."}`
-(each item requires `kind` and at least one of `ref` or `inline`); returns
-`{"evidence": [...]}`. Append-only: no update, no delete, no version.
-`task show` and `stage show` also report `evidence_count` on each returned
-attempt.
+is a free token (`log`, `snippet`, `screenshot`, …). Tier kinds (`frame`,
+`measurement`, `artifact`) require both `--artifact <URI>` and `--sha256 <HEX>`
+(64 hex chars, stored lowercase; `--media-type <TEXT>` is optional), and
+`--artifact` derives `reference` when `--ref` is omitted; other kinds reject
+`--artifact`/`--sha256`/`--media-type` (`usage`, 2) and require at least one of
+`--ref` / `--inline`. In batch mode, pass `--batch-file <PATH>` (`-` for stdin)
+or `--batch-json <JSON>` with a non-empty JSON array of objects
+`{"kind": "...", "ref"?: "...", "inline"?: "...", "artifact"?: "...", "sha256"?: "...", "media_type"?: "...", "description"?: "...", "source"?: "..."}`
+(each item follows the same tier-kind pairing and requires `kind` plus at least
+one of `ref`, `inline`, or `artifact`); returns `{"evidence": [...], "next_actions"?: [...]}`.
+Single-item mode returns `{"evidence": {...}, "next_actions"?: [...]}`.
+Append-only: no update, no delete, no version. Attempt evidence added after task
+closure is accepted and marked `late: true` (reported on both `add` and `list`),
+and both single-item and batch `evidence add` emit a `next_actions` entry
+(`code: "finding-add"`) when any record is `late` to record post-closure defects
+with `olor finding add`. `task show` and `stage show` also report
+`evidence_count` and `evidence_waived` on each returned attempt.
 
 ## ref (2)
 

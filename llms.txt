@@ -22,7 +22,7 @@ Version 0.3.0 | storage schema v6 | JSON envelope `schema_version` 1 | Rust 1.10
 - Building from source: `cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked` installs `olor` without a manual clone (`cargo install --path . --locked` installs from a local checkout), then run `olor migrate`.
 - After the install script, or after `cargo install` plus `olor migrate`, an existing state file is upgraded to schema v6 in place (`make install` from a checkout runs both steps). On a machine with no database, `olor migrate` exits 0 without creating one.
 - Reads never migrate. A read against an older file fails with `migration_required` (exit 6); `olor migrate` or any write verb migrates atomically. A file written by a newer schema fails with `schema_too_new` (exit 6).
-- `make check` runs formatting, clippy with `-D warnings`, the test suite, and `make llms-check`, the gate that keeps this file honest.
+- `make check` runs formatting, clippy with `-D warnings`, the test suite, `make llms-check`, `make install-check`, and `make gate-check`.
 
 ## Mental model
 
@@ -34,11 +34,11 @@ Version 0.3.0 | storage schema v6 | JSON envelope `schema_version` 1 | Rust 1.10
 - **The pre-stop gate is a decision, not a report.** `olor gate --path .` exits **10** while any open stage is `eligible`, `submitted` or `stale`, and exits 0 only when every open stage is `deferred` with a deadline, `externally_blocked` with an unblock action, or already `accepted`. With `--actor`, a live claim held by that actor also refuses, while a peer's is reported and does not. It never writes, never creates state, and answers 0 for an unregistered repository.
 - **Only eligible stages are claimable.** `task show` and `status` publish `eligible_stage_ids`; anything else is `dependencies_unmet` or already claimed.
 - [docs/state-machine.md](docs/state-machine.md): derived stage states and their precedence, version boundaries, lease and fencing semantics, roles, and the full `details.reason` table.
-- [docs/phase-6-contract.md](docs/phase-6-contract.md): additive schema-v6 DDL for blocker and reserved evidence metadata tables. Read it before writing a transition you are not sure about.
+- [docs/phase-6-contract.md](docs/phase-6-contract.md): additive schema-v6 DDL for wired blocker, evidence-waiver, and artifact metadata tables. Read it before writing a transition you are not sure about.
 
 ## Command surface
 
-Grouped by family; run `olor <family> --help` for flags, and [docs/cli-examples.md](docs/cli-examples.md) for copy-pasteable workflows. Every write verb requires `--idempotency-key` and `--actor`, and accepts the optional advisory `--session` and `--harness`.
+Grouped by family; run `olor <family> --help` for flags, and [docs/cli-examples.md](docs/cli-examples.md) for copy-pasteable workflows. Every write verb requires `--idempotency-key` plus `--actor`, `--session`, and `--harness` (from flags or `OLOR_ACTOR`, `OLOR_SESSION`, `OLOR_HARNESS`; missing or blank values fail with `usage` / exit 2 before opening storage).
 
 - **inspect (read-only)**: `olor status`, `olor gate`, `olor repo list`, `olor repo show`, `olor repo inspect`, `olor worktree inspect`, `olor work list`, `olor work show`, `olor task list`, `olor task show`, `olor stage show`, `olor finding list`, `olor finding show`, `olor evidence list`, `olor ref list`. Start here: Git context, registry resolution and storage state.
 - **author the graph**: `olor repo register`, `olor work create`, `olor task create`, `olor task editors set`, `olor task approver set`, `olor stage add`, `olor stage graph apply`, `olor stage edit`, `olor stage approver set`, `olor stage depends add`, `olor stage depends remove`, `olor stage remove`, `olor stage assign`, `olor stage supersede`, `olor worktree bind`, `olor worktree unbind`. Graph edits advance the task version; definition edits advance the stage version.
@@ -46,7 +46,7 @@ Grouped by family; run `olor <family> --help` for flags, and [docs/cli-examples.
 - **claim and submit**: `olor stage claim`, `olor stage renew`, `olor stage release`, `olor stage recover`, `olor stage transfer`, `olor stage submit`.
 - **review**: `olor stage accept`, `olor stage reject`. Approver only, against a `succeeded` attempt awaiting review.
 - **close**: `olor task complete`, `olor task fail`, `olor task cancel`. Owner only; `fail` and `cancel` require `--reason`.
-- **findings, evidence and refs**: `olor finding add`, `olor finding update`, `olor evidence add`, `olor ref add`. Never inferred, never blocking.
+- **findings, evidence and refs**: `olor finding add`, `olor finding update`, `olor evidence add`, `olor ref add`. Never inferred; findings and refs never block, while `stage submit --outcome succeeded` requires evidence on the attempt (or an explicit `--no-evidence --reason` waiver).
 - **schema**: `olor migrate`.
 
 ## Machine contract

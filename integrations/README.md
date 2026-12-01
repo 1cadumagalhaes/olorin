@@ -90,8 +90,9 @@ decision binding at the harness boundary. Pi 1.7 ships here:
 ln -s /path/to/olorin/integrations/pi/olorin-gate ~/.pi/agent/extensions/olorin-gate
 ```
 
-It runs `olor gate` on `agent_before_settle`, names the runnable stages and asks
-for at most two forced continuations per operator instruction. It fails open:
+It runs `olor gate` on `agent_before_settle`, names runnable, self-held or
+unsettled holding stages and asks for at most two forced continuations per
+operator instruction. It fails open:
 missing binary, timeout, invalid JSON, unregistered repository or any exit other
 than 10 leave the session untouched. See
 [pi/README.md](pi/README.md), and `make gate-check` to prove the contract
@@ -101,9 +102,10 @@ without Pi.
 
 ```sh
 olor status --path .            # read-only; safe anywhere, creates nothing
-olor repo register --path . --idempotency-key setup-1 --actor <me>
+# Required write attribution also falls back to OLOR_ACTOR, OLOR_SESSION, OLOR_HARNESS.
+olor repo register --path . --idempotency-key setup-1 --actor <me> --session <session> --harness <harness>
 olor work create --title "<objective>" --repository <REPO> \
-  --idempotency-key setup-work-1 --actor <me>
+  --idempotency-key setup-work-1 --actor <me> --session <session> --harness <harness>
 ```
 
 After this, `olor status --path .` reports `result.workflow.summary` with
@@ -137,7 +139,7 @@ Record schema (`schema_version` is frozen at `1`):
 {"schema_version":1,"ts_ms":1795366949314,"duration_ms":1,"kind":"parse_error",
  "command":null,"argv_hint":["stage","claim"],"ok":false,"exit_code":2,
  "error_code":"usage","error_reason":null,
- "actor":null,"session":null,"harness":null,"olor_version":"0.1.0"}
+ "actor":null,"session":null,"harness":null,"olor_version":"0.3.0"}
 ```
 
 - `kind` is `command` | `help` | `version` | `parse_error`.
@@ -145,8 +147,9 @@ Record schema (`schema_version` is frozen at `1`):
   and parse errors — those are identified by `kind`, and parse errors carry
   `argv_hint`, an array of at most the three leading non-flag tokens.
 - `error_code` / `error_reason` mirror `error.code` and `error.details.reason`.
-- `actor` / `session` / `harness` are only populated when the parsed command
-  carried those flags (so `status` and other reads always show `null`).
+- `actor` / `session` / `harness` are populated from the parsed flags or
+  `OLOR_ACTOR` / `OLOR_SESSION` / `OLOR_HARNESS` when present (so plain reads
+  show `null`, while `olor gate --actor` records `actor`).
 
 Recipes below run against a real log (`jq -s` slurps the JSONL; rotate the file
 if it grows large). Non-command events are bucketed by `.kind` (`help`,
@@ -203,7 +206,7 @@ weight, not a feature. Read #3 next: a rising `claim_fenced` or
 changes, re-verify mechanically rather than by eye:
 
 ```sh
-for c in status gate repo worktree work task stage finding evidence ref; do
+for c in status gate migrate repo worktree work task stage finding evidence ref; do
   olor "$c" --help
 done
 ```

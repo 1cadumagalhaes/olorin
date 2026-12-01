@@ -10,7 +10,7 @@ Schema: v6, envelope v1
 
 - A write resolves `--actor`, `--session` and `--harness` from `OLOR_ACTOR`, `OLOR_SESSION` and `OLOR_HARNESS`; a write missing any of them is refused with `usage` before the state file is opened.
 - `stage submit --outcome blocked` requires `--blocker-class external` and `--unblock-action`; `deprioritized` points at `stage defer`, `failed` at `--outcome failed`, which returns the stage to `eligible`.
-- `stage defer` requires `--until` or `--snooze-ms`.
+- `stage defer` and `task defer` require `--until` or `--snooze-ms`.
 - `stage submit --outcome succeeded` requires evidence on the attempt, or `--no-evidence --reason`, recorded as a waiver.
 - Evidence carries `--artifact` and `--sha256` for the `frame`, `measurement` and `artifact` kinds, and evidence added after closure is accepted, marked `late`.
 - `status` reports `blocker_class`, `unblock_action`, `holder`, `claim_age_ms` and `claim_expires_at_ms`.

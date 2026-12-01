@@ -17,10 +17,13 @@ right and the recipe is a bug.
 * Entity ids are **positional** (`olor task show <TASK>`); everything else is a
   flag. Ids are `prefix_<uuidv7>` — `repo_`, `wt_`, `work_`, `task_`, `stage_`,
   `claim_`, `att_`, `find_`, `ev_`, `ref_`.
-* Every **write** verb requires `--idempotency-key <KEY>` and `--actor <NAME>`.
-  `--session` and `--harness` are optional advisory metadata. Read verbs accept
-  neither. `migrate` is an explicit infrastructure write, not a ledger mutation,
-  so it also takes neither `--idempotency-key` nor `--actor`.
+* Every **write** verb requires `--idempotency-key <KEY>` plus nonblank
+  attribution for `--actor <NAME>`, `--session <ID>`, and `--harness <ID>`,
+  each falling back to `OLOR_ACTOR`, `OLOR_SESSION`, and `OLOR_HARNESS` (missing
+  or blank values fail with `usage` / exit 2 before opening storage). Read verbs
+  accept neither `--idempotency-key` nor write attribution (`gate --actor` is
+  only a decision filter). `migrate` is an explicit infrastructure write, not a
+  ledger mutation, so it also takes neither `--idempotency-key` nor attribution.
 * Every optimistic write requires its expected version:
   `--expected-version` (task and finding), `--expected-task-version`,
   `--expected-stage-version` (stage).
@@ -36,6 +39,7 @@ Set up a scratch environment once:
 ```sh
 export XDG_STATE_HOME="$PWD/.state"
 export HOME="$PWD/.home"
+export OLOR_ACTOR="human" OLOR_SESSION="examples-session" OLOR_HARNESS="docs-cli"
 mkdir -p "$XDG_STATE_HOME" "$HOME"
 olor --version
 ```
@@ -56,10 +60,13 @@ olor worktree inspect --path .
 olor status --path .
 
 # Create (or reuse) the database and register the repository + current worktree.
+# Explicit flags override OLOR_ACTOR / OLOR_SESSION / OLOR_HARNESS.
 olor repo register \
   --path . \
   --idempotency-key setup-register-001 \
-  --actor human
+  --actor human \
+  --session setup-1 \
+  --harness docs-cli
 
 # Now inspect repository + registry resolution against the database.
 olor repo inspect --path .
@@ -179,12 +186,15 @@ STAGE=$(jq -r '.result.stages[0].id' /tmp/olorin-task.json)
 CLAIM=$(jq -r '.result.initial_claim.claim.id' /tmp/olorin-task.json)
 
 # ---- Command 2 of 2 ----
+# --outcome succeeded requires attempt evidence (via `olor evidence add`) or
+# an explicit `--no-evidence --reason` waiver.
 # --self-accept requires --outcome succeeded; --complete-task requires
 # --self-accept and the task owner as --actor.
 olor stage submit "$STAGE" \
   --claim-id "$CLAIM" \
   --generation 1 \
   --outcome succeeded \
+  --no-evidence \
   --reason "guard clause added" \
   --self-accept \
   --complete-task \
@@ -251,6 +261,8 @@ olor stage claim "$DESIGN" --idempotency-key dag-claim-1 --actor worker-1 \
 C1=$(jq -r '.result.claim.id' /tmp/olorin-claim1.json)
 A1=$(jq -r '.result.attempt.id' /tmp/olorin-claim1.json)
 
+olor evidence add --attempt "$A1" --kind doc --inline "draft design" \
+  --idempotency-key dag-ev-1 --actor worker-1
 olor stage submit "$DESIGN" --claim-id "$C1" --generation 1 \
   --outcome succeeded --reason "draft" \
   --idempotency-key dag-submit-1 --actor worker-1
@@ -264,6 +276,8 @@ olor stage claim "$DESIGN" --idempotency-key dag-claim-2 --actor worker-1 \
 C2=$(jq -r '.result.claim.id' /tmp/olorin-claim2.json)
 A2=$(jq -r '.result.attempt.id' /tmp/olorin-claim2.json)
 
+olor evidence add --attempt "$A2" --kind doc --inline "error table added" \
+  --idempotency-key dag-ev-2 --actor worker-1
 olor stage submit "$DESIGN" --claim-id "$C2" --generation 2 \
   --outcome succeeded --reason "error table added" \
   --idempotency-key dag-submit-2 --actor worker-1
@@ -280,6 +294,8 @@ olor stage claim "$IMPL" --idempotency-key dag-claim-3 --actor worker-1 \
 C3=$(jq -r '.result.claim.id' /tmp/olorin-claim3.json)
 A3=$(jq -r '.result.attempt.id' /tmp/olorin-claim3.json)
 
+olor evidence add --attempt "$A3" --kind test --inline "cargo test -> ok" \
+  --idempotency-key dag-ev-3 --actor worker-1
 olor stage submit "$IMPL" --claim-id "$C3" --generation 1 \
   --outcome succeeded --idempotency-key dag-submit-3 --actor worker-1
 
@@ -305,7 +321,8 @@ olor stage submit "$STAGE" --claim-id "$CLAIM" --generation 1 \
   --outcome blocked --blocker-class external \
   --reason "candidate image is not published" \
   --unblock-action "publish image registry.example/candidate:abc" \
-  --idempotency-key block-image --actor worker
+  --idempotency-key block-image --actor worker \
+  --session docs-s3 --harness docs-cli
 
 # The stage is externally_blocked; show/status include class=external and action.
 olor stage show "$STAGE"
@@ -314,15 +331,17 @@ olor stage show "$STAGE"
 OLOR_UNTIL=$(date -u -d '+2 hours' +%Y-%m-%dT%H:%M:%SZ)
 olor stage defer "$OTHER_STAGE" --reason "operator priority" \
   --until "$OLOR_UNTIL" --expected-stage-version 1 \
-  --idempotency-key defer-priority --actor planner
+  --idempotency-key defer-priority --actor planner \
+  --session docs-s3 --harness docs-cli
 
 # A failed execution is not parked: eligible before -> eligible after submission.
-OLOR_STATE_BEFORE=$(olor stage show "$FAIL_STAGE" | jq -r '.result.execution.state')
+OLOR_STATE_BEFORE=$(olor stage show "$FAIL_STAGE" | jq -r '.result.state')
 olor stage submit "$FAIL_STAGE" --claim-id "$FAIL_CLAIM" --generation 1 \
   --outcome failed --reason "replay failed" \
-  --idempotency-key replay-failed --actor worker
-OLOR_STATE_AFTER=$(olor stage show "$FAIL_STAGE" | jq -r '.result.execution.state')
-printf '%s -> %s\\n' "$OLOR_STATE_BEFORE" "$OLOR_STATE_AFTER"
+  --idempotency-key replay-failed --actor worker \
+  --session docs-s3 --harness docs-cli
+OLOR_STATE_AFTER=$(olor stage show "$FAIL_STAGE" | jq -r '.result.state')
+printf '%s -> %s\n' "$OLOR_STATE_BEFORE" "$OLOR_STATE_AFTER"
 ```
 
 ---
@@ -431,6 +450,8 @@ olor stage claim "$DOCS2" --idempotency-key sup-claim-001 --actor worker-1 \
   > /tmp/olorin-docs2-claim.json
 DCLAIM=$(jq -r '.result.claim.id' /tmp/olorin-docs2-claim.json)
 DATTEMPT=$(jq -r '.result.attempt.id' /tmp/olorin-docs2-claim.json)
+olor evidence add --attempt "$DATTEMPT" --kind doc --inline "docs-v2 written" \
+  --idempotency-key sup-ev-001 --actor worker-1
 olor stage submit "$DOCS2" --claim-id "$DCLAIM" --generation 1 \
   --outcome succeeded --idempotency-key sup-submit-001 --actor worker-1
 olor stage accept "$DOCS2" --attempt "$DATTEMPT" \
@@ -480,18 +501,27 @@ olor finding add \
   --actor planner > /tmp/olorin-finding.json
 FINDING=$(jq -r '.result.finding.id' /tmp/olorin-finding.json)
 
+# Open and claim a small task so Section 6 has a live stage, claim and attempt.
+olor task create --work "$WORK" --title "Fix API docs" \
+  --simple --claim --idempotency-key docs-task-001 --actor worker > /tmp/olorin-docs-task.json
+STAGE=$(jq -r '.result.stages[0].id' /tmp/olorin-docs-task.json)
+CLAIM=$(jq -r '.result.initial_claim.claim.id' /tmp/olorin-docs-task.json)
+ATTEMPT=$(jq -r '.result.initial_claim.attempt.id' /tmp/olorin-docs-task.json)
+
 # Artifact evidence carries a content digest; tier kinds require the pair.
 olor evidence add --attempt "$ATTEMPT" --kind frame \
   --artifact "gs://bucket/frame.jpg" --sha256 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
   --media-type image/jpeg --description "Failure frame" \
-  --idempotency-key evidence-001 --actor worker
+  --idempotency-key evidence-001 --actor worker \
+  --session docs-s6 --harness docs-cli
 
 # A docs-only success can explicitly record why evidence is unavailable.
 olor stage submit "$STAGE" --claim-id "$CLAIM" --generation 1 \
   --outcome succeeded --no-evidence --reason "docs only" \
-  --idempotency-key submit-docs --actor worker
+  --idempotency-key submit-docs --actor worker \
+  --session docs-s6 --harness docs-cli
 
-olor evidence list --finding "$FINDING"
+olor evidence list --attempt "$ATTEMPT"
 
 # External references attach to exactly one entity and need --external-id or --url.
 olor ref add --finding "$FINDING" --system jira --external-id DOC-7 \
@@ -586,6 +616,8 @@ safe: the original outcome is replayed instead of applied twice.
 
 ## Quick reference
 
+Every write verb also requires `--session ID` and `--harness ID` (or `OLOR_SESSION` and `OLOR_HARNESS`); `--actor` also reads `OLOR_ACTOR`.
+
 ```text
 olor status                [--path PATH] [--work WORK_ID] [--owner ACTOR]
 olor gate                  [--path PATH] [--explain] [--actor NAME]   # exit 10 while work remains
@@ -607,7 +639,7 @@ olor task create           --work WORK_ITEM_ID --title TITLE --idempotency-key K
 olor task list             [--work WORK_ID] [--repository REPO_ID | --all-repositories] [--path PATH]
                            [--owner ACTOR] [--status open|completed|failed|cancelled|all]
                            [--deferred-only] [--limit N] [--cursor CURSOR]
-olor task defer            <TASK> --reason TEXT [--snooze-ms MS | --until RFC3339]
+olor task defer            <TASK> --reason TEXT (--snooze-ms MS | --until RFC3339)
                            --expected-version N --idempotency-key KEY --actor NAME
 olor task resume           <TASK> --expected-version N --idempotency-key KEY --actor NAME
 olor task show             <TASK>
@@ -655,7 +687,7 @@ olor stage transfer        <STAGE> --claim-id CLAIM_ID --generation G --to ACTOR
                            --idempotency-key KEY --actor NAME [--lease-ms MS] [--reason TEXT]
 olor stage submit          <STAGE> --claim-id CLAIM_ID --generation G --outcome OUTCOME [--blocker-class external|deprioritized|failed] [--unblock-action TEXT]
                            --idempotency-key KEY --actor NAME
-                           [--reason TEXT] [--self-accept] [--complete-task]
+                           [--reason TEXT] [--no-evidence] [--self-accept] [--complete-task]
 olor stage accept          <STAGE> --attempt ATTEMPT_ID --idempotency-key KEY --actor NAME [--reason TEXT]
 olor stage reject          <STAGE> --attempt ATTEMPT_ID --reason TEXT --idempotency-key KEY --actor NAME
 olor finding add           --repository REPO_ID --title TITLE --idempotency-key KEY --actor NAME
@@ -669,8 +701,10 @@ olor finding list          [--repository REPO_ID | --all-repositories] [--path P
                            [--task TASK_ID] [--stage STAGE_ID] [--limit N] [--cursor CURSOR]
 olor finding show          <FINDING>
 olor evidence add          (--attempt ATTEMPT_ID | --finding FINDING_ID)
-                           (--kind KIND --idempotency-key KEY --actor NAME
-                            [--ref TEXT] [--inline TEXT] [--description TEXT] [--source TEXT]
+                           --idempotency-key KEY --actor NAME
+                           (--kind KIND [--ref TEXT] [--inline TEXT]
+                            [--artifact URI] [--sha256 HEX] [--media-type TEXT]
+                            [--description TEXT] [--source TEXT]
                             | --batch-file PATH | --batch-json JSON)
 olor evidence list         (--attempt ATTEMPT_ID | --finding FINDING_ID)
                            [--limit N] [--cursor CURSOR]

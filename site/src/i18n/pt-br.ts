@@ -75,7 +75,7 @@ export const ptBr: SiteCopy = {
           id: 'valid',
           label: 'Escrita válida',
           exitBadge: 'exit 0',
-          command: '$ olor stage submit stage_01a1... --claim-id claim_01a2... \\\n    --generation 2 --outcome succeeded \\\n    --idempotency-key submit-2 --actor worker-b',
+          command: '$ olor stage submit stage_01a1... --claim-id claim_01a2... \\\n    --generation 2 --outcome succeeded \\\n    --no-evidence --reason "apenas docs" \\\n    --idempotency-key submit-2 --actor worker-b \\\n    --session sess-2 --harness cli',
           factsSummary: 'Escrita válida: linhas em olorin.sqlite3 (WAL)',
           factsFoot: 'COMMIT, exit 0',
           factsRows: [
@@ -99,7 +99,7 @@ export const ptBr: SiteCopy = {
           id: 'fenced',
           label: 'Claim barrado',
           exitBadge: 'exit 4',
-          command: '$ olor stage submit stage_01a1... --claim-id claim_01a1... \\\n    --generation 1 --outcome succeeded \\\n    --idempotency-key submit-a-1 --actor worker-a',
+          command: '$ olor stage submit stage_01a1... --claim-id claim_01a1... \\\n    --generation 1 --outcome succeeded \\\n    --no-evidence --reason "apenas docs" \\\n    --idempotency-key submit-a-1 --actor worker-a \\\n    --session sess-1 --harness cli',
           factsSummary: 'Claim barrado: olorin.sqlite3 revertido',
           factsFoot: 'ROLLBACK, exit 4',
           factsRows: [
@@ -135,7 +135,7 @@ export const ptBr: SiteCopy = {
       heading: 'Instale',
       lead: 'Binários prontos para Linux e macOS (x86_64, aarch64) e Windows (x86_64), ou compile com Rust 1.100 e git.',
       docsCta: 'Docs',
-      snippet: '# Instala o binário pronto, com SHA-256 verificado, e roda olor migrate\ncurl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh\nolor status --path .\n\n# Registra um repositório e cria uma task já sob claim\nolor repo register --path . --idempotency-key reg-1 --actor me\nolor work create --title "Publicar site" --repository repo_01a1... \\\n  --idempotency-key work-1 --actor me\nolor task create --work work_01a1... --title "Criar docs" \\\n  --simple --claim --idempotency-key task-1 --actor me',
+      snippet: '# Instala o binário pronto, com SHA-256 verificado, e roda olor migrate\ncurl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh\nolor status --path .\n\n# Registra um repositório e cria uma task já sob claim\nexport OLOR_ACTOR=me OLOR_SESSION=sess-1 OLOR_HARNESS=cli\nolor repo register --path . --idempotency-key reg-1\nolor work create --title "Publicar site" --repository repo_01a1... \\\n  --idempotency-key work-1\nolor task create --work work_01a1... --title "Criar docs" \\\n  --simple --claim --idempotency-key task-1',
     },
   },
   docs: {

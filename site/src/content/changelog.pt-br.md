@@ -4,7 +4,7 @@ Schema: v6, envelope v1
 ### Mudanças de comportamento
 - A escrita resolve `--actor`, `--session` e `--harness` de `OLOR_ACTOR`, `OLOR_SESSION` e `OLOR_HARNESS`; sem os três, ela é recusada com `usage` antes de o arquivo de estado ser aberto.
 - `stage submit --outcome blocked` exige `--blocker-class external` e `--unblock-action`; `deprioritized` aponta para `stage defer` e `failed` para `--outcome failed`, que devolve a etapa a `eligible`.
-- `stage defer` exige `--until` ou `--snooze-ms`.
+- `stage defer` e `task defer` exigem `--until` ou `--snooze-ms`.
 - `stage submit --outcome succeeded` exige evidência na tentativa, ou `--no-evidence --reason`, gravado como dispensa.
 - A evidência carrega `--artifact` e `--sha256` nos tipos `frame`, `measurement` e `artifact`, e a evidência posterior ao fechamento é aceita, marcada `late`.
 - `status` informa `blocker_class`, `unblock_action`, `holder`, `claim_age_ms` e `claim_expires_at_ms`.

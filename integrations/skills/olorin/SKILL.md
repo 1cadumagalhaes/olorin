@@ -5,13 +5,13 @@ description: Use olor for multi-step or multi-agent work, task/stage DAGs, defer
 
 # Olorin (`olor`)
 
-Olorin v0.2 uses Schema v6. `olor` records work and validates transitions. It does not run agents or choose the next step. Read state, choose an allowed transition, and write it with a unique idempotency key.
+Olorin v0.3 uses Schema v6. `olor` records work and validates transitions. It does not run agents or choose the next step. Read state, choose an allowed transition, and write it with a unique idempotency key.
 
 ## Envelope and exit codes
 
 Success JSON stores payload in `.result`, never `.data`. Failure JSON stores details in `.error`. Read `error.next_actions` before retrying.
 
-Exit codes: `0` success; `2` usage; `3` not found; `4` conflict or ambiguous; `5` invalid transition; `6` storage, migration, schema, or persisted-data error; `7` not implemented; `8` internal error. `status` can report unavailable storage as a successful read with exit 0.
+Exit codes: `0` success; `2` usage; `3` not found; `4` conflict or ambiguous; `5` invalid transition; `6` storage, migration, schema, or persisted-data error; `7` not implemented; `8` internal error; `10` runnable work remains (`olor gate` only, inside a success envelope). `status` can report unavailable storage as a successful read with exit 0.
 
 ## 1. Orientation and auto-registration
 
@@ -68,7 +68,7 @@ For graph JSON, each stage has a unique `key`, `title`, `required`, and optional
 
 The coordinator creates the DAG, runs `stage claim`, adds evidence, submits stages, and completes the task using validated worker output. Give a worker `stage_id` and `claim_id` only when a long-running subagent must renew or record its own claim.
 
-Use a consistent agent actor such as `<harness>-coordinator` or `reviewer`, never a human username. Every write accepts `--harness` and `--session`; pass both with the idempotency key and actor. Never impersonate another actor to pass an authority check.
+Use a consistent agent actor such as `<harness>-coordinator` or `reviewer`, never a human username. Every write requires `--idempotency-key` plus `--actor`, `--harness`, and `--session` (from flags or `OLOR_ACTOR`, `OLOR_HARNESS`, `OLOR_SESSION`; missing or blank values fail with `usage` / exit 2 before opening storage). Never impersonate another actor to pass an authority check.
 
 Delegate each independent slice separately. Every dispatch must include these three rules:
 
@@ -114,7 +114,7 @@ olor evidence add --attempt <ATT> --kind handoff --inline "<done, changed files,
   ```
 
   `deprioritized` must use `stage defer`; `failed` must use `--outcome failed`. The stage becomes ineligible. Resume only after the blocker clears, with `olor stage claim <STAGE> --resume-blocked --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`.
-- `deferred` means temporary deprioritization, or "agora não". Defer a stage with `olor stage defer <STAGE> --reason "<why>" --expected-stage-version <N> (--snooze-ms <MS> | --until <RFC3339>) [--claim-id <CLAIM> --generation <G>]`. Defer a task with `olor task defer <TASK> --reason "<why>" --expected-version <N> [--snooze-ms <MS> | --until <RFC3339>]`. Add write attribution and a unique key to either command. Snoozes expire by clock on read. Resume early with `stage resume`, `task resume`, or claim with `--resume-deferred`. Required deferred stages still block task completion.
+- `deferred` means temporary deprioritization, or "agora não". Defer a stage with `olor stage defer <STAGE> --reason "<why>" --expected-stage-version <N> (--snooze-ms <MS> | --until <RFC3339>) [--claim-id <CLAIM> --generation <G>]`. Defer a task with `olor task defer <TASK> --reason "<why>" --expected-version <N> (--snooze-ms <MS> | --until <RFC3339>)`. Add write attribution and a unique key to either command. Snoozes expire by clock on read. Resume early with `stage resume`, `task resume`, or claim with `--resume-deferred`. Required deferred stages still block task completion.
 
 Never mark unfinished self-runnable work blocked or deferred.
 
@@ -122,7 +122,7 @@ Never mark unfinished self-runnable work blocked or deferred.
 
 When integration, tests, or review finds a defect or missing work, add required stages with `olor stage graph apply`. Reference existing `stage_<uuid>` values in `depends_on` where a new stage consumes existing work. Do not leave required gaps in prose. Put out-of-scope issues in `olor finding add --repository <REPO> --title "<issue>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`; filter them with `olor finding list --work <WORK>`, `--task <TASK>`, or `--stage <STAGE>`.
 
-Before stopping, re-read `olor status --path .`, optionally with `--work <WORK> --owner <ACTOR>`. Continue while any `eligible`, `submitted`, or `stale` stages remain. Complete the task with `olor task complete <TASK> --expected-version <N> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` only when every required stage is accepted with `evidence_count > 0` and no newly discovered work remains. Stop early only when nothing is runnable: every remaining open stage is `deferred` with `until_ms`, `externally_blocked` with `unblock_action`, or `blocked_by_dependencies` through a chain that ends in one of those checkable states. Do not fabricate a deferral on a transitively blocked stage just to satisfy the rule. Surface each blocker and the exact user action needed.
+Before stopping, re-read `olor status --path .` (optionally with `--work <WORK> --owner <ACTOR>`) and run `olor gate --path .` (pass `--actor <ACTOR>` or set `OLOR_ACTOR` when holding claims). Exit 10 means runnable work remains — continue while any `eligible`, `submitted`, or `stale` stages (or your own live claim) remain. Complete the task with `olor task complete <TASK> --expected-version <N> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>` only when every required stage is accepted with evidence (or an explicit `--no-evidence` waiver) and no newly discovered work remains. Exit 0 is the only valid stop: every remaining open stage is `deferred` with `until_ms`, `externally_blocked` with `unblock_action`, `blocked_by_dependencies` through a chain that ends in one of those checkable states, or held under a peer's live claim. Do not fabricate a deferral on a transitively blocked stage just to satisfy the rule. Surface each blocker and the exact user action needed.
 
 ## 3. Worker
 
@@ -183,9 +183,9 @@ Three cases, three different actions:
 
 ## 7. Idempotency and attribution
 
-Every write requires `--idempotency-key <KEY>` and `--actor <NAME>`. Every write also accepts `--harness <NAME>` and `--session <ID>`. Use them uniformly. A key is bound to the command and request bytes. The same key and same request replays the result; a changed request needs a new key. Use a stable key per intended action, including claim generation or attempt where relevant.
+Every write requires `--idempotency-key <KEY>` plus complete attribution (`--actor <NAME>`, `--harness <ID>`, and `--session <ID>`), resolved from flags or `OLOR_ACTOR`, `OLOR_HARNESS`, and `OLOR_SESSION`. Missing or blank values are refused with `usage` (exit 2) before opening storage. A key is bound to the command and request bytes. The same key and same request replays the result; a changed request needs a new key. Use a stable key per intended action, including claim generation or attempt where relevant.
 
-`--actor` determines owner, editor, assignee, claim-holder, and approver checks. Never pass an actor you are not. Read verbs take no key or actor and never write ledger state; the local telemetry writer still appends one event to `<state_root>/olorin-telemetry/events.jsonl` unless `OLOR_TELEMETRY=0` disables it.
+`--actor` determines owner, editor, assignee, claim-holder, and approver checks. Never pass an actor you are not. Read verbs take no key or attribution and never write ledger state (`olor gate --actor` is the one read-verb exception: a filter for whose live claims hold the turn, also reading `OLOR_ACTOR`); the local telemetry writer still appends one event to `<state_root>/olorin-telemetry/events.jsonl` unless `OLOR_TELEMETRY=0` disables it.
 
 ## 8. Solo trivial shortcut
 
@@ -193,11 +193,12 @@ Use this only for a single trivial step with no review or delegation. Otherwise 
 
 ```sh
 olor task create --work <WORK> --title "<what>" --simple --claim --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+olor evidence add --attempt <ATT> --kind test --inline "<command, exit status, and result>" --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
 olor stage submit <STAGE> --claim-id <CLAIM> --generation <G> --outcome succeeded --self-accept --complete-task --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
 ```
 
-`--self-accept` is valid only when the actor is the effective approver. Attach evidence before submission when the work needs proof.
+`--self-accept` is valid only when the actor is the effective approver. Evidence (via `olor evidence add`) or an explicit waiver (`--no-evidence --reason "..."` on `stage submit`) is mandatory for `--outcome succeeded`.
 
 ## 9. Command reference
 
-`references/commands.md` documents all 49 leaf subcommands, required flags, graph schema, versions, and result fields. Use it when composing any command.
+`references/commands.md` documents all 51 leaf subcommands, required flags, graph schema, versions, and result fields. Use it when composing any command.

@@ -126,8 +126,9 @@ write attempt is `invalid_transition` / exit 5 with
 `details.reason = "task_closed"`, `details.task_status`, and `details.task_id`.
 
 `task complete` is owner-only. `task fail`, `task cancel` and
-`task complete` all require `--expected-version`, `--idempotency-key` and
-`--actor`.
+`task complete` all require `--expected-version`, `--idempotency-key`, and
+complete write attribution (`--actor`, `--session`, `--harness`, or
+`OLOR_ACTOR`, `OLOR_SESSION`, `OLOR_HARNESS`).
 
 ---
 
@@ -444,9 +445,13 @@ below.
 
 ### The pre-stop gate and exit 10
 
-`olor gate --path PATH [--explain] [--actor NAME]` is a read verb that answers a decision
-instead of a report: `result.gate` carries `can_stop`, `runnable`, `blocked`,
-`reason`, and (with `--explain`) `explanation`.
+`olor gate --path PATH [--explain] [--actor NAME]` is a read verb (where `--actor`
+also reads `OLOR_ACTOR`) that answers a decision instead of a report:
+`result.gate` carries `can_stop`, `runnable`, `blocked`, `reason`, and (non-null
+only with `--explain`) `explanation`. Every open stage on an open task (both
+`required`
+and `optional`) is evaluated until it is `accepted`, `superseded`, or its parent
+task is closed (`task_closed`).
 
 * `runnable` holds every open stage whose derived state is `eligible`,
   `submitted` (awaiting review), or `stale` (an expired claim to recover).
@@ -454,21 +459,26 @@ instead of a report: `result.gate` carries `can_stop`, `runnable`, `blocked`,
   `blocked_by_dependencies`, and `claimed` (a live lease). Both lists use the
   same shape: `stage_id`, `task_id`, `title`, `required`, `state`, `assignee`,
   `holder`, `claim_age_ms`.
-* `can_stop` is true exactly when every open stage is `deferred` with an
-  `until_ms`, `externally_blocked` with a recorded `unblock_action`,
-  `blocked_by_dependencies` of such a stage, or `accepted`. A deferred stage and
-  an externally blocked stage are therefore classed only when they say how they
-  come back: a deferral without a deadline and an external block without an
-  unblock action (including every pre-v6 blocked attempt) are not classed and
-  hold the gate until the stage is resumed or re-submitted.
+* `can_stop` is true when there are no `runnable` stages, no unclassed
+  `deferred` or `externally_blocked` stages, and no live `claimed` stage held
+  by the resolved `--actor` (`OLOR_ACTOR`). In other words, every open stage is
+  `deferred` with an `until_ms`, `externally_blocked` with a recorded
+  `unblock_action`, `blocked_by_dependencies` of such a stage, `accepted`, or a
+  live `claimed` stage held by a peer (or any live claim when `--actor` /
+  `OLOR_ACTOR` is unset). A deferred stage and an externally blocked stage are
+  therefore classed only when they say how they come back: a deferral without a
+  deadline and an external block without an unblock action (including every
+  pre-v6 blocked attempt) are not classed and hold the gate until the stage is
+  resumed or re-submitted.
 * A **live claim** is the one case the gate answers differently depending on who
-  is asking. With `--actor`, a claim held by that actor holds the gate: settling
-  it is the caller's own work, and ending the turn while holding it is how
-  claims are abandoned. A claim held by anyone else is reported under `blocked`
-  with its holder and age but does not hold the gate — the only action available
-  to the caller is to wait, which ending the turn already does. Without
-  `--actor` the gate cannot tell the two apart, so it reports every live claim
-  and refuses on none of them.
+  is asking. With `--actor` (or `OLOR_ACTOR`), a claim held by that actor holds
+  the gate: settling it is the caller's own work, and ending the turn while
+  holding it is how claims are abandoned. A claim held by anyone else is
+  reported under `blocked` with its holder and age but does not hold the gate —
+  the only action available to the caller is to wait, which ending the turn
+  already does. Without `--actor` (and with `OLOR_ACTOR` unset) the gate cannot
+  tell the two apart, so it reports every live claim and refuses on none of
+  them.
 * `blocked_by_dependencies` never holds the gate by itself: a dependency chain
   ends in an open stage, and any open stage that is not classed already refuses
   on its own. A chain ending in a superseded predecessor can never become
@@ -508,7 +518,7 @@ instead of a report: `result.gate` carries `can_stop`, `runnable`, `blocked`,
 | `defer_until_in_past` | 5 | `task defer` or `stage defer` with `--until` at or before `now` |
 | `blocker_class_deprioritized`, `blocker_class_failed` | 2 | `stage submit` class should instead use `stage defer` or `--outcome failed` |
 | missing `blocker_class`, `unblock_action` | 2 | `stage submit --outcome blocked` requires explicit classification and action |
-| missing `until` | 2 | `stage defer` requires `--until` or `--snooze-ms` |
+| missing `until` | 2 | `stage defer` and `task defer` require `--until` or `--snooze-ms` |
 | `dependency_cycle` | 5 | `stage depends add` or `stage graph apply` that would close a cycle (includes `details.cycle`) |
 | `claim_stale` | 5 | `stage renew` or `stage submit` on an expired lease |
 | `claim_not_stale` | 5 | `stage recover` on a live lease |
@@ -550,8 +560,9 @@ an entity id, and it is stored with the exact request bytes.
   collide.
 
 `--actor`, `--session` and `--harness` are advisory metadata recorded with the
-write. They are not credentials, and `--session` / `--harness` are always
-optional.
+write, not credentials. Every write resolves `--actor`, `--session` and
+`--harness` from flags or `OLOR_ACTOR`, `OLOR_SESSION`, `OLOR_HARNESS` and
+refuses missing or blank values with `usage` (exit 2) before opening storage.
 
 `olor migrate` is deliberately exempt from `--idempotency-key` and `--actor`:
 schema migration is an explicit infrastructure write (additive DDL +

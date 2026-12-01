@@ -111,7 +111,7 @@ export const en = {
           id: 'valid',
           label: 'Valid write',
           exitBadge: 'exit 0',
-          command: '$ olor stage submit stage_01a1... --claim-id claim_01a2... \\\n    --generation 2 --outcome succeeded \\\n    --idempotency-key submit-2 --actor worker-b',
+          command: '$ olor stage submit stage_01a1... --claim-id claim_01a2... \\\n    --generation 2 --outcome succeeded \\\n    --no-evidence --reason "docs only" \\\n    --idempotency-key submit-2 --actor worker-b \\\n    --session sess-2 --harness cli',
           factsSummary: 'Valid write: rows written in olorin.sqlite3 (WAL)',
           factsFoot: 'COMMIT, exit 0',
           factsRows: [
@@ -135,7 +135,7 @@ export const en = {
           id: 'fenced',
           label: 'Fenced claim',
           exitBadge: 'exit 4',
-          command: '$ olor stage submit stage_01a1... --claim-id claim_01a1... \\\n    --generation 1 --outcome succeeded \\\n    --idempotency-key submit-a-1 --actor worker-a',
+          command: '$ olor stage submit stage_01a1... --claim-id claim_01a1... \\\n    --generation 1 --outcome succeeded \\\n    --no-evidence --reason "docs only" \\\n    --idempotency-key submit-a-1 --actor worker-a \\\n    --session sess-1 --harness cli',
           factsSummary: 'Fenced claim: olorin.sqlite3 rolled back',
           factsFoot: 'ROLLBACK, exit 4',
           factsRows: [
@@ -171,7 +171,7 @@ export const en = {
       heading: 'Install',
       lead: 'Prebuilt binaries for Linux and macOS (x86_64, aarch64) and Windows (x86_64), or build with Rust 1.100 and git.',
       docsCta: 'Docs',
-      snippet: '# Install the prebuilt binary, SHA-256 verified, runs olor migrate\ncurl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh\nolor status --path .\n\n# Register a repository and create a claimed task\nolor repo register --path . --idempotency-key reg-1 --actor me\nolor work create --title "Ship site" --repository repo_01a1... \\\n  --idempotency-key work-1 --actor me\nolor task create --work work_01a1... --title "Add docs" \\\n  --simple --claim --idempotency-key task-1 --actor me',
+      snippet: '# Install the prebuilt binary, SHA-256 verified, runs olor migrate\ncurl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh\nolor status --path .\n\n# Register a repository and create a claimed task\nexport OLOR_ACTOR=me OLOR_SESSION=sess-1 OLOR_HARNESS=cli\nolor repo register --path . --idempotency-key reg-1\nolor work create --title "Ship site" --repository repo_01a1... \\\n  --idempotency-key work-1\nolor task create --work work_01a1... --title "Add docs" \\\n  --simple --claim --idempotency-key task-1',
     },
   },
   docs: {
@@ -206,8 +206,8 @@ export const en = {
       command: 'olor migrate\n# {"schema_version":1,"ok":true,"command":"migrate","result":{"applied":true,"from":5,"to":6,"reason":null}}',
       bullets: [
         'The installer runs olor migrate automatically. After cargo install, run olor migrate yourself.',
-        'Reads never migrate. Running olor status against a v4 file exits 6 with migration_required.',
-        'The upgrade is one way. Copy the SQLite file first if you may need to run 0.1.0 again, because 0.1.0 refuses a v5 file with schema_too_new (exit 6).',
+        'Reads never migrate. Running olor status against a v5 file exits 6 with migration_required.',
+        'The upgrade is one way. Copy the SQLite file first if you may need to run 0.2.0 again, because 0.2.0 refuses a v6 file with schema_too_new (exit 6).',
         'On a machine with no database yet, olor migrate exits 0 with storage_not_initialized and creates no file.',
       ],
     },
