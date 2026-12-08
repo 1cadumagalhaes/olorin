@@ -155,15 +155,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::config::{self, LoadedConfig};
 use crate::discovery;
 use crate::error::{ErrorCode, OlorError};
 use crate::idempotency::IdempotencyKey;
 use crate::ids::{
-    AttemptId, ClaimId, FindingId, RepositoryId, StageId, TaskId, WorkItemId, WorktreeId,
+    AttemptId, ClaimId, FindingId, RepositoryId, StageId, TaskId, VerificationRunId,
+    VerificationWaiverId, WorkItemId, WorktreeId,
 };
 use crate::models::{
     AcceptAttemptRequest, ActorMetadata, AddEvidenceBatchRequest, AddEvidenceRequest,
@@ -177,11 +179,12 @@ use crate::models::{
     RemoveStageDependencyRequest, RemoveStageRequest, RenewClaimRequest, RepositoryList,
     ResumeStageRequest, ResumeTaskRequest, SetTaskApproverRequest, SetTaskEditorsRequest,
     StageApproverRequest, StageGraphSpec, SubmitAttemptRequest, SubmitOutcomeKind,
-    SupersedeStageRequest, TaskClosureOutcomeKind, TaskStatusFilter, TransferClaimRequest,
-    UnbindWorktreeRequest, UpdateFindingRequest, WorkItemList, validate_actor,
-    validate_description, validate_evidence_artifact, validate_evidence_kind, validate_external_id,
-    validate_external_system, validate_inline_evidence, validate_optional_reason, validate_reason,
-    validate_reference, validate_source, validate_title, validate_unblock_action,
+    SupersedeStageRequest, TaskClosureOutcomeKind, TaskPolicyRefreshRequest, TaskStatusFilter,
+    TransferClaimRequest, UnbindWorktreeRequest, UpdateFindingRequest, WorkItemList,
+    validate_actor, validate_description, validate_evidence_artifact, validate_evidence_kind,
+    validate_external_id, validate_external_system, validate_inline_evidence,
+    validate_optional_reason, validate_reason, validate_reference, validate_source, validate_title,
+    validate_unblock_action,
 };
 use crate::output::{ErrorDocument, SuccessDocument, render};
 use crate::status;
@@ -203,6 +206,7 @@ pub const COMMAND_WORK_CREATE: &str = "work.create";
 pub const COMMAND_WORK_LIST: &str = "work.list";
 pub const COMMAND_WORK_SHOW: &str = "work.show";
 pub const COMMAND_TASK_CREATE: &str = "task.create";
+pub const COMMAND_TASK_POLICY_REFRESH: &str = "task.policy.refresh";
 pub const COMMAND_TASK_SHOW: &str = "task.show";
 pub const COMMAND_TASK_LIST: &str = "task.list";
 pub const COMMAND_TASK_DEFER: &str = "task.defer";
@@ -242,6 +246,20 @@ pub const COMMAND_REF_ADD: &str = "ref.add";
 pub const COMMAND_REF_LIST: &str = "ref.list";
 pub const COMMAND_WORKTREE_BIND: &str = "worktree.bind";
 pub const COMMAND_WORKTREE_UNBIND: &str = "worktree.unbind";
+pub const COMMAND_VERIFY_IMPORT: &str = "verify.import";
+pub const COMMAND_VERIFY_ASSERT: &str = "verify.assert";
+pub const COMMAND_VERIFY_LIST: &str = "verify.list";
+pub const COMMAND_VERIFY_SHOW: &str = "verify.show";
+pub const COMMAND_VERIFY_RUN: &str = "verify.run";
+pub const COMMAND_VERIFY_BASELINE_SET: &str = "verify.baseline.set";
+pub const COMMAND_VERIFY_BASELINE_SHOW: &str = "verify.baseline.show";
+pub const COMMAND_VERIFY_WAIVER_ADD: &str = "verify.waiver.add";
+pub const COMMAND_VERIFY_WAIVER_REVOKE: &str = "verify.waiver.revoke";
+pub const COMMAND_VERIFY_WAIVER_LIST: &str = "verify.waiver.list";
+pub const COMMAND_CONFIG_VALIDATE: &str = "config.validate";
+pub const COMMAND_CONFIG_EFFECTIVE: &str = "config.effective";
+pub const COMMAND_INIT_PLAN: &str = "init.plan";
+pub const COMMAND_INIT_APPLY: &str = "init.apply";
 
 /// `olor` command line.
 #[derive(Debug, Parser)]
@@ -323,6 +341,34 @@ pub enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
+    /// Validate and inspect repository policy declarations (no database access).
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Import, assert, inspect and govern verification observations (schema v7).
+    Verify {
+        #[command(subcommand)]
+        command: VerifyCommand,
+    },
+    /// Propose or write the starter repository configuration (no database access).
+    Init {
+        /// Plan changes without writing.
+        #[arg(long, conflicts_with = "apply")]
+        plan: bool,
+        /// Apply the candidate; requires --confirm.
+        #[arg(long, conflicts_with = "plan")]
+        apply: bool,
+        /// Confirm the explicit configuration write.
+        #[arg(long, requires = "apply")]
+        confirm: bool,
+        /// Replace an existing configuration file.
+        #[arg(long, requires_all = ["apply", "confirm"])]
+        force: bool,
+        /// Repository root; defaults to the current directory.
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+    },
     /// Stages: local definitions, approver overrides and the task DAG.
     Stage {
         #[command(subcommand)]
@@ -342,6 +388,30 @@ pub enum Command {
     Ref {
         #[command(subcommand)]
         command: RefCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskPolicyCommand {
+    /// Capture the current configured policy as a new immutable revision.
+    Refresh {
+        task: String,
+        #[arg(long, value_name = "N")]
+        expected_version: i64,
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        #[arg(long, value_name = "NAME")]
+        template: Option<String>,
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
+        actor: String,
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
+        session: Option<String>,
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
+        harness: Option<String>,
     },
 }
 
@@ -716,6 +786,346 @@ pub enum WorkCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Validate `.olorin/config.toml` without opening the database.
+    Validate {
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+    },
+    /// Resolve the selected workflow and policy without opening the database.
+    Effective {
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        #[arg(long, value_name = "NAME")]
+        template: Option<String>,
+    },
+}
+
+/// `--format` of `verify import`; every member names an adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum VerifyFormatArg {
+    Sarif,
+    CargoJson,
+    GoTestJson,
+    Junit,
+    Exit,
+    CustomJson,
+}
+
+impl VerifyFormatArg {
+    fn protocol(self) -> crate::config::VerifierProtocol {
+        use crate::config::VerifierProtocol;
+        match self {
+            Self::Sarif => VerifierProtocol::Sarif21,
+            Self::CargoJson => VerifierProtocol::CargoJson,
+            Self::GoTestJson => VerifierProtocol::GoTestJson,
+            Self::Junit => VerifierProtocol::JunitXml,
+            Self::Exit => VerifierProtocol::RawExit,
+            Self::CustomJson => VerifierProtocol::CustomJson,
+        }
+    }
+}
+
+/// Declared `--outcome` of `verify assert`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum VerifyAssertOutcomeArg {
+    Passed,
+    Failed,
+    ExecutionError,
+    Timeout,
+    Unsupported,
+    Skipped,
+}
+
+impl VerifyAssertOutcomeArg {
+    fn outcome(self) -> crate::models::VerificationOutcome {
+        use crate::models::VerificationOutcome;
+        match self {
+            Self::Passed => VerificationOutcome::Passed,
+            Self::Failed => VerificationOutcome::Failed,
+            Self::ExecutionError => VerificationOutcome::ExecutionError,
+            Self::Timeout => VerificationOutcome::Timeout,
+            Self::Unsupported => VerificationOutcome::Unsupported,
+            Self::Skipped => VerificationOutcome::Skipped,
+        }
+    }
+}
+
+/// Declared `--class` of `verify assert`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum VerificationClassArg {
+    Command,
+    TraceMatch,
+    BoundedCheck,
+    ExhaustiveModel,
+    InductiveProof,
+}
+
+impl VerificationClassArg {
+    fn class(self) -> crate::config::VerificationClass {
+        use crate::config::VerificationClass;
+        match self {
+            Self::Command => VerificationClass::Command,
+            Self::TraceMatch => VerificationClass::TraceMatch,
+            Self::BoundedCheck => VerificationClass::BoundedCheck,
+            Self::ExhaustiveModel => VerificationClass::ExhaustiveModel,
+            Self::InductiveProof => VerificationClass::InductiveProof,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VerifyCommand {
+    /// Import one CI report as a point-in-time observation (write verb).
+    Import(Box<VerifyImportArgs>),
+    /// Execute one declared verifier explicitly and record the observation.
+    Run(Box<VerifyRunArgs>),
+    /// Record an explicit agent assertion without executing anything (write).
+    Assert(Box<VerifyAssertArgs>),
+    /// List persisted verification runs, newest first (read-only).
+    List {
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        #[arg(long = "repository", value_name = "REPO_ID")]
+        repository: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        verifier: Option<String>,
+        #[arg(long, value_name = "STAGE_ID")]
+        stage: Option<String>,
+        #[arg(long, value_name = "ATTEMPT_ID")]
+        attempt: Option<String>,
+        #[arg(long, default_value_t = 50, allow_hyphen_values = true)]
+        limit: i64,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Show one persisted run with its bounded formal facts (read-only).
+    Show {
+        run: String,
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        #[arg(long = "repository", value_name = "REPO_ID")]
+        repository: Option<String>,
+    },
+    /// Govern append-only verification baselines.
+    Baseline {
+        #[command(subcommand)]
+        command: VerifyBaselineCommand,
+    },
+    /// Govern verification waivers.
+    Waiver {
+        #[command(subcommand)]
+        command: VerifyWaiverCommand,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyImportArgs {
+    verifier: String,
+    #[arg(long, value_name = "PATH")]
+    path: Option<PathBuf>,
+    #[arg(long = "repository", value_name = "REPO_ID")]
+    repository: Option<String>,
+    #[arg(long, value_enum)]
+    format: VerifyFormatArg,
+    #[arg(long, value_name = "PATH", conflicts_with = "exit_code")]
+    report: Option<PathBuf>,
+    #[arg(long = "exit-code", value_name = "N", allow_hyphen_values = true)]
+    exit_code: Option<i32>,
+    #[arg(long, value_name = "STAGE_ID")]
+    stage: Option<String>,
+    #[arg(long = "claim-id", value_name = "CLAIM_ID")]
+    claim_id: Option<String>,
+    #[arg(long, value_name = "N", allow_hyphen_values = true)]
+    generation: Option<i64>,
+    #[arg(long, value_name = "ATTEMPT_ID")]
+    attempt: Option<String>,
+    #[arg(long = "formal-meta", value_name = "PATH")]
+    formal_meta: Option<PathBuf>,
+    #[arg(long, value_name = "KEY")]
+    idempotency_key: String,
+    #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
+    actor: String,
+    #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
+    session: Option<String>,
+    #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
+    harness: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyRunArgs {
+    verifier: String,
+    #[arg(long, value_name = "PATH")]
+    path: Option<PathBuf>,
+    #[arg(long = "repository", value_name = "REPO_ID")]
+    repository: Option<String>,
+    #[arg(long, value_name = "STAGE_ID")]
+    stage: Option<String>,
+    #[arg(long = "claim-id", value_name = "CLAIM_ID")]
+    claim_id: Option<String>,
+    #[arg(long, value_name = "N", allow_hyphen_values = true)]
+    generation: Option<i64>,
+    #[arg(long)]
+    no_reuse: bool,
+    #[arg(long, value_name = "KEY")]
+    idempotency_key: String,
+    #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
+    actor: String,
+    #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
+    session: Option<String>,
+    #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
+    harness: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyAssertArgs {
+    verifier: String,
+    #[arg(long, value_name = "PATH")]
+    path: Option<PathBuf>,
+    #[arg(long = "repository", value_name = "REPO_ID")]
+    repository: Option<String>,
+    #[arg(long, value_enum)]
+    outcome: VerifyAssertOutcomeArg,
+    #[arg(long, value_name = "TEXT")]
+    reason: String,
+    #[arg(long, value_enum, value_name = "CLASS")]
+    class: Option<VerificationClassArg>,
+    #[arg(long = "exploration-complete")]
+    exploration_complete: bool,
+    #[arg(
+        long = "formal-json",
+        value_name = "JSON",
+        conflicts_with = "formal_file"
+    )]
+    formal_json: Option<String>,
+    #[arg(long = "formal-file", value_name = "PATH")]
+    formal_file: Option<PathBuf>,
+    #[arg(long, value_name = "STAGE_ID")]
+    stage: Option<String>,
+    #[arg(long = "claim-id", value_name = "CLAIM_ID")]
+    claim_id: Option<String>,
+    #[arg(long, value_name = "N", allow_hyphen_values = true)]
+    generation: Option<i64>,
+    #[arg(long, value_name = "ATTEMPT_ID")]
+    attempt: Option<String>,
+    #[arg(long, value_name = "KEY")]
+    idempotency_key: String,
+    #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
+    actor: String,
+    #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
+    session: Option<String>,
+    #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
+    harness: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VerifyBaselineCommand {
+    /// Seed a new append-only baseline revision from one eligible run.
+    Set {
+        verifier: String,
+        #[arg(long, value_name = "VRUN_ID")]
+        run: String,
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        #[arg(long = "repository", value_name = "REPO_ID")]
+        repository: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
+        actor: String,
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
+        session: Option<String>,
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Show the latest revision, or one pinned revision, of a baseline history.
+    Show {
+        verifier: String,
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        #[arg(long = "repository", value_name = "REPO_ID")]
+        repository: Option<String>,
+        #[arg(long, value_name = "N", allow_hyphen_values = true)]
+        revision: Option<i64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VerifyWaiverCommand {
+    /// Grant one waiver from an allowed declaration rule (write verb).
+    Add {
+        verifier: String,
+        #[arg(long, value_name = "TASK_ID")]
+        task: String,
+        #[arg(long, value_name = "STAGE_ID")]
+        stage: Option<String>,
+        #[arg(long, value_name = "IDENTITY")]
+        identity: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        scope: String,
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        #[arg(
+            long = "expires-at",
+            value_name = "RFC3339",
+            conflicts_with = "permanent"
+        )]
+        expires_at: Option<String>,
+        #[arg(long)]
+        permanent: bool,
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        #[arg(long = "repository", value_name = "REPO_ID")]
+        repository: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
+        actor: String,
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
+        session: Option<String>,
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// Revoke one waiver while preserving its grant history (write verb).
+    Revoke {
+        waiver: String,
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        #[arg(long = "repository", value_name = "REPO_ID")]
+        repository: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: String,
+        #[arg(long, env = "OLOR_ACTOR", value_name = "NAME")]
+        actor: String,
+        #[arg(long, env = "OLOR_SESSION", value_name = "ID")]
+        session: Option<String>,
+        #[arg(long, env = "OLOR_HARNESS", value_name = "ID")]
+        harness: Option<String>,
+    },
+    /// List waivers oldest first, including revoked ones unless filtered (read).
+    List {
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        #[arg(long = "repository", value_name = "REPO_ID")]
+        repository: Option<String>,
+        #[arg(long, value_name = "KEY")]
+        verifier: Option<String>,
+        #[arg(long, value_name = "STAGE_ID")]
+        stage: Option<String>,
+        #[arg(long = "include-revoked")]
+        include_revoked: bool,
+        #[arg(long, default_value_t = 50, allow_hyphen_values = true)]
+        limit: i64,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum TaskCommand {
     /// Create one task under an existing work item (the write verb).
     ///
@@ -758,12 +1168,23 @@ pub enum TaskCommand {
         /// Default actor allowed to approve stages.
         #[arg(long, value_name = "ACTOR")]
         approver: Option<String>,
+        /// Select a named workflow; conflicts with task-shape shortcuts.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["simple", "claim", "lease_ms", "graph_file", "graph_json"])]
+        template: Option<String>,
+        /// Path used to load repository configuration; defaults to the current directory.
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
         /// Read the stage graph specification from a JSON file.
         #[arg(long, value_name = "PATH", conflicts_with = "graph_json", conflicts_with_all = ["simple", "claim", "lease_ms"])]
         graph_file: Option<PathBuf>,
         /// Provide the stage graph specification as JSON text.
         #[arg(long, value_name = "JSON", conflicts_with = "graph_file", conflicts_with_all = ["simple", "claim", "lease_ms"])]
         graph_json: Option<String>,
+    },
+    /// Manage the task's immutable policy snapshot.
+    Policy {
+        #[command(subcommand)]
+        command: TaskPolicyCommand,
     },
     /// List tasks with optional status and ownership filters.
     List {
@@ -1414,6 +1835,9 @@ pub enum StageCommand {
     Submit {
         /// Stage id in canonical text form.
         stage: String,
+        /// Directory used to resolve the physical Git context and fingerprint.
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
         /// Claim the caller holds, in canonical text form.
         #[arg(long, value_name = "CLAIM_ID")]
         claim_id: String,
@@ -1458,6 +1882,9 @@ pub enum StageCommand {
     Accept {
         /// Stage id in canonical text form.
         stage: String,
+        /// Directory used to resolve the physical Git context and fingerprint.
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
         /// Attempt awaiting review, in canonical text form.
         #[arg(long, value_name = "ATTEMPT_ID")]
         attempt: String,
@@ -1786,6 +2213,1999 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
     }
 }
 
+/// Resolve every required verifier of a stage review before the transaction.
+///
+/// This is the only fingerprint call site for `stage submit` / `stage accept`;
+/// it runs after the read-only receipt preflight and never inside a write
+/// transaction. Artifact bytes are SHA-verified here as well.
+fn stage_verification_preflight(
+    database: &Database,
+    stage_id: StageId,
+    attempt_id: Option<AttemptId>,
+    claim_id: Option<ClaimId>,
+    generation: Option<Generation>,
+    verification_path: Option<PathBuf>,
+    db_path_override: Option<&Path>,
+) -> Result<Option<crate::verify::policy::PreparedPolicy>, OlorError> {
+    let detail = database.describe_stage(stage_id)?;
+    let snapshot = match database.latest_task_policy_snapshot(detail.stage.task_id)? {
+        Some(snapshot) => snapshot,
+        None => return Ok(None),
+    };
+    let rules = crate::verify::policy::required_rules(&snapshot, stage_id)?;
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    let (attempt_id, claim_id, generation) = match attempt_id {
+        Some(attempt_id) => {
+            let attempt = detail
+                .attempts
+                .iter()
+                .find(|attempt| attempt.id == attempt_id)
+                .ok_or_else(|| {
+                    OlorError::not_found(AttemptId::ENTITY, attempt_id)
+                        .with_detail("reason", json!("unknown_attempt"))
+                })?;
+            (attempt.id, Some(attempt.claim_id), Some(attempt.generation))
+        }
+        None => {
+            let claim = detail.open_claim.ok_or_else(|| {
+                OlorError::invalid_transition("the stage has no open claim")
+                    .with_detail("reason", json!("claim_not_open"))
+            })?;
+            if claim_id.is_some_and(|claim_id| claim.id != claim_id)
+                || generation.is_some_and(|generation| claim.generation != generation)
+            {
+                return Err(OlorError::invalid_transition(
+                    "the claim fence does not match the live claim",
+                )
+                .with_detail("reason", json!("claim_fence_mismatch")));
+            }
+            (claim.attempt_id, Some(claim.id), Some(claim.generation))
+        }
+    };
+    let target = resolve_path(verification_path)?;
+    validate_optional_path(&target)?;
+    let git = discovery::inspect(&target)?;
+    let context = database.read_snapshot(|database| status::resolve_context(database, &git))?;
+    let crate::models::ContextResolution::Registered {
+        repository,
+        worktree,
+        ..
+    } = context
+    else {
+        return Err(
+            OlorError::not_found("repository", target.display().to_string())
+                .with_detail("reason", json!("repository_not_registered")),
+        );
+    };
+    let artifact_root = crate::paths::resolve_artifact_dir(db_path_override)?;
+    let binding = crate::verify::policy::PolicyBinding {
+        repository_id: repository.id,
+        worktree_id: worktree.map(|worktree| worktree.id),
+        task_id: detail.stage.task_id,
+        stage_id,
+        attempt_id: Some(attempt_id),
+        claim_id,
+        generation,
+    };
+    let mut verifiers = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let runs = database.list_verification_runs(&crate::models::ListVerificationRunsFilter {
+            repository_id: Some(repository.id),
+            verifier_key: Some(rule.verifier_key.clone()),
+            task_id: Some(detail.stage.task_id),
+            stage_id: Some(stage_id),
+            limit: 200,
+            ..crate::models::ListVerificationRunsFilter::default()
+        })?;
+        let run = runs
+            .runs
+            .into_iter()
+            .find(|run| run.binding.attempt_id == Some(attempt_id));
+        // The comparison fingerprint must use the run's own freshness mode:
+        // `point_in_time_import` for imports/assertions, `pre_post_hash` for
+        // observed runs.
+        let freshness_mode = run
+            .as_ref()
+            .map_or("point_in_time_import", |run| run.freshness_mode.as_str());
+        let fingerprint =
+            crate::verify::fingerprint::compute(&crate::verify::fingerprint::FingerprintRequest {
+                path: &target,
+                repository_id: repository.id,
+                worktree_id: binding.worktree_id,
+                scope: &rule.input_scope,
+                scope_declared: true,
+                definition_sha256: &rule.definition_sha256,
+                adapter_version: &rule.adapter_version,
+                tool_version: None,
+                resolved_executable: None,
+                freshness_mode,
+                artifact_root: Some(&artifact_root),
+            })?;
+        if let Some(run) = run.as_ref() {
+            if let Some(artifact) = run.artifact.as_ref() {
+                crate::verify::artifact::read_verified(
+                    &artifact_root,
+                    &fingerprint.worktree_root,
+                    artifact,
+                )?;
+            }
+            for artifact in &run.artifact_refs {
+                crate::verify::artifact::read_verified(
+                    &artifact_root,
+                    &fingerprint.worktree_root,
+                    artifact,
+                )?;
+            }
+        }
+        let needs_baseline = rule.baseline_policy == config::BaselinePolicy::NoNewFindings;
+        let (baseline_delta, evaluated_baseline_revision) = if needs_baseline {
+            match run.as_ref() {
+                Some(run) => {
+                    let run_artifact = run.artifact.as_ref().ok_or_else(|| {
+                        OlorError::invalid_transition(
+                            "the selected verification run has no report artifact",
+                        )
+                        .with_detail("reason", json!("baseline_run_ineligible"))
+                    })?;
+                    let report = parse_artifact_report(
+                        &artifact_root,
+                        &fingerprint.worktree_root,
+                        run_artifact,
+                        rule.protocol,
+                        rule.verifier_class,
+                    )?;
+                    baseline_delta_for(
+                        database,
+                        &artifact_root,
+                        &fingerprint.worktree_root,
+                        repository.id,
+                        &rule.verifier_key,
+                        rule.protocol,
+                        rule.verifier_class,
+                        &rule.definition_sha256,
+                        &rule.input_scope_digest,
+                        rule.stable_identity,
+                        rule.pinned_baseline_revision,
+                        &report,
+                    )?
+                }
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let waivers =
+            database.list_verification_waivers(&crate::models::ListVerificationWaiversFilter {
+                repository_id: Some(repository.id),
+                task_id: Some(detail.stage.task_id),
+                verifier_key: Some(rule.verifier_key.clone()),
+                active_only: false,
+                limit: 200,
+                ..crate::models::ListVerificationWaiversFilter::default()
+            })?;
+        verifiers.push(crate::verify::policy::PreparedVerifierPolicy {
+            rule,
+            run,
+            current_input_fingerprint: fingerprint.sha256,
+            baseline_delta: baseline_delta.map(crate::verify::baseline::BaselineDiff::policy_delta),
+            evaluated_baseline_revision,
+            waivers: waivers.waivers,
+        });
+    }
+    Ok(Some(crate::verify::policy::PreparedPolicy {
+        policy_snapshot_revision: snapshot.revision,
+        binding,
+        verifiers,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Verification verbs (schema v7, slice 2)
+// ---------------------------------------------------------------------------
+
+/// Why a verification write cannot resolve its repository context.
+fn verify_repository_context(
+    database: &Database,
+    target: &Path,
+    asserted: Option<RepositoryId>,
+) -> Result<
+    (
+        RepositoryId,
+        Option<WorktreeId>,
+        crate::models::PhysicalGitContext,
+    ),
+    OlorError,
+> {
+    let git = discovery::inspect(target)?;
+    let context = database.read_snapshot(|database| status::resolve_context(database, &git))?;
+    let crate::models::ContextResolution::Registered {
+        repository,
+        worktree,
+        ..
+    } = context
+    else {
+        return Err(
+            OlorError::not_found("repository", json!(target.display().to_string()))
+                .with_detail("reason", json!("repository_not_registered"))
+                .with_next_action(
+                    "register-repository",
+                    format!("olor repo register --path {}", target.display()),
+                ),
+        );
+    };
+    if let Some(asserted) = asserted
+        && asserted != repository.id
+    {
+        return Err(
+            OlorError::usage("--repository does not match the physical Git context")
+                .with_detail("field", json!("repository"))
+                .with_detail("reason", json!("repository_mismatch"))
+                .with_detail("repository_id", json!(asserted.to_string()))
+                .with_detail("git_repository_id", json!(repository.id.to_string())),
+        );
+    }
+    Ok((repository.id, worktree.map(|worktree| worktree.id), git))
+}
+
+/// The declared verifier of one command, resolved from the current config file.
+fn configured_verifier<'a>(
+    loaded: &'a LoadedConfig,
+    key: &str,
+) -> Result<&'a config::VerifierConfig, OlorError> {
+    require_token(key, "verifier")?;
+    loaded.config.verifiers.get(key).ok_or_else(|| {
+        OlorError::usage(format!("unknown verifier: {key}"))
+            .with_detail("field", json!("verifier"))
+            .with_detail("reason", json!("unknown_verifier"))
+            .with_detail("verifier_key", json!(key))
+    })
+}
+
+fn require_token(value: &str, field: &str) -> Result<(), OlorError> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(OlorError::usage(format!("{field} must be nonempty text"))
+            .with_detail("field", json!(field)));
+    }
+    Ok(())
+}
+
+/// Whether the declaration permits an empty scan for this verifier.
+fn allow_empty_scan(loaded: &LoadedConfig, key: &str) -> bool {
+    loaded.config.workflows.values().all(|workflow| {
+        !workflow
+            .policy
+            .required_verifiers
+            .values()
+            .any(|keys| keys.iter().any(|value| value == key))
+            || workflow.policy.allow_empty_scan.contains(key)
+    }) || loaded
+        .config
+        .workflows
+        .values()
+        .any(|workflow| workflow.policy.allow_empty_scan.contains(key))
+}
+
+/// Read one report or sidecar with the shared 50 MiB ceiling.
+fn read_bounded(path: &Path, field: &str) -> Result<Vec<u8>, OlorError> {
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            OlorError::not_found(field, path.display())
+                .with_detail("reason", json!("report_path_not_found"))
+        } else {
+            OlorError::storage(format!("cannot read {field}: {error}"))
+                .with_detail("field", json!(field))
+        }
+    })?;
+    if metadata.len() > crate::verify::MAX_REPORT_BYTES {
+        return Err(
+            OlorError::usage(format!("{field} exceeds the 50 MiB report cap"))
+                .with_detail("field", json!(field))
+                .with_detail("reason", json!("report_too_large")),
+        );
+    }
+    let file = std::fs::File::open(path).map_err(|error| {
+        OlorError::storage(format!("cannot open {field}: {error}"))
+            .with_detail("field", json!(field))
+    })?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(crate::verify::MAX_REPORT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            OlorError::storage(format!("cannot read {field}: {error}"))
+                .with_detail("field", json!(field))
+        })?;
+    if bytes.len() as u64 > crate::verify::MAX_REPORT_BYTES {
+        return Err(
+            OlorError::usage(format!("{field} exceeds the 50 MiB report cap"))
+                .with_detail("field", json!(field))
+                .with_detail("reason", json!("report_too_large")),
+        );
+    }
+    Ok(bytes)
+}
+
+fn run_timestamp_pair(now: Timestamp) -> (Timestamp, Timestamp) {
+    (now, now)
+}
+
+fn count_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn formal_columns(
+    formal: Option<&crate::verify::normalize::FormalMetadata>,
+) -> (
+    Option<serde_json::Value>,
+    Option<serde_json::Value>,
+    Option<serde_json::Value>,
+) {
+    match formal {
+        Some(formal) => (
+            formal.bounds.clone(),
+            Some(json!(formal.assumptions)),
+            Some(json!(formal.counterexamples)),
+        ),
+        None => (None, None, None),
+    }
+}
+
+/// Resolve the optional stage binding of `verify import` / `verify assert`.
+fn resolve_stage_binding(
+    database: &Database,
+    stage: Option<&str>,
+    claim_id: Option<&str>,
+    generation: Option<i64>,
+    attempt: Option<&str>,
+) -> Result<(crate::models::VerificationRunBinding, i64), OlorError> {
+    if stage.is_none() && (claim_id.is_some() || generation.is_some() || attempt.is_some()) {
+        return Err(
+            OlorError::usage("--claim-id, --generation and --attempt require --stage")
+                .with_detail("field", json!("stage")),
+        );
+    }
+    let Some(stage) = stage else {
+        return Ok((crate::models::VerificationRunBinding::default(), 0));
+    };
+    let stage_id = parse_stage_id(stage)?;
+    if claim_id.is_some() != generation.is_some() {
+        return Err(
+            OlorError::usage("--claim-id and --generation must be provided together")
+                .with_detail("field", json!("claim_id, generation")),
+        );
+    }
+    let claim_id = claim_id.map(parse_claim_id).transpose()?;
+    let generation = generation.map(parse_generation).transpose()?;
+    let attempt_id = attempt.map(parse_attempt_id).transpose()?;
+    if claim_id.is_some() && attempt_id.is_some() {
+        return Err(
+            OlorError::usage("--attempt cannot be combined with --claim-id/--generation")
+                .with_detail("field", json!("attempt")),
+        );
+    }
+    if claim_id.is_none() && attempt_id.is_none() {
+        return Err(
+            OlorError::usage("a stage binding needs --claim-id/--generation or --attempt")
+                .with_detail("field", json!("stage")),
+        );
+    }
+    let detail = database.describe_stage(stage_id)?;
+    let mut binding = crate::models::VerificationRunBinding {
+        task_id: Some(detail.stage.task_id),
+        stage_id: Some(stage_id),
+        ..crate::models::VerificationRunBinding::default()
+    };
+    if let (Some(claim_id), Some(generation)) = (claim_id, generation) {
+        let claim = detail.open_claim.ok_or_else(|| {
+            OlorError::invalid_transition("the stage has no open claim")
+                .with_detail("reason", json!("claim_not_open"))
+                .with_detail("stage_id", json!(stage_id.to_string()))
+        })?;
+        if claim.id != claim_id || claim.generation != generation {
+            return Err(OlorError::invalid_transition(
+                "the supplied claim fence is not the live claim of this stage",
+            )
+            .with_detail("reason", json!("claim_fence_mismatch"))
+            .with_detail("stage_id", json!(stage_id.to_string())));
+        }
+        binding.attempt_id = Some(claim.attempt_id);
+        binding.claim_id = Some(claim_id);
+        binding.generation = Some(generation);
+    } else if let Some(attempt_id) = attempt_id {
+        if !detail.attempts.iter().any(|item| item.id == attempt_id) {
+            return Err(OlorError::not_found(AttemptId::ENTITY, attempt_id)
+                .with_detail("reason", json!("unknown_attempt"))
+                .with_detail("stage_id", json!(stage_id.to_string())));
+        }
+        binding.attempt_id = Some(attempt_id);
+    }
+    let snapshot_revision = database
+        .latest_task_policy_snapshot(detail.stage.task_id)?
+        .map(|snapshot| snapshot.revision)
+        .unwrap_or(0);
+    binding.policy_snapshot_revision = (snapshot_revision > 0).then_some(snapshot_revision);
+    Ok((binding, snapshot_revision))
+}
+
+/// Parse a report artifact of a persisted run with the run's declared dialect.
+fn parse_artifact_report(
+    artifact_root: &Path,
+    worktree_root: &Path,
+    artifact: &crate::models::VerificationArtifactRef,
+    protocol: config::VerifierProtocol,
+    class: config::VerificationClass,
+) -> Result<crate::verify::normalize::NormalizedReport, OlorError> {
+    let bytes = crate::verify::artifact::read_verified(artifact_root, worktree_root, artifact)?;
+    Ok(crate::verify::adapters::parse(
+        protocol,
+        crate::verify::adapters::ReportInput::new(&bytes, class),
+        None,
+        &[],
+    ))
+}
+
+/// Compute the four-state delta of one report against the latest/pinned baseline.
+#[allow(clippy::too_many_arguments)]
+fn baseline_delta_for(
+    database: &Database,
+    artifact_root: &Path,
+    worktree_root: &Path,
+    repository_id: RepositoryId,
+    verifier_key: &str,
+    protocol: config::VerifierProtocol,
+    class: config::VerificationClass,
+    definition_sha256: &str,
+    input_scope_digest: &str,
+    stable_identity_declared: bool,
+    pinned_revision: Option<i64>,
+    current: &crate::verify::normalize::NormalizedReport,
+) -> Result<(Option<crate::verify::baseline::BaselineDiff>, Option<i64>), OlorError> {
+    let key = crate::models::VerificationBaselineKey {
+        repository_id,
+        verifier_key: verifier_key.to_owned(),
+        definition_sha256: definition_sha256.to_owned(),
+        input_scope_digest: input_scope_digest.to_owned(),
+    };
+    let baseline = match pinned_revision {
+        Some(revision) => database.verification_baseline_at(&key, revision)?,
+        None => database.latest_verification_baseline(&key)?,
+    };
+    let Some(baseline) = baseline else {
+        return Ok((None, None));
+    };
+    let baseline_revision = Some(baseline.revision);
+    let baseline_run = database.verification_run_by_id(baseline.run_id)?;
+    let Some(baseline_artifact) = baseline_run.artifact.as_ref() else {
+        return Ok((None, baseline_revision));
+    };
+    let baseline_report = match parse_artifact_report(
+        artifact_root,
+        worktree_root,
+        baseline_artifact,
+        protocol,
+        class,
+    ) {
+        Ok(report) => report,
+        Err(_) => return Ok((None, baseline_revision)),
+    };
+    let history = database.list_verification_runs(&crate::models::ListVerificationRunsFilter {
+        repository_id: Some(repository_id),
+        verifier_key: Some(verifier_key.to_owned()),
+        limit: 200,
+        ..crate::models::ListVerificationRunsFilter::default()
+    })?;
+    let mut intervening = Vec::new();
+    let mut history_known = true;
+    for run in history.runs {
+        if run.id == baseline.run_id || run.started_at_ms < baseline.set_at_ms {
+            continue;
+        }
+        if run.eligibility != Some(crate::models::VerificationEligibility::Valid)
+            || run.outcome != Some(crate::models::VerificationOutcome::Passed)
+        {
+            continue;
+        }
+        let Some(artifact) = run.artifact.as_ref() else {
+            history_known = false;
+            continue;
+        };
+        match parse_artifact_report(artifact_root, worktree_root, artifact, protocol, class) {
+            Ok(report) if report.complete => intervening.push(report),
+            _ => history_known = false,
+        }
+    }
+    Ok((
+        crate::verify::baseline::delta(
+            current,
+            &baseline_report,
+            &intervening,
+            stable_identity_declared,
+            history_known,
+        ),
+        baseline_revision,
+    ))
+}
+
+fn emit_verification_run_with(
+    command: &str,
+    record: &crate::models::VerificationRunRecord,
+    replayed: bool,
+    delta: Option<crate::verify::baseline::BaselineDiff>,
+) -> SuccessExit {
+    let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
+    if let serde_json::Value::Object(object) = &mut value {
+        object.insert("replayed".to_owned(), json!(replayed));
+        object.insert(
+            "baseline_delta".to_owned(),
+            delta.map_or(serde_json::Value::Null, |delta| {
+                json!({
+                    "new": delta.new,
+                    "reintroduced": delta.reintroduced,
+                    "unchanged": delta.unchanged,
+                    "fixed": delta.fixed,
+                    "stable_identity": delta.stable_identity,
+                })
+            }),
+        );
+    }
+    emit_success(command, &json!({ "verification_run": value }))
+}
+
+/// Derived orphan view: a `running` row whose recorded PID is provably absent.
+///
+/// Unknown liveness fails closed (`false`): no read-side mutation, no cleanup.
+fn verification_run_orphaned(record: &crate::models::VerificationRunRecord) -> bool {
+    if record.lifecycle != crate::models::VerificationRunLifecycle::Running {
+        return false;
+    }
+    let Some(pid) = record.runner_pid else {
+        return false;
+    };
+    runner_replaced(pid, record.runner_start_token.as_deref())
+}
+
+/// Whether the recorded runner is provably absent or its PID now belongs to a
+/// different process. On Linux the kernel start-time token disambiguates PID
+/// reuse; elsewhere absence alone is the safe signal.
+#[cfg(target_os = "linux")]
+fn runner_replaced(pid: i64, token: Option<&str>) -> bool {
+    if process_absent(pid) {
+        return true;
+    }
+    let Some(token) = token else {
+        return false;
+    };
+    if token.is_empty() || token.starts_with("posix:") || token.starts_with("windows:") {
+        return false;
+    }
+    linux_process_start_token(pid).is_some_and(|current| current != token)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn runner_replaced(pid: i64, _token: Option<&str>) -> bool {
+    process_absent(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_start_token(pid: i64) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 2..];
+    rest.split_whitespace().nth(19).map(str::to_owned)
+}
+
+#[cfg(unix)]
+fn process_absent(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn process_absent(_pid: i64) -> bool {
+    false
+}
+
+fn emit_verify_run(
+    record: &crate::models::VerificationRunRecord,
+    replayed: bool,
+    reused: bool,
+) -> SuccessExit {
+    let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
+    if let serde_json::Value::Object(object) = &mut value {
+        object.insert("replayed".to_owned(), json!(replayed));
+        object.insert("reused".to_owned(), json!(reused));
+        object.insert(
+            "orphaned".to_owned(),
+            json!(verification_run_orphaned(record)),
+        );
+    }
+    emit_success(COMMAND_VERIFY_RUN, &json!({ "verification_run": value }))
+}
+
+/// Whether the applicable workflow asks for `reuse=unchanged_inputs` on a key.
+fn verifier_reuses_unchanged_inputs(loaded: &LoadedConfig, key: &str) -> bool {
+    loaded.config.workflows.values().any(|workflow| {
+        matches!(
+            workflow.policy.reuse.get(key),
+            Some(config::ReusePolicy::UnchangedInputs)
+        )
+    })
+}
+
+/// Latest finished, complete, artifact-verified pass of exactly this input.
+#[allow(clippy::too_many_arguments)]
+fn reusable_verification_run(
+    database: &Database,
+    artifact_root: &Path,
+    worktree_root: &Path,
+    repository_id: RepositoryId,
+    verifier_key: &str,
+    definition_sha256: &str,
+    input_scope_digest: &str,
+    fingerprint: &str,
+) -> Result<Option<crate::models::VerificationRunRecord>, OlorError> {
+    let list = database.list_verification_runs(&crate::models::ListVerificationRunsFilter {
+        repository_id: Some(repository_id),
+        verifier_key: Some(verifier_key.to_owned()),
+        lifecycle: Some(crate::models::VerificationRunLifecycle::Finished),
+        limit: 20,
+        ..crate::models::ListVerificationRunsFilter::default()
+    })?;
+    for run in list.runs {
+        if run.definition_sha256 != definition_sha256
+            || run.input_scope_digest.as_deref() != Some(input_scope_digest)
+            || run.eligibility != Some(crate::models::VerificationEligibility::Valid)
+            || run.outcome != Some(crate::models::VerificationOutcome::Passed)
+            || !run.complete
+            || run.post_fingerprint.as_deref() != Some(fingerprint)
+        {
+            continue;
+        }
+        let mut verified = true;
+        if let Some(artifact) = run.artifact.as_ref()
+            && crate::verify::artifact::verify(artifact_root, worktree_root, artifact).is_err()
+        {
+            verified = false;
+        }
+        for artifact in &run.artifact_refs {
+            if crate::verify::artifact::verify(artifact_root, worktree_root, artifact).is_err() {
+                verified = false;
+            }
+        }
+        if verified {
+            return Ok(Some(run));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_run(
+    args: Box<VerifyRunArgs>,
+    db_path_override: Option<PathBuf>,
+) -> Result<SuccessExit, OlorError> {
+    let idempotency_key = parse_idempotency_key(&args.idempotency_key)?;
+    let actor = ActorMetadata::parse(args.actor, args.session, args.harness)?;
+    let target = resolve_path(args.path)?;
+    validate_optional_path(&target)?;
+    let repository_assertion = args
+        .repository
+        .as_deref()
+        .map(parse_repository_id)
+        .transpose()?;
+    let loaded = LoadedConfig::load(&target)?.ok_or_else(|| {
+        OlorError::usage("verify run requires .olorin/config.toml")
+            .with_detail("field", json!("path"))
+            .with_detail("reason", json!("config_required"))
+    })?;
+    let verifier = configured_verifier(&loaded, &args.verifier)?.clone();
+    let definition_sha256 = config::verifier_definition_sha256(&args.verifier, &verifier);
+    let adapter_version = crate::verify::adapters::adapter_version(verifier.protocol);
+    let scope_digest = config::verifier_input_scope_digest(&verifier);
+
+    let db_path = resolve_db_path(db_path_override.as_deref())?;
+    let artifact_root = crate::paths::resolve_artifact_dir(db_path_override.as_deref())?;
+    let mut database = Database::open_read_write(&db_path)?;
+    let (repository_id, worktree_id, git) =
+        verify_repository_context(&database, &target, repository_assertion)?;
+    let worktree_root = match &git.location {
+        crate::models::GitLocation::Worktree { root, .. } => PathBuf::from(root),
+        _ => {
+            return Err(
+                OlorError::usage("verify run requires a worktree, not a bare repository")
+                    .with_detail("field", json!("path"))
+                    .with_detail("reason", json!("worktree_required")),
+            );
+        }
+    };
+    let (binding, snapshot_revision) = resolve_stage_binding(
+        &database,
+        args.stage.as_deref(),
+        args.claim_id.as_deref(),
+        args.generation,
+        None,
+    )?;
+    let verifier_revision = Version::new(i64::from(verifier.revision))
+        .map_err(|error| OlorError::internal(error.message().to_owned()))?;
+    let freshness_mode = crate::models::VerificationFreshnessMode::PrePostHash;
+
+    let start = |pre_fingerprint: Option<String>,
+                 tool_version: Option<String>|
+     -> Result<crate::models::VerificationRunStart, OlorError> {
+        Ok(crate::models::VerificationRunStart {
+            repository_id,
+            worktree_id,
+            verifier_key: args.verifier.clone(),
+            verifier_revision,
+            definition_sha256: definition_sha256.clone(),
+            tool_version,
+            adapter_version: adapter_version.to_owned(),
+            binding: binding.clone(),
+            freshness_mode,
+            verification_class: verifier.verification_class,
+            exploration_complete: None,
+            scope_declared: true,
+            scope_complete: true,
+            pre_fingerprint,
+            input_scope_digest: Some(scope_digest.clone()),
+            started_at_ms: Timestamp::now()?,
+        })
+    };
+    let request =
+        |start: crate::models::VerificationRunStart| crate::models::BeginVerificationRunRequest {
+            idempotency_key: idempotency_key.clone(),
+            actor: actor.clone(),
+            start,
+        };
+
+    // Read-only receipt preflight before any hashing, resolution or probe: a
+    // same-key retry reports the existing run and never respawns.
+    if let Some(outcome) =
+        database.begin_verification_run_preflight(&request(start(None, None)?))?
+    {
+        let record = outcome.verification_run;
+        return Ok(emit_verify_run(&record, true, false));
+    }
+
+    let prepared = crate::verify::runner::prepare(&verifier, &worktree_root)?;
+    let resolved_program = prepared.program().to_path_buf();
+    let tool_version = crate::verify::runner::probe_version(&verifier, &worktree_root);
+    let fingerprint =
+        crate::verify::fingerprint::compute(&crate::verify::fingerprint::FingerprintRequest {
+            path: &target,
+            repository_id,
+            worktree_id,
+            scope: &verifier.input_scope,
+            scope_declared: true,
+            definition_sha256: &definition_sha256,
+            adapter_version,
+            tool_version: tool_version.as_deref(),
+            resolved_executable: Some(prepared.program()),
+            freshness_mode: "pre_post_hash",
+            artifact_root: Some(&artifact_root),
+        })?;
+    if fingerprint.input_scope_digest != scope_digest {
+        return Err(OlorError::internal(
+            "fingerprint input scope digest disagrees with the verifier definition",
+        )
+        .with_detail("field", json!("input_scope")));
+    }
+
+    if !args.no_reuse
+        && verifier_reuses_unchanged_inputs(&loaded, &args.verifier)
+        && let Some(run) = reusable_verification_run(
+            &database,
+            &artifact_root,
+            &fingerprint.worktree_root,
+            repository_id,
+            &args.verifier,
+            &definition_sha256,
+            &fingerprint.input_scope_digest,
+            &fingerprint.sha256,
+        )?
+    {
+        return Ok(emit_verify_run(&run, false, true));
+    }
+
+    let start_request = request(crate::models::VerificationRunStart {
+        repository_id,
+        worktree_id,
+        verifier_key: args.verifier.clone(),
+        verifier_revision,
+        definition_sha256: definition_sha256.clone(),
+        tool_version: tool_version.clone(),
+        adapter_version: adapter_version.to_owned(),
+        binding: binding.clone(),
+        freshness_mode,
+        verification_class: verifier.verification_class,
+        exploration_complete: None,
+        scope_declared: fingerprint.scope_declared,
+        scope_complete: fingerprint.scope_complete,
+        pre_fingerprint: Some(fingerprint.sha256.clone()),
+        input_scope_digest: Some(fingerprint.input_scope_digest.clone()),
+        started_at_ms: Timestamp::now()?,
+    });
+    let begun = database.begin_verification_run(&start_request)?;
+    if begun.replayed {
+        let record = begun.verification_run;
+        return Ok(emit_verify_run(&record, true, false));
+    }
+
+    let running = match crate::verify::runner::spawn(prepared) {
+        Ok(running) => running,
+        Err(error) => {
+            let reason = error
+                .details()
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("spawn_failed")
+                .to_owned();
+            let finish = crate::models::VerificationRunFinish {
+                outcome: crate::models::VerificationOutcome::ExecutionError,
+                eligibility: crate::models::VerificationEligibility::Ineligible,
+                complete: false,
+                scope_complete: false,
+                reusable: false,
+                finished_at_ms: Timestamp::now()?,
+                duration_ms: 0,
+                post_fingerprint: None,
+                errors: 0,
+                warnings: 0,
+                notes: 0,
+                policy_verdict: crate::models::PolicyVerdict::NotEvaluated,
+                reason: Some(reason),
+                artifact: None,
+                artifact_refs: Vec::new(),
+                bounds: None,
+                assumptions: None,
+                counterexamples: None,
+                exit_code: None,
+                signal: None,
+            };
+            let receipt = crate::storage::ProvisionalReceipt {
+                key: idempotency_key.as_str(),
+                operation: crate::storage::RUN_OPERATION,
+                request_bytes: &crate::storage::begin_run_request_bytes(&start_request)?,
+            };
+            let record = database.finish_verification_run_with_receipt(
+                begun.verification_run.id,
+                &finish,
+                &receipt,
+            )?;
+            return Ok(emit_verify_run(&record, false, false));
+        }
+    };
+    let pid = i64::from(running.pid());
+    let token = running.start_token();
+    let _stamped =
+        database.stamp_verification_run_runner(begun.verification_run.id, pid, &token)?;
+
+    let output = running.collect();
+    let timed_out = output.timed_out;
+    let output_truncated = output.stdout.truncated || output.stderr.truncated;
+    let spawn_error = output.spawn_error.is_some();
+    if spawn_error {
+        // Defensive: the platform layer returns spawn errors before a Running
+        // exists, so this branch is only reachable if a future backend reports
+        // a late failure. Record it as an execution error, never as passed.
+    }
+
+    let post_fingerprint =
+        crate::verify::fingerprint::compute(&crate::verify::fingerprint::FingerprintRequest {
+            path: &target,
+            repository_id,
+            worktree_id,
+            scope: &verifier.input_scope,
+            scope_declared: true,
+            definition_sha256: &definition_sha256,
+            adapter_version,
+            tool_version: tool_version.as_deref(),
+            resolved_executable: Some(resolved_program.as_path()),
+            freshness_mode: "pre_post_hash",
+            artifact_root: Some(&artifact_root),
+        })
+        .ok()
+        .map(|fingerprint| fingerprint.sha256);
+
+    let exit_code_for_adapter = output.exit_code.and_then(|code| i32::try_from(code).ok());
+    let report = crate::verify::adapters::parse(
+        verifier.protocol,
+        crate::verify::adapters::ReportInput::new(
+            &output.stdout.bytes,
+            verifier.verification_class,
+        ),
+        exit_code_for_adapter,
+        &verifier.success_exit_codes,
+    );
+
+    let (outcome, mut reason) = if timed_out {
+        (
+            crate::models::VerificationOutcome::Timeout,
+            Some("timed_out".to_owned()),
+        )
+    } else if output_truncated {
+        (
+            crate::models::VerificationOutcome::ExecutionError,
+            Some("output_cap_exceeded".to_owned()),
+        )
+    } else if spawn_error {
+        (
+            crate::models::VerificationOutcome::ExecutionError,
+            Some("spawn_failed".to_owned()),
+        )
+    } else {
+        let outcome = match report.effective_outcome() {
+            crate::verify::normalize::NormalizedOutcome::Passed => {
+                crate::models::VerificationOutcome::Passed
+            }
+            crate::verify::normalize::NormalizedOutcome::Failed => {
+                crate::models::VerificationOutcome::Failed
+            }
+            crate::verify::normalize::NormalizedOutcome::ExecutionError => {
+                crate::models::VerificationOutcome::ExecutionError
+            }
+            crate::verify::normalize::NormalizedOutcome::Timeout => {
+                crate::models::VerificationOutcome::Timeout
+            }
+            crate::verify::normalize::NormalizedOutcome::Unsupported => {
+                crate::models::VerificationOutcome::Unsupported
+            }
+            crate::verify::normalize::NormalizedOutcome::Skipped => {
+                crate::models::VerificationOutcome::Skipped
+            }
+        };
+        (outcome, None)
+    };
+    if verifier.require_complete && !report.complete && reason.is_none() {
+        reason = Some("report_incomplete".to_owned());
+    }
+    if let Some(errno) = output.cleanup_errno {
+        let suffix = format!("process_group_signal_errno={errno}");
+        reason = Some(match reason {
+            Some(reason) => format!("{reason}; {suffix}"),
+            None => suffix,
+        });
+    }
+    let complete = report.complete
+        && !timed_out
+        && !output_truncated
+        && !spawn_error
+        && fingerprint.scope_complete;
+    let mut eligibility = if !complete
+        || !fingerprint.scope_complete
+        || !matches!(
+            outcome,
+            crate::models::VerificationOutcome::Passed | crate::models::VerificationOutcome::Failed
+        ) {
+        crate::models::VerificationEligibility::Ineligible
+    } else if post_fingerprint.as_deref() != Some(fingerprint.sha256.as_str()) {
+        crate::models::VerificationEligibility::Stale
+    } else {
+        crate::models::VerificationEligibility::Valid
+    };
+    if eligibility == crate::models::VerificationEligibility::Valid
+        && !bound_claim_live(&database, &binding)?
+    {
+        eligibility = crate::models::VerificationEligibility::StaleFence;
+        reason = Some("claim_fence_changed".to_owned());
+    }
+    if eligibility == crate::models::VerificationEligibility::Valid {
+        // A complete fresh failing run is a valid observation; only the policy
+        // verdict below distinguishes it.
+        let _ = outcome;
+    }
+
+    let snapshot = match (binding.task_id, snapshot_revision > 0) {
+        (Some(task_id), true) => database.task_policy_snapshot(task_id, snapshot_revision)?,
+        _ => None,
+    };
+    let pinned_revision = snapshot.as_ref().and_then(|snapshot| {
+        crate::verify::policy::pinned_baseline_revision(snapshot, &args.verifier)
+            .ok()
+            .flatten()
+    });
+    let (delta, _evaluated) = if verifier.baseline_policy == config::BaselinePolicy::NoNewFindings {
+        baseline_delta_for(
+            &database,
+            &artifact_root,
+            &fingerprint.worktree_root,
+            repository_id,
+            &args.verifier,
+            verifier.protocol,
+            verifier.verification_class,
+            &definition_sha256,
+            &fingerprint.input_scope_digest,
+            verifier.stable_identity,
+            pinned_revision,
+            &report,
+        )?
+    } else {
+        (None, None)
+    };
+    let blocking_delta = delta
+        .as_ref()
+        .is_some_and(|delta| !delta.stable_identity || delta.new > 0 || delta.reintroduced > 0);
+    let policy_verdict = if eligibility == crate::models::VerificationEligibility::Valid
+        && outcome == crate::models::VerificationOutcome::Passed
+        && !blocking_delta
+    {
+        crate::models::PolicyVerdict::Pass
+    } else {
+        crate::models::PolicyVerdict::Fail
+    };
+    let primary = crate::verify::artifact::put(
+        &artifact_root,
+        &fingerprint.worktree_root,
+        &output.stdout.bytes,
+    )?;
+    let mut artifact_refs = vec![primary.clone()];
+    if !output.stderr.bytes.is_empty() {
+        artifact_refs.push(crate::verify::artifact::put(
+            &artifact_root,
+            &fingerprint.worktree_root,
+            &output.stderr.bytes,
+        )?);
+    }
+    let (bounds, assumptions, counterexamples) = formal_columns(report.formal.as_ref());
+    let count_errors = count_i64(report.counts.errors);
+    let count_warnings = count_i64(report.counts.warnings);
+    let count_notes = count_i64(report.counts.notes);
+    let reusable = fingerprint.reusable
+        && eligibility == crate::models::VerificationEligibility::Valid
+        && complete;
+    let finish = crate::models::VerificationRunFinish {
+        outcome,
+        eligibility,
+        complete,
+        scope_complete: fingerprint.scope_complete,
+        reusable,
+        finished_at_ms: Timestamp::now()?,
+        duration_ms: output.duration_ms,
+        post_fingerprint: post_fingerprint.clone(),
+        errors: count_errors,
+        warnings: count_warnings,
+        notes: count_notes,
+        policy_verdict,
+        reason,
+        artifact: Some(primary),
+        artifact_refs,
+        bounds,
+        assumptions,
+        counterexamples,
+        exit_code: output.exit_code,
+        signal: output.signal,
+    };
+    let receipt = crate::storage::ProvisionalReceipt {
+        key: idempotency_key.as_str(),
+        operation: crate::storage::RUN_OPERATION,
+        request_bytes: &crate::storage::begin_run_request_bytes(&start_request)?,
+    };
+    let record = database.finish_verification_run_with_receipt(
+        begun.verification_run.id,
+        &finish,
+        &receipt,
+    )?;
+    Ok(emit_verify_run(&record, false, false))
+}
+
+fn bound_claim_live(
+    database: &Database,
+    binding: &crate::models::VerificationRunBinding,
+) -> Result<bool, OlorError> {
+    let (Some(stage_id), Some(claim_id), Some(generation)) =
+        (binding.stage_id, binding.claim_id, binding.generation)
+    else {
+        return Ok(true);
+    };
+    let detail = database.describe_stage(stage_id)?;
+    let now = Timestamp::now()?.unix_millis();
+    Ok(detail.open_claim.as_ref().is_some_and(|claim| {
+        claim.id == claim_id
+            && claim.generation == generation
+            && claim.expires_at_ms.unix_millis() > now
+    }))
+}
+
+fn verify_import(
+    args: Box<VerifyImportArgs>,
+    db_path_override: Option<PathBuf>,
+) -> Result<SuccessExit, OlorError> {
+    let protocol = args.format.protocol();
+    if protocol == config::VerifierProtocol::RawExit {
+        if args.exit_code.is_none() {
+            return Err(OlorError::usage("--format exit requires --exit-code")
+                .with_detail("field", json!("exit_code")));
+        }
+        if args.report.is_some() {
+            return Err(OlorError::usage("--format exit does not accept --report")
+                .with_detail("field", json!("report")));
+        }
+    } else if args.report.is_none() {
+        return Err(OlorError::usage("this --format requires --report")
+            .with_detail("field", json!("report")));
+    }
+    let idempotency_key = parse_idempotency_key(&args.idempotency_key)?;
+    let actor = ActorMetadata::parse(args.actor, args.session, args.harness)?;
+    let target = resolve_path(args.path)?;
+    validate_optional_path(&target)?;
+    let repository_assertion = args
+        .repository
+        .as_deref()
+        .map(parse_repository_id)
+        .transpose()?;
+    let loaded = LoadedConfig::load(&target)?.ok_or_else(|| {
+        OlorError::usage("verify import requires .olorin/config.toml")
+            .with_detail("field", json!("path"))
+            .with_detail("reason", json!("config_required"))
+    })?;
+    let verifier = configured_verifier(&loaded, &args.verifier)?.clone();
+    if verifier.protocol != protocol {
+        return Err(
+            OlorError::usage("--format does not match the verifier's declared protocol")
+                .with_detail("field", json!("format"))
+                .with_detail("reason", json!("protocol_mismatch"))
+                .with_detail("declared_protocol", json!(verifier.protocol)),
+        );
+    }
+    let adapter_version = crate::verify::adapters::adapter_version(protocol);
+    let definition_sha256 = config::verifier_definition_sha256(&args.verifier, &verifier);
+    let empty_scan_allowed = allow_empty_scan(&loaded, &args.verifier);
+
+    let report_bytes = args
+        .report
+        .as_deref()
+        .map(|path| read_bounded(path, "report"))
+        .transpose()?;
+    let formal_bytes = args
+        .formal_meta
+        .as_deref()
+        .map(|path| read_bounded(path, "formal_meta"))
+        .transpose()?;
+    let formal = formal_bytes
+        .as_deref()
+        .map(crate::verify::adapters::parse_formal_meta)
+        .transpose()
+        .map_err(crate::verify::adapters::raw::formal_meta_error)?;
+
+    let mut report = crate::verify::adapters::parse(
+        protocol,
+        crate::verify::adapters::ReportInput::new(
+            report_bytes.as_deref().unwrap_or(&[]),
+            verifier.verification_class,
+        ),
+        args.exit_code,
+        &verifier.success_exit_codes,
+    );
+    if let Some(formal) = formal.clone() {
+        report.formal = Some(formal);
+    }
+
+    let db_path = resolve_db_path(db_path_override.as_deref())?;
+    let artifact_root = crate::paths::resolve_artifact_dir(db_path_override.as_deref())?;
+    let mut database = Database::open_read_write(&db_path)?;
+    let (repository_id, worktree_id, git) =
+        verify_repository_context(&database, &target, repository_assertion)?;
+    let (binding, snapshot_revision) = resolve_stage_binding(
+        &database,
+        args.stage.as_deref(),
+        args.claim_id.as_deref(),
+        args.generation,
+        args.attempt.as_deref(),
+    )?;
+
+    let fingerprint =
+        crate::verify::fingerprint::compute(&crate::verify::fingerprint::FingerprintRequest {
+            path: &target,
+            repository_id,
+            worktree_id,
+            scope: &verifier.input_scope,
+            scope_declared: true,
+            definition_sha256: &definition_sha256,
+            adapter_version,
+            tool_version: None,
+            resolved_executable: None,
+            freshness_mode: "point_in_time_import",
+            artifact_root: Some(&artifact_root),
+        })?;
+    if fingerprint.input_scope_digest != config::verifier_input_scope_digest(&verifier) {
+        return Err(OlorError::internal(
+            "fingerprint input scope digest disagrees with the verifier definition",
+        )
+        .with_detail("field", json!("input_scope")));
+    }
+
+    let artifact = report_bytes
+        .as_deref()
+        .map(|bytes| {
+            crate::verify::artifact::put(&artifact_root, &fingerprint.worktree_root, bytes)
+        })
+        .transpose()?;
+    let mut artifact_refs = Vec::new();
+    if let Some(artifact) = artifact.clone() {
+        artifact_refs.push(artifact);
+    }
+    if let Some(bytes) = formal_bytes.as_deref() {
+        artifact_refs.push(crate::verify::artifact::put(
+            &artifact_root,
+            &fingerprint.worktree_root,
+            bytes,
+        )?);
+    }
+
+    let empty_disallowed = report.empty_report && !empty_scan_allowed;
+    let mut outcome = match report.effective_outcome() {
+        crate::verify::normalize::NormalizedOutcome::Passed => {
+            crate::models::VerificationOutcome::Passed
+        }
+        crate::verify::normalize::NormalizedOutcome::Failed => {
+            crate::models::VerificationOutcome::Failed
+        }
+        crate::verify::normalize::NormalizedOutcome::ExecutionError => {
+            crate::models::VerificationOutcome::ExecutionError
+        }
+        crate::verify::normalize::NormalizedOutcome::Timeout => {
+            crate::models::VerificationOutcome::Timeout
+        }
+        crate::verify::normalize::NormalizedOutcome::Unsupported => {
+            crate::models::VerificationOutcome::Unsupported
+        }
+        crate::verify::normalize::NormalizedOutcome::Skipped => {
+            crate::models::VerificationOutcome::Skipped
+        }
+    };
+    let mut reason = None;
+    if empty_disallowed {
+        outcome = crate::models::VerificationOutcome::Failed;
+        reason = Some("empty_scan_not_permitted".to_owned());
+    }
+    let complete = report.complete && fingerprint.scope_complete && !empty_disallowed;
+    let eligibility = if complete
+        && fingerprint.scope_complete
+        && matches!(
+            outcome,
+            crate::models::VerificationOutcome::Passed | crate::models::VerificationOutcome::Failed
+        ) {
+        crate::models::VerificationEligibility::Valid
+    } else {
+        crate::models::VerificationEligibility::Ineligible
+    };
+    let reusable =
+        fingerprint.reusable && eligibility == crate::models::VerificationEligibility::Valid;
+    let (delta, _evaluated_baseline_revision) =
+        if verifier.baseline_policy == config::BaselinePolicy::NoNewFindings {
+            let pinned_revision = if snapshot_revision > 0 {
+                database
+                    .task_policy_snapshot(
+                        binding.task_id.expect("stage binding has task"),
+                        snapshot_revision,
+                    )?
+                    .and_then(|snapshot| {
+                        crate::verify::policy::pinned_baseline_revision(&snapshot, &args.verifier)
+                            .ok()
+                            .flatten()
+                    })
+            } else {
+                None
+            };
+            baseline_delta_for(
+                &database,
+                &artifact_root,
+                &fingerprint.worktree_root,
+                repository_id,
+                &args.verifier,
+                protocol,
+                verifier.verification_class,
+                &definition_sha256,
+                &fingerprint.input_scope_digest,
+                verifier.stable_identity,
+                pinned_revision,
+                &report,
+            )?
+        } else {
+            (None, None)
+        };
+    // A complete successful scan can seed a baseline even with legacy
+    // findings, but blocking new/reintroduced deltas and missing baselines are
+    // never `policy_verdict=pass` (otherwise gate would disclose satisfied).
+    let blocking_delta = delta
+        .as_ref()
+        .is_some_and(|delta| !delta.stable_identity || delta.new > 0 || delta.reintroduced > 0);
+    let policy_verdict = if eligibility == crate::models::VerificationEligibility::Valid
+        && outcome == crate::models::VerificationOutcome::Passed
+        && !blocking_delta
+    {
+        crate::models::PolicyVerdict::Pass
+    } else {
+        crate::models::PolicyVerdict::Fail
+    };
+
+    let now = Timestamp::now()?;
+    let (started_at_ms, finished_at_ms) = run_timestamp_pair(now);
+    let verifier_revision = Version::new(i64::from(verifier.revision))
+        .map_err(|error| OlorError::internal(error.message().to_owned()))?;
+    let (bounds, assumptions, counterexamples) = formal_columns(report.formal.as_ref());
+    let new_run = crate::models::NewVerificationRun {
+        repository_id,
+        worktree_id,
+        verifier_key: args.verifier.clone(),
+        verifier_revision,
+        definition_sha256,
+        tool_version: None,
+        adapter_version: adapter_version.to_owned(),
+        binding,
+        provenance: crate::models::VerificationProvenance::ImportedReport,
+        freshness_mode: crate::models::VerificationFreshnessMode::PointInTimeImport,
+        verification_class: verifier.verification_class,
+        exploration_complete: report.exploration_complete,
+        outcome,
+        eligibility,
+        complete,
+        scope_declared: fingerprint.scope_declared,
+        scope_complete: fingerprint.scope_complete,
+        reusable,
+        started_at_ms,
+        finished_at_ms,
+        duration_ms: 0,
+        pre_fingerprint: Some(fingerprint.sha256.clone()),
+        post_fingerprint: Some(fingerprint.sha256.clone()),
+        input_scope_digest: Some(fingerprint.input_scope_digest.clone()),
+        errors: count_i64(report.counts.errors),
+        warnings: count_i64(report.counts.warnings),
+        notes: count_i64(report.counts.notes),
+        policy_verdict,
+        reason,
+        artifact,
+        artifact_refs,
+        bounds,
+        assumptions,
+        counterexamples,
+        exit_code: args.exit_code.map(i64::from),
+        signal: None,
+    };
+    let outcome = database.record_finished_verification_run(
+        &crate::models::RecordVerificationRunRequest {
+            idempotency_key,
+            actor,
+            run: new_run,
+        },
+    )?;
+    let _ = git;
+    Ok(emit_verification_run_with(
+        COMMAND_VERIFY_IMPORT,
+        &outcome.run,
+        outcome.replayed,
+        delta,
+    ))
+}
+
+fn verify_assert(
+    args: Box<VerifyAssertArgs>,
+    db_path_override: Option<PathBuf>,
+) -> Result<SuccessExit, OlorError> {
+    let idempotency_key = parse_idempotency_key(&args.idempotency_key)?;
+    let actor = ActorMetadata::parse(args.actor, args.session, args.harness)?;
+    let reason = validate_reason(&args.reason)?;
+    let target = resolve_path(args.path)?;
+    validate_optional_path(&target)?;
+    let repository_assertion = args
+        .repository
+        .as_deref()
+        .map(parse_repository_id)
+        .transpose()?;
+    let loaded = LoadedConfig::load(&target)?.ok_or_else(|| {
+        OlorError::usage("verify assert requires .olorin/config.toml")
+            .with_detail("field", json!("path"))
+            .with_detail("reason", json!("config_required"))
+    })?;
+    let verifier = configured_verifier(&loaded, &args.verifier)?.clone();
+    let class = args
+        .class
+        .map(VerificationClassArg::class)
+        .unwrap_or(verifier.verification_class);
+    if class.rank() > verifier.verification_class.rank() {
+        return Err(
+            OlorError::usage("asserted class exceeds the verifier's declared ceiling")
+                .with_detail("field", json!("class"))
+                .with_detail("reason", json!("verification_class_insufficient"))
+                .with_detail("verifier_class", json!(verifier.verification_class)),
+        );
+    }
+    let definition_sha256 = config::verifier_definition_sha256(&args.verifier, &verifier);
+    let adapter_version = crate::verify::adapters::adapter_version(verifier.protocol);
+    let formal = match (args.formal_json.as_deref(), args.formal_file.as_deref()) {
+        (Some(text), None) => Some(
+            crate::verify::adapters::parse_formal_meta(text.as_bytes())
+                .map_err(crate::verify::adapters::raw::formal_meta_error)?,
+        ),
+        (None, Some(path)) => {
+            let bytes = read_bounded(path, "formal_meta")?;
+            Some(
+                crate::verify::adapters::parse_formal_meta(&bytes)
+                    .map_err(crate::verify::adapters::raw::formal_meta_error)?,
+            )
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => unreachable!("clap enforces formal source exclusivity"),
+    };
+
+    let db_path = resolve_db_path(db_path_override.as_deref())?;
+    let artifact_root = crate::paths::resolve_artifact_dir(db_path_override.as_deref())?;
+    let mut database = Database::open_read_write(&db_path)?;
+    let (repository_id, worktree_id, _git) =
+        verify_repository_context(&database, &target, repository_assertion)?;
+    let (binding, _snapshot_revision) = resolve_stage_binding(
+        &database,
+        args.stage.as_deref(),
+        args.claim_id.as_deref(),
+        args.generation,
+        args.attempt.as_deref(),
+    )?;
+    let fingerprint =
+        crate::verify::fingerprint::compute(&crate::verify::fingerprint::FingerprintRequest {
+            path: &target,
+            repository_id,
+            worktree_id,
+            scope: &verifier.input_scope,
+            scope_declared: true,
+            definition_sha256: &definition_sha256,
+            adapter_version,
+            tool_version: None,
+            resolved_executable: None,
+            freshness_mode: "point_in_time_import",
+            artifact_root: Some(&artifact_root),
+        })?;
+    let outcome = args.outcome.outcome();
+    let eligibility = if fingerprint.scope_complete {
+        crate::models::VerificationEligibility::Valid
+    } else {
+        crate::models::VerificationEligibility::Ineligible
+    };
+    let policy_verdict = if eligibility == crate::models::VerificationEligibility::Valid
+        && outcome == crate::models::VerificationOutcome::Passed
+    {
+        crate::models::PolicyVerdict::Pass
+    } else {
+        crate::models::PolicyVerdict::Fail
+    };
+    let now = Timestamp::now()?;
+    let (bounds, assumptions, counterexamples) = formal_columns(formal.as_ref());
+    let new_run = crate::models::NewVerificationRun {
+        repository_id,
+        worktree_id,
+        verifier_key: args.verifier.clone(),
+        verifier_revision: Version::new(i64::from(verifier.revision))
+            .map_err(|error| OlorError::internal(error.message().to_owned()))?,
+        definition_sha256,
+        tool_version: None,
+        adapter_version: adapter_version.to_owned(),
+        binding,
+        provenance: crate::models::VerificationProvenance::AgentAssertion,
+        freshness_mode: crate::models::VerificationFreshnessMode::PointInTimeImport,
+        verification_class: class,
+        exploration_complete: args.exploration_complete.then_some(true),
+        outcome,
+        eligibility,
+        complete: true,
+        scope_declared: fingerprint.scope_declared,
+        scope_complete: fingerprint.scope_complete,
+        reusable: fingerprint.reusable
+            && eligibility == crate::models::VerificationEligibility::Valid,
+        started_at_ms: now,
+        finished_at_ms: now,
+        duration_ms: 0,
+        pre_fingerprint: Some(fingerprint.sha256.clone()),
+        post_fingerprint: Some(fingerprint.sha256),
+        input_scope_digest: Some(fingerprint.input_scope_digest),
+        errors: 0,
+        warnings: 0,
+        notes: 0,
+        policy_verdict,
+        reason: Some(reason),
+        artifact: None,
+        artifact_refs: Vec::new(),
+        bounds,
+        assumptions,
+        counterexamples,
+        exit_code: None,
+        signal: None,
+    };
+    let result = database.record_finished_verification_run(
+        &crate::models::RecordVerificationRunRequest {
+            idempotency_key,
+            actor,
+            run: new_run,
+        },
+    )?;
+    Ok(emit_verification_run_with(
+        COMMAND_VERIFY_ASSERT,
+        &result.run,
+        result.replayed,
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_list(
+    path: Option<PathBuf>,
+    repository: Option<String>,
+    verifier: Option<String>,
+    stage: Option<String>,
+    attempt: Option<String>,
+    limit: i64,
+    cursor: Option<String>,
+    db_path_override: Option<PathBuf>,
+) -> Result<SuccessExit, OlorError> {
+    let repository_scope = repository.as_deref().map(parse_repository_id).transpose()?;
+    let stage_id = stage.as_deref().map(parse_stage_id).transpose()?;
+    let attempt_id = attempt.as_deref().map(parse_attempt_id).transpose()?;
+    if let Some(verifier) = &verifier {
+        require_token(verifier, "verifier")?;
+    }
+    crate::storage::validate_page_limit(limit)?;
+    if let Some(value) = &cursor {
+        crate::storage::decode_scoped_page_cursor(value, b'V', repository_scope, 24)?;
+    }
+    let db_path = resolve_db_path(db_path_override.as_deref())?;
+    let database = status::open_read_only_current(&db_path)?;
+    let target = resolve_path(path)?;
+    let git = discovery::inspect(&target)?;
+    let filter = database.read_snapshot(|database| {
+        let repository_id = match repository_scope {
+            Some(id) => Some(id),
+            None => status::resolve_registered_repository_id(database, &git)?,
+        };
+        database.list_verification_runs(&crate::models::ListVerificationRunsFilter {
+            repository_id,
+            verifier_key: verifier,
+            stage_id,
+            attempt_id,
+            limit,
+            cursor,
+            ..crate::models::ListVerificationRunsFilter::default()
+        })
+    })?;
+    Ok(emit_success(COMMAND_VERIFY_LIST, &filter))
+}
+
+fn verify_show(
+    run: &str,
+    path: Option<PathBuf>,
+    repository: Option<String>,
+    db_path_override: Option<PathBuf>,
+) -> Result<SuccessExit, OlorError> {
+    let run_id = parse_verification_run_id(run)?;
+    let asserted = repository.as_deref().map(parse_repository_id).transpose()?;
+    let db_path = resolve_db_path(db_path_override.as_deref())?;
+    let database = status::open_read_only_current(&db_path)?;
+    let record = database.verification_run_by_id(run_id)?;
+    if let Some(asserted) = asserted
+        && record.repository_id != asserted
+    {
+        return Err(OlorError::not_found("verification run", run_id)
+            .with_detail("reason", json!("verification_run_not_found")));
+    }
+    let target = resolve_path(path)?;
+    let git = discovery::inspect(&target)?;
+    let resolved = database
+        .read_snapshot(|database| status::resolve_registered_repository_id(database, &git))?;
+    if let Some(resolved) = resolved
+        && resolved != record.repository_id
+    {
+        return Err(OlorError::not_found("verification run", run_id)
+            .with_detail("reason", json!("verification_run_not_found")));
+    }
+    Ok(emit_success(
+        COMMAND_VERIFY_SHOW,
+        &json!({ "verification_run": record }),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_baseline_set(
+    verifier: &str,
+    run: &str,
+    reason: &str,
+    path: Option<PathBuf>,
+    repository: Option<String>,
+    idempotency_key: &str,
+    actor: String,
+    session: Option<String>,
+    harness: Option<String>,
+    db_path_override: Option<PathBuf>,
+) -> Result<SuccessExit, OlorError> {
+    require_token(verifier, "verifier")?;
+    let run_id = parse_verification_run_id(run)?;
+    let reason = validate_reason(reason)?;
+    let idempotency_key = parse_idempotency_key(idempotency_key)?;
+    let actor = ActorMetadata::parse(actor, session, harness)?;
+    let asserted = repository.as_deref().map(parse_repository_id).transpose()?;
+    let target = resolve_path(path)?;
+    validate_optional_path(&target)?;
+    let loaded = LoadedConfig::load(&target)?.ok_or_else(|| {
+        OlorError::usage("verify baseline set requires .olorin/config.toml")
+            .with_detail("field", json!("path"))
+            .with_detail("reason", json!("config_required"))
+    })?;
+    let verifier_config = configured_verifier(&loaded, verifier)?.clone();
+    let definition_sha256 = config::verifier_definition_sha256(verifier, &verifier_config);
+    let scope_digest = config::verifier_input_scope_digest(&verifier_config);
+    let empty_scan_allowed = allow_empty_scan(&loaded, verifier);
+
+    let db_path = resolve_db_path(db_path_override.as_deref())?;
+    let artifact_root = crate::paths::resolve_artifact_dir(db_path_override.as_deref())?;
+    let mut database = Database::open_read_write(&db_path)?;
+    let (repository_id, _worktree_id, git) =
+        verify_repository_context(&database, &target, asserted)?;
+    let record = database.verification_run_by_id(run_id)?;
+    if record.repository_id != repository_id
+        || record.verifier_key != verifier
+        || record.definition_sha256 != definition_sha256
+        || record.input_scope_digest.as_deref() != Some(scope_digest.as_str())
+    {
+        return Err(OlorError::invalid_transition(
+            "the named run does not belong to this baseline history",
+        )
+        .with_detail("reason", json!("baseline_run_mismatch"))
+        .with_detail("verification_run_id", json!(run_id.to_string())));
+    }
+    let worktree_root = git.worktree_root().ok_or_else(|| {
+        OlorError::usage("verification baselines require a worktree, not a bare repository")
+            .with_detail("field", json!("path"))
+    })?;
+    let artifact = record.artifact.as_ref().ok_or_else(|| {
+        OlorError::invalid_transition("the named run has no report artifact")
+            .with_detail("reason", json!("baseline_artifact_unavailable"))
+            .with_detail("verification_run_id", json!(run_id.to_string()))
+    })?;
+    let report = parse_artifact_report(
+        &artifact_root,
+        Path::new(worktree_root),
+        artifact,
+        verifier_config.protocol,
+        verifier_config.verification_class,
+    )?;
+    crate::verify::baseline::seeding_refusal(&record, Some(&report), empty_scan_allowed).map_err(
+        |refusal| {
+            OlorError::invalid_transition("the named run cannot seed a baseline")
+                .with_detail("reason", json!(refusal.reason()))
+                .with_detail("verification_run_id", json!(run_id.to_string()))
+        },
+    )?;
+    let result = database.append_verification_baseline(
+        &crate::models::AppendVerificationBaselineRequest {
+            idempotency_key,
+            actor,
+            key: crate::models::VerificationBaselineKey {
+                repository_id,
+                verifier_key: verifier.to_owned(),
+                definition_sha256,
+                input_scope_digest: scope_digest,
+            },
+            run_id,
+            reason,
+        },
+    )?;
+    let mut value = serde_json::to_value(&result.baseline).unwrap_or(serde_json::Value::Null);
+    if let serde_json::Value::Object(object) = &mut value {
+        object.insert("replayed".to_owned(), json!(result.replayed));
+    }
+    Ok(emit_success(
+        COMMAND_VERIFY_BASELINE_SET,
+        &json!({ "verification_baseline": value }),
+    ))
+}
+
+fn verify_baseline_show(
+    verifier: &str,
+    path: Option<PathBuf>,
+    repository: Option<String>,
+    revision: Option<i64>,
+    db_path_override: Option<PathBuf>,
+) -> Result<SuccessExit, OlorError> {
+    require_token(verifier, "verifier")?;
+    if revision.is_some_and(|value| value <= 0) {
+        return Err(
+            OlorError::usage("baseline revision must be a positive integer")
+                .with_detail("field", json!("revision")),
+        );
+    }
+    let asserted = repository.as_deref().map(parse_repository_id).transpose()?;
+    let target = resolve_path(path)?;
+    validate_optional_path(&target)?;
+    let loaded = LoadedConfig::load(&target)?.ok_or_else(|| {
+        OlorError::usage("verify baseline show requires .olorin/config.toml")
+            .with_detail("field", json!("path"))
+            .with_detail("reason", json!("config_required"))
+    })?;
+    let verifier_config = configured_verifier(&loaded, verifier)?.clone();
+    let definition_sha256 = config::verifier_definition_sha256(verifier, &verifier_config);
+    let input_scope_digest = config::verifier_input_scope_digest(&verifier_config);
+    let db_path = resolve_db_path(db_path_override.as_deref())?;
+    let database = status::open_read_only_current(&db_path)?;
+    let (repository_id, _worktree_id, _git) =
+        verify_repository_context(&database, &target, asserted)?;
+    let key = crate::models::VerificationBaselineKey {
+        repository_id,
+        verifier_key: verifier.to_owned(),
+        definition_sha256,
+        input_scope_digest,
+    };
+    let record = match revision {
+        Some(revision) => database.verification_baseline_at(&key, revision)?,
+        None => database.latest_verification_baseline(&key)?,
+    }
+    .ok_or_else(|| {
+        OlorError::not_found("verification baseline", verifier)
+            .with_detail("reason", json!("baseline_not_found"))
+            .with_detail("verifier_key", json!(verifier))
+    })?;
+    Ok(emit_success(
+        COMMAND_VERIFY_BASELINE_SHOW,
+        &json!({ "verification_baseline": record }),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_waiver_add(
+    verifier: &str,
+    task: &str,
+    stage: Option<&str>,
+    identity: Option<&str>,
+    scope: &str,
+    reason: &str,
+    expires_at: Option<&str>,
+    permanent: bool,
+    path: Option<PathBuf>,
+    repository: Option<String>,
+    idempotency_key: &str,
+    actor: String,
+    session: Option<String>,
+    harness: Option<String>,
+    db_path_override: Option<PathBuf>,
+) -> Result<SuccessExit, OlorError> {
+    require_token(verifier, "verifier")?;
+    require_token(scope, "scope")?;
+    if let Some(identity) = identity {
+        require_token(identity, "identity")?;
+    }
+    let task_id = parse_task_id(task)?;
+    let stage_id = stage.map(parse_stage_id).transpose()?;
+    let reason = validate_reason(reason)?;
+    let idempotency_key = parse_idempotency_key(idempotency_key)?;
+    let actor = ActorMetadata::parse(actor, session, harness)?;
+    let asserted = repository.as_deref().map(parse_repository_id).transpose()?;
+    let target = resolve_path(path)?;
+    validate_optional_path(&target)?;
+    let loaded = LoadedConfig::load(&target)?.ok_or_else(|| {
+        OlorError::usage("verify waiver add requires .olorin/config.toml")
+            .with_detail("field", json!("path"))
+            .with_detail("reason", json!("config_required"))
+    })?;
+    configured_verifier(&loaded, verifier)?;
+    let db_path = resolve_db_path(db_path_override.as_deref())?;
+    let mut database = Database::open_read_write(&db_path)?;
+    let (repository_id, _worktree_id, _git) =
+        verify_repository_context(&database, &target, asserted)?;
+    let snapshot = database.latest_task_policy_snapshot(task_id)?;
+    let stage_key = match stage_id {
+        Some(stage_id) => {
+            let snapshot = snapshot.as_ref().ok_or_else(|| {
+                OlorError::invalid_transition("the task has no policy snapshot")
+                    .with_detail("reason", json!("policy_snapshot_missing"))
+            })?;
+            let mapping = snapshot
+                .resolved_graph
+                .get("stage_id_by_key")
+                .and_then(serde_json::Value::as_object)
+                .ok_or_else(|| OlorError::internal("policy snapshot has no stage_id_by_key map"))?;
+            mapping
+                .iter()
+                .find_map(|(key, value)| {
+                    (value.as_str() == Some(stage_id.to_string().as_str())).then(|| key.clone())
+                })
+                .ok_or_else(|| {
+                    OlorError::not_found(StageId::ENTITY, stage_id)
+                        .with_detail("reason", json!("unknown_stage"))
+                        .with_detail("task_id", json!(task_id.to_string()))
+                })?
+                .into()
+        }
+        None => None,
+    };
+    let rule = loaded
+        .config
+        .waivers
+        .allowed
+        .iter()
+        .find(|rule| {
+            if rule.verifier != verifier {
+                return false;
+            }
+            let stage_matches = match (&rule.stage, &stage_key) {
+                (None, _) => true,
+                (Some(expected), Some(actual)) => expected == actual,
+                (Some(_), None) => false,
+            };
+            let scope_matches = rule.scope.as_deref().is_none_or(|value| value == scope);
+            let diagnostic_matches = rule
+                .diagnostic
+                .as_deref()
+                .is_none_or(|value| identity == Some(value));
+            stage_matches && scope_matches && diagnostic_matches
+        })
+        .cloned()
+        .ok_or_else(|| {
+            OlorError::invalid_transition("no declaration rule allows this waiver")
+                .with_detail("reason", json!("waiver_not_allowed"))
+                .with_detail("verifier_key", json!(verifier))
+                .with_detail("scope_key", json!(scope))
+        })?;
+    let now = Timestamp::now()?;
+    let expires_at_ms = match (permanent, expires_at) {
+        (true, Some(_)) => {
+            return Err(
+                OlorError::usage("--permanent and --expires-at are exclusive")
+                    .with_detail("field", json!("expires_at")),
+            );
+        }
+        (true, None) => {
+            if rule.require_expiry || !rule.allow_permanent {
+                return Err(OlorError::invalid_transition(
+                    "the declaration rule does not allow a permanent waiver",
+                )
+                .with_detail("reason", json!("waiver_not_allowed"))
+                .with_detail("verifier_key", json!(verifier)));
+            }
+            None
+        }
+        (false, Some(text)) => {
+            let expiry = Timestamp::parse_rfc3339(text).map_err(|_| {
+                OlorError::usage("--expires-at must be an RFC3339 timestamp")
+                    .with_detail("field", json!("expires_at"))
+            })?;
+            if expiry <= now {
+                return Err(OlorError::usage("--expires-at must be in the future")
+                    .with_detail("field", json!("expires_at")));
+            }
+            if let Some(max_duration_ms) = rule.max_duration_ms {
+                let duration = expiry.unix_millis().saturating_sub(now.unix_millis());
+                if duration > i64::try_from(max_duration_ms).unwrap_or(i64::MAX) {
+                    return Err(OlorError::invalid_transition(
+                        "the waiver expiry exceeds the declared maximum duration",
+                    )
+                    .with_detail("reason", json!("waiver_not_allowed"))
+                    .with_detail("max_duration_ms", json!(max_duration_ms)));
+                }
+            }
+            Some(expiry)
+        }
+        (false, None) => {
+            return Err(
+                OlorError::usage("a waiver requires --expires-at or --permanent")
+                    .with_detail("field", json!("expires_at")),
+            );
+        }
+    };
+    let result =
+        database.grant_verification_waiver(&crate::models::GrantVerificationWaiverRequest {
+            idempotency_key,
+            actor,
+            repository_id,
+            task_id,
+            stage_id,
+            verifier_key: verifier.to_owned(),
+            scope_key: scope.to_owned(),
+            diagnostic_identity: identity.map(str::to_owned),
+            config_rule_digest: config::waiver_rule_digest(&rule),
+            reason,
+            expires_at_ms,
+        })?;
+    let mut value = serde_json::to_value(&result.waiver).unwrap_or(serde_json::Value::Null);
+    if let serde_json::Value::Object(object) = &mut value {
+        object.insert("replayed".to_owned(), json!(result.replayed));
+    }
+    Ok(emit_success(
+        COMMAND_VERIFY_WAIVER_ADD,
+        &json!({ "verification_waiver": value }),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_waiver_revoke(
+    waiver: &str,
+    reason: &str,
+    repository: Option<String>,
+    idempotency_key: &str,
+    actor: String,
+    session: Option<String>,
+    harness: Option<String>,
+    db_path_override: Option<PathBuf>,
+) -> Result<SuccessExit, OlorError> {
+    let waiver_id = parse_verification_waiver_id(waiver)?;
+    let reason = validate_reason(reason)?;
+    let idempotency_key = parse_idempotency_key(idempotency_key)?;
+    let actor = ActorMetadata::parse(actor, session, harness)?;
+    let asserted = repository.as_deref().map(parse_repository_id).transpose()?;
+    let db_path = resolve_db_path(db_path_override.as_deref())?;
+    let mut database = Database::open_read_write(&db_path)?;
+    if let Some(asserted) = asserted {
+        let existing = database.read_snapshot(|database| {
+            database.list_verification_waivers(&crate::models::ListVerificationWaiversFilter {
+                limit: 200,
+                ..crate::models::ListVerificationWaiversFilter::default()
+            })
+        })?;
+        if existing
+            .waivers
+            .iter()
+            .any(|item| item.id == waiver_id && item.repository_id != asserted)
+        {
+            return Err(OlorError::not_found("verification waiver", waiver_id)
+                .with_detail("reason", json!("waiver_not_found")));
+        }
+    }
+    let result =
+        database.revoke_verification_waiver(&crate::models::RevokeVerificationWaiverRequest {
+            idempotency_key,
+            actor,
+            waiver_id,
+            reason,
+        })?;
+    let mut value = serde_json::to_value(&result.waiver).unwrap_or(serde_json::Value::Null);
+    if let serde_json::Value::Object(object) = &mut value {
+        object.insert("replayed".to_owned(), json!(result.replayed));
+    }
+    Ok(emit_success(
+        COMMAND_VERIFY_WAIVER_REVOKE,
+        &json!({ "verification_waiver": value }),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_waiver_list(
+    path: Option<PathBuf>,
+    repository: Option<String>,
+    verifier: Option<String>,
+    stage: Option<String>,
+    include_revoked: bool,
+    limit: i64,
+    cursor: Option<String>,
+    db_path_override: Option<PathBuf>,
+) -> Result<SuccessExit, OlorError> {
+    let repository_scope = repository.as_deref().map(parse_repository_id).transpose()?;
+    let stage_id = stage.as_deref().map(parse_stage_id).transpose()?;
+    if let Some(verifier) = &verifier {
+        require_token(verifier, "verifier")?;
+    }
+    crate::storage::validate_page_limit(limit)?;
+    if let Some(value) = &cursor {
+        crate::storage::decode_scoped_page_cursor(value, b'W', repository_scope, 24)?;
+    }
+    let db_path = resolve_db_path(db_path_override.as_deref())?;
+    let database = status::open_read_only_current(&db_path)?;
+    let target = resolve_path(path)?;
+    let git = discovery::inspect(&target)?;
+    let list = database.read_snapshot(|database| {
+        let repository_id = match repository_scope {
+            Some(id) => Some(id),
+            None => status::resolve_registered_repository_id(database, &git)?,
+        };
+        database.list_verification_waivers(&crate::models::ListVerificationWaiversFilter {
+            repository_id,
+            stage_id,
+            verifier_key: verifier,
+            active_only: !include_revoked,
+            limit,
+            cursor,
+            ..crate::models::ListVerificationWaiversFilter::default()
+        })
+    })?;
+    Ok(emit_success(COMMAND_VERIFY_WAIVER_LIST, &list))
+}
+
 struct CommandAttribution {
     actor: Option<String>,
     session: Option<String>,
@@ -1858,7 +4278,10 @@ fn error_reason(error: &OlorError) -> Option<&str> {
 /// trio, resolved by clap from explicit flags or the corresponding environment.
 fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option<&str>, bool) {
     match command {
-        Command::Status { .. } | Command::Migrate { .. } => (None, None, None, false),
+        Command::Status { .. }
+        | Command::Migrate { .. }
+        | Command::Config { .. }
+        | Command::Init { .. } => (None, None, None, false),
         Command::Gate { actor, .. } => (actor.as_deref(), None, None, false),
         Command::Repo { command } => match command {
             RepoCommand::Register {
@@ -1875,6 +4298,63 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
             RepoCommand::List | RepoCommand::Show { .. } | RepoCommand::Inspect { .. } => {
                 (None, None, None, false)
             }
+        },
+        Command::Verify { command } => match command {
+            VerifyCommand::Import(args) => (
+                Some(args.actor.as_str()),
+                args.session.as_deref(),
+                args.harness.as_deref(),
+                true,
+            ),
+            VerifyCommand::Run(args) => (
+                Some(args.actor.as_str()),
+                args.session.as_deref(),
+                args.harness.as_deref(),
+                true,
+            ),
+            VerifyCommand::Assert(args) => (
+                Some(args.actor.as_str()),
+                args.session.as_deref(),
+                args.harness.as_deref(),
+                true,
+            ),
+            VerifyCommand::Baseline {
+                command:
+                    VerifyBaselineCommand::Set {
+                        actor,
+                        session,
+                        harness,
+                        ..
+                    },
+            }
+            | VerifyCommand::Waiver {
+                command:
+                    VerifyWaiverCommand::Add {
+                        actor,
+                        session,
+                        harness,
+                        ..
+                    }
+                    | VerifyWaiverCommand::Revoke {
+                        actor,
+                        session,
+                        harness,
+                        ..
+                    },
+            } => (
+                Some(actor.as_str()),
+                session.as_deref(),
+                harness.as_deref(),
+                true,
+            ),
+            VerifyCommand::List { .. }
+            | VerifyCommand::Show { .. }
+            | VerifyCommand::Baseline {
+                command: VerifyBaselineCommand::Show { .. },
+            }
+            | VerifyCommand::Waiver {
+                command: VerifyWaiverCommand::List { .. },
+            } => (None, None, None, false),
         },
         Command::Worktree { command } => match command {
             WorktreeCommand::Inspect { .. } => (None, None, None, false),
@@ -1946,6 +4426,15 @@ fn command_attribution(command: &Command) -> (Option<&str>, Option<&str>, Option
                 session,
                 harness,
                 ..
+            }
+            | TaskCommand::Policy {
+                command:
+                    TaskPolicyCommand::Refresh {
+                        actor,
+                        session,
+                        harness,
+                        ..
+                    },
             } => (
                 Some(actor.as_str()),
                 session.as_deref(),
@@ -2178,6 +4667,33 @@ fn command_id(command: &Command) -> &'static str {
     match command {
         Command::Status { .. } => COMMAND_STATUS,
         Command::Gate { .. } => COMMAND_GATE,
+        Command::Config { command } => match command {
+            ConfigCommand::Validate { .. } => COMMAND_CONFIG_VALIDATE,
+            ConfigCommand::Effective { .. } => COMMAND_CONFIG_EFFECTIVE,
+        },
+        Command::Verify { command } => match command {
+            VerifyCommand::Import(_) => COMMAND_VERIFY_IMPORT,
+            VerifyCommand::Run(_) => COMMAND_VERIFY_RUN,
+            VerifyCommand::Assert(_) => COMMAND_VERIFY_ASSERT,
+            VerifyCommand::List { .. } => COMMAND_VERIFY_LIST,
+            VerifyCommand::Show { .. } => COMMAND_VERIFY_SHOW,
+            VerifyCommand::Baseline { command } => match command {
+                VerifyBaselineCommand::Set { .. } => COMMAND_VERIFY_BASELINE_SET,
+                VerifyBaselineCommand::Show { .. } => COMMAND_VERIFY_BASELINE_SHOW,
+            },
+            VerifyCommand::Waiver { command } => match command {
+                VerifyWaiverCommand::Add { .. } => COMMAND_VERIFY_WAIVER_ADD,
+                VerifyWaiverCommand::Revoke { .. } => COMMAND_VERIFY_WAIVER_REVOKE,
+                VerifyWaiverCommand::List { .. } => COMMAND_VERIFY_WAIVER_LIST,
+            },
+        },
+        Command::Init { plan, .. } => {
+            if *plan {
+                COMMAND_INIT_PLAN
+            } else {
+                COMMAND_INIT_APPLY
+            }
+        }
         Command::Migrate { .. } => COMMAND_MIGRATE,
         Command::Repo { command } => match command {
             RepoCommand::Register { .. } => COMMAND_REPO_REGISTER,
@@ -2192,6 +4708,9 @@ fn command_id(command: &Command) -> &'static str {
         },
         Command::Task { command } => match command {
             TaskCommand::Create { .. } => COMMAND_TASK_CREATE,
+            TaskCommand::Policy {
+                command: TaskPolicyCommand::Refresh { .. },
+            } => COMMAND_TASK_POLICY_REFRESH,
             TaskCommand::Show { .. } => COMMAND_TASK_SHOW,
             TaskCommand::List { .. } => COMMAND_TASK_LIST,
             TaskCommand::Defer { .. } => COMMAND_TASK_DEFER,
@@ -2254,6 +4773,164 @@ fn command_id(command: &Command) -> &'static str {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct InitPlanResult {
+    observed: Vec<serde_json::Value>,
+    proposals: Vec<serde_json::Value>,
+    warnings: Vec<String>,
+    source_files: Vec<String>,
+    candidate_config: String,
+    diff: String,
+}
+
+#[derive(Debug, Serialize)]
+struct InitApplyResult {
+    applied: bool,
+    path: PathBuf,
+    config_digest: String,
+}
+
+fn starter_config() -> String {
+    "config_version = 1\n".to_owned()
+}
+
+fn plan_init(root: &Path) -> Result<InitPlanResult, OlorError> {
+    let mut source_files = Vec::new();
+    let mut observed = Vec::new();
+    for (filename, kind) in [
+        ("Cargo.toml", "cargo"),
+        ("pyproject.toml", "python"),
+        ("package.json", "node"),
+        ("go.mod", "go"),
+        ("Makefile", "make"),
+    ] {
+        let path = root.join(filename);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(OlorError::usage(format!("cannot read {filename}: {error}"))
+                    .with_detail("path", json!(path)));
+            }
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|error| {
+            OlorError::usage(format!("{filename} must be UTF-8: {error}"))
+                .with_detail("path", json!(path))
+        })?;
+        let discoveries = match filename {
+            "Cargo.toml" | "pyproject.toml" => {
+                let value: toml::Value = toml::from_str(text).map_err(|error| {
+                    OlorError::usage(format!("invalid {filename}: {error}"))
+                        .with_detail("path", json!(path))
+                })?;
+                let mut found = Vec::new();
+                if filename == "Cargo.toml" {
+                    if let Some(name) = value
+                        .get("package")
+                        .and_then(|v| v.get("name"))
+                        .and_then(toml::Value::as_str)
+                    {
+                        found.push(format!("package:{name}"));
+                    }
+                } else {
+                    if let Some(name) = value
+                        .get("project")
+                        .and_then(|v| v.get("name"))
+                        .and_then(toml::Value::as_str)
+                        .or_else(|| {
+                            value
+                                .get("tool")
+                                .and_then(|v| v.get("poetry"))
+                                .and_then(|v| v.get("name"))
+                                .and_then(toml::Value::as_str)
+                        })
+                    {
+                        found.push(format!("project:{name}"));
+                    }
+                }
+                found
+            }
+            "package.json" => {
+                let value: serde_json::Value = serde_json::from_str(text).map_err(|error| {
+                    OlorError::usage(format!("invalid package.json: {error}"))
+                        .with_detail("path", json!(path))
+                })?;
+                let mut found = Vec::new();
+                if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
+                    found.push(format!("package:{name}"));
+                }
+                if let Some(scripts) = value.get("scripts").and_then(serde_json::Value::as_object) {
+                    found.extend(scripts.keys().map(|key| format!("script:{key}")));
+                }
+                found
+            }
+            "go.mod" => text
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix("module ")
+                        .map(|value| format!("module:{}", value.trim()))
+                })
+                .take(1)
+                .collect(),
+            "Makefile" => text
+                .lines()
+                .filter_map(|line| {
+                    let line = line.trim();
+                    if line.starts_with('.') || line.starts_with('#') {
+                        return None;
+                    }
+                    line.split_once(':')
+                        .map(|(target, _)| target.trim().to_owned())
+                        .filter(|target| !target.is_empty() && !target.contains(' '))
+                })
+                .collect(),
+            _ => unreachable!("only the approved static project files are inspected"),
+        };
+        source_files.push(filename.to_owned());
+        observed.push(json!({"source_file": filename, "kind": kind, "discoveries": discoveries}));
+    }
+    let candidate_config = starter_config();
+    let candidate: config::ConfigFile = toml::from_str(&candidate_config).map_err(|error| {
+        OlorError::internal(format!("invalid built-in configuration candidate: {error}"))
+    })?;
+    candidate.validate().map_err(|error| {
+        OlorError::internal(format!("invalid built-in configuration candidate: {error}"))
+    })?;
+    let config_path = root.join(config::CONFIG_FILE_RELATIVE);
+    let exists = config_path.exists();
+    let mut warnings = vec![
+        "No verifier command is inferred or executed; review before adding verifier policy."
+            .to_owned(),
+    ];
+    let proposals = if exists {
+        warnings.push(
+            "An existing configuration was found; the plan proposes no replacement.".to_owned(),
+        );
+        Vec::new()
+    } else {
+        vec![
+            json!({"path": config::CONFIG_FILE_RELATIVE, "action": "create", "rationale": "Add the minimal versioned Olorin declaration file."}),
+        ]
+    };
+    let diff = if exists {
+        "Existing configuration is preserved; no write is proposed.".to_owned()
+    } else {
+        format!(
+            "--- /dev/null\n+++ b/{}\n@@ -0,0 +1,1 @@\n+{}",
+            config::CONFIG_FILE_RELATIVE,
+            candidate_config.trim_end()
+        )
+    };
+    Ok(InitPlanResult {
+        observed,
+        proposals,
+        warnings,
+        source_files,
+        candidate_config,
+        diff,
+    })
+}
+
 /// Run one command. `Ok` carries the exit status of an already-emitted success.
 fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
     let Cli { db_path, command } = cli;
@@ -2285,6 +4962,131 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
             let decision = status::gate(&db_path, &target, explain, actor.as_deref())?;
             Ok(emit_gate(&decision))
         }
+        Command::Verify { command } => match command {
+            VerifyCommand::Import(args) => verify_import(args, db_path),
+            VerifyCommand::Run(args) => verify_run(args, db_path),
+            VerifyCommand::Assert(args) => verify_assert(args, db_path),
+            VerifyCommand::List {
+                path,
+                repository,
+                verifier,
+                stage,
+                attempt,
+                limit,
+                cursor,
+            } => verify_list(
+                path, repository, verifier, stage, attempt, limit, cursor, db_path,
+            ),
+            VerifyCommand::Show {
+                run,
+                path,
+                repository,
+            } => verify_show(&run, path, repository, db_path),
+            VerifyCommand::Baseline { command } => match command {
+                VerifyBaselineCommand::Set {
+                    verifier,
+                    run,
+                    reason,
+                    path,
+                    repository,
+                    idempotency_key,
+                    actor,
+                    session,
+                    harness,
+                } => verify_baseline_set(
+                    &verifier,
+                    &run,
+                    &reason,
+                    path,
+                    repository,
+                    &idempotency_key,
+                    actor,
+                    session,
+                    harness,
+                    db_path,
+                ),
+                VerifyBaselineCommand::Show {
+                    verifier,
+                    path,
+                    repository,
+                    revision,
+                } => verify_baseline_show(&verifier, path, repository, revision, db_path),
+            },
+            VerifyCommand::Waiver { command } => match command {
+                VerifyWaiverCommand::Add {
+                    verifier,
+                    task,
+                    stage,
+                    identity,
+                    scope,
+                    reason,
+                    expires_at,
+                    permanent,
+                    path,
+                    repository,
+                    idempotency_key,
+                    actor,
+                    session,
+                    harness,
+                } => verify_waiver_add(
+                    &verifier,
+                    &task,
+                    stage.as_deref(),
+                    identity.as_deref(),
+                    &scope,
+                    &reason,
+                    expires_at.as_deref(),
+                    permanent,
+                    path,
+                    repository,
+                    &idempotency_key,
+                    actor,
+                    session,
+                    harness,
+                    db_path,
+                ),
+                VerifyWaiverCommand::Revoke {
+                    waiver,
+                    reason,
+                    path,
+                    repository,
+                    idempotency_key,
+                    actor,
+                    session,
+                    harness,
+                } => {
+                    let _ = path;
+                    verify_waiver_revoke(
+                        &waiver,
+                        &reason,
+                        repository,
+                        &idempotency_key,
+                        actor,
+                        session,
+                        harness,
+                        db_path,
+                    )
+                }
+                VerifyWaiverCommand::List {
+                    path,
+                    repository,
+                    verifier,
+                    stage,
+                    include_revoked,
+                    limit,
+                    cursor,
+                } => verify_waiver_list(
+                    path,
+                    repository,
+                    verifier,
+                    stage,
+                    include_revoked,
+                    limit,
+                    cursor,
+                    db_path,
+                ),
+            },
+        },
         Command::Migrate { path } => {
             if let Some(path) = path {
                 validate_optional_path(&path)?;
@@ -2292,6 +5094,81 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
             let db_path = resolve_db_path(db_path.as_deref())?;
             let outcome = Database::migrate_only(&db_path)?;
             Ok(emit_success(COMMAND_MIGRATE, &outcome))
+        }
+        Command::Config { command } => match command {
+            ConfigCommand::Validate { path } => {
+                let target = resolve_path(path)?;
+                validate_optional_path(&target)?;
+                let result = LoadedConfig::load(&target)?
+                    .map(|loaded| loaded.validate_result())
+                    .unwrap_or_else(|| config::absent_validate_result(&target));
+                Ok(emit_success(COMMAND_CONFIG_VALIDATE, &result))
+            }
+            ConfigCommand::Effective { path, template } => {
+                let target = resolve_path(path)?;
+                validate_optional_path(&target)?;
+                let loaded = LoadedConfig::load(&target)?;
+                if template.is_some() && loaded.is_none() {
+                    return Err(OlorError::usage("--template requires .olorin/config.toml")
+                        .with_detail("field", json!("template")));
+                }
+                let result = loaded
+                    .map(|loaded| loaded.effective(template.as_deref()))
+                    .transpose()?
+                    .unwrap_or_else(config::absent_effective_result);
+                Ok(emit_success(COMMAND_CONFIG_EFFECTIVE, &result))
+            }
+        },
+        Command::Init {
+            plan,
+            apply,
+            confirm,
+            force,
+            path,
+        } => {
+            if plan == apply {
+                return Err(
+                    OlorError::usage("exactly one of --plan or --apply is required")
+                        .with_detail("field", json!("mode")),
+                );
+            }
+            if apply && !confirm {
+                return Err(OlorError::usage("--apply requires --confirm")
+                    .with_detail("field", json!("confirm")));
+            }
+            let target = resolve_path(path)?;
+            validate_optional_path(&target)?;
+            if plan {
+                let result = plan_init(&target)?;
+                Ok(emit_success(COMMAND_INIT_PLAN, &result))
+            } else {
+                if !force && target.join(config::CONFIG_FILE_RELATIVE).exists() {
+                    return Err(OlorError::conflict(
+                        "configuration already exists; pass --force to replace it",
+                    )
+                    .with_detail("reason", json!("config_already_exists"))
+                    .with_detail("path", json!(target.join(config::CONFIG_FILE_RELATIVE))));
+                }
+                let candidate = starter_config();
+                let parsed: config::ConfigFile = toml::from_str(&candidate).map_err(|error| {
+                    OlorError::internal(format!(
+                        "invalid built-in configuration candidate: {error}"
+                    ))
+                })?;
+                parsed.validate().map_err(|error| {
+                    OlorError::internal(format!(
+                        "invalid built-in configuration candidate: {error}"
+                    ))
+                })?;
+                let config_path = target.join(config::CONFIG_FILE_RELATIVE);
+                config::atomic_write_config(&config_path, candidate.as_bytes())?;
+                let result = InitApplyResult {
+                    applied: true,
+                    path: config_path,
+                    config_digest: config::sha256_hex(candidate.as_bytes()),
+                };
+                Ok(emit_success(COMMAND_INIT_APPLY, &result))
+            }
         }
         Command::Repo { command } => match command {
             RepoCommand::Register {
@@ -2450,6 +5327,8 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
                 claim,
                 lease_ms,
                 approver,
+                template,
+                path,
                 graph_file,
                 graph_json,
             } => {
@@ -2490,11 +5369,54 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
                 if let Some(graph) = &graph {
                     crate::storage::validate_stage_graph_spec(graph)?;
                 }
+                let target = resolve_path(path)?;
+                validate_optional_path(&target)?;
+                let loaded = LoadedConfig::load(&target)?;
+                if template.is_some() && loaded.is_none() {
+                    return Err(OlorError::usage("--template requires .olorin/config.toml")
+                        .with_detail("field", json!("template")));
+                }
+                let selected_template = template.as_deref().or_else(|| {
+                    loaded
+                        .as_ref()
+                        .and_then(|loaded| loaded.config.workflow.default.as_deref())
+                });
+                let policy_graph = loaded
+                    .as_ref()
+                    .map(|loaded| {
+                        loaded.task_policy_capture(
+                            selected_template,
+                            std::collections::BTreeMap::new(),
+                        )
+                    })
+                    .transpose()?
+                    .flatten();
+                if policy_graph.is_some() && (simple || claim || graph.is_some()) {
+                    return Err(OlorError::usage("a selected workflow cannot be combined with --simple, --claim, --lease-ms, or a supplied graph")
+                        .with_detail("field", json!("template")));
+                }
                 let db_path = resolve_db_path(db_path.as_deref())?;
                 let mut database = Database::open_read_write(&db_path)?;
+                // Pins are resolved only after storage is open, but the
+                // config/template validation above still happens first.
+                let policy_graph = match (loaded.as_ref(), policy_graph) {
+                    (Some(loaded), Some((workflow_graph, _))) => {
+                        let pins = resolve_pinned_baselines(
+                            &database,
+                            &target,
+                            loaded,
+                            selected_template,
+                        )?;
+                        let (_, capture) = loaded
+                            .task_policy_capture(selected_template, pins)?
+                            .expect("template is still selected");
+                        Some((workflow_graph, capture))
+                    }
+                    (_, other) => other,
+                };
                 // Both shortcuts keep the plain `task.create` receipt and
                 // return the same outcome type, so the envelope is identical.
-                let outcome = if let Some(graph) = graph {
+                let outcome = if let Some((workflow_graph, capture)) = policy_graph {
                     database.create_graph_task(&CreateGraphTaskRequest {
                         idempotency_key,
                         actor,
@@ -2502,6 +5424,18 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
                         title,
                         description,
                         default_approver: approver,
+                        policy_snapshot: Some(capture),
+                        graph: workflow_graph,
+                    })?
+                } else if let Some(graph) = graph {
+                    database.create_graph_task(&CreateGraphTaskRequest {
+                        idempotency_key,
+                        actor,
+                        work_item_id,
+                        title,
+                        description,
+                        default_approver: approver,
+                        policy_snapshot: None,
                         graph,
                     })?
                 } else if claim {
@@ -2522,9 +5456,63 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
                         description,
                         simple,
                         default_approver: approver,
+                        policy_snapshot: None,
                     })?
                 };
                 Ok(emit_success(COMMAND_TASK_CREATE, &outcome))
+            }
+            TaskCommand::Policy {
+                command:
+                    TaskPolicyCommand::Refresh {
+                        task,
+                        expected_version,
+                        reason,
+                        template,
+                        path,
+                        idempotency_key,
+                        actor,
+                        session,
+                        harness,
+                    },
+            } => {
+                let task_id = parse_task_id(&task)?;
+                let expected_version = parse_expected_version(expected_version)?;
+                let idempotency_key = parse_idempotency_key(&idempotency_key)?;
+                let actor = ActorMetadata::parse(actor, session, harness)?;
+                let reason = validate_reason(&reason)?;
+                let target = resolve_path(path)?;
+                validate_optional_path(&target)?;
+                let loaded = LoadedConfig::load(&target)?.ok_or_else(|| {
+                    OlorError::usage("task policy refresh requires .olorin/config.toml")
+                        .with_detail("field", json!("path"))
+                })?;
+                let _capture = loaded
+                    .task_policy_capture(template.as_deref(), std::collections::BTreeMap::new())?
+                    .ok_or_else(|| {
+                        OlorError::usage(
+                            "task policy refresh requires --template or workflow.default",
+                        )
+                        .with_detail("field", json!("template"))
+                    })?
+                    .1;
+                let db_path = resolve_db_path(db_path.as_deref())?;
+                let mut database = Database::open_read_write(&db_path)?;
+                let pins =
+                    resolve_pinned_baselines(&database, &target, &loaded, template.as_deref())?;
+                let capture = loaded
+                    .task_policy_capture(template.as_deref(), pins)?
+                    .expect("template was validated above")
+                    .1;
+                let request = TaskPolicyRefreshRequest {
+                    idempotency_key,
+                    actor,
+                    task_id,
+                    expected_version,
+                    reason,
+                    policy_snapshot: capture,
+                };
+                let outcome = database.refresh_task_policy(&request)?;
+                Ok(emit_success(COMMAND_TASK_POLICY_REFRESH, &outcome))
             }
             TaskCommand::List {
                 work,
@@ -3403,6 +6391,7 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
             }
             StageCommand::Submit {
                 stage,
+                path,
                 claim_id,
                 generation,
                 outcome,
@@ -3525,11 +6514,36 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
                     complete_task,
                     no_evidence,
                 };
+                // A replay returns before any fingerprint work. `--no-evidence`
+                // and non-successful submissions never enter the verifier branch.
+                let gated = request.outcome == SubmitOutcomeKind::Succeeded && !request.no_evidence;
+                if gated {
+                    if let Some(replayed) = database.submit_attempt_replay(&request)? {
+                        return Ok(emit_success(COMMAND_STAGE_SUBMIT, &replayed));
+                    }
+                    let verification = stage_verification_preflight(
+                        &database,
+                        stage_id,
+                        None,
+                        Some(claim_id),
+                        Some(generation),
+                        path,
+                        Some(db_path.as_path()),
+                    )?;
+                    let outcome = match verification {
+                        Some(verification) => {
+                            database.submit_attempt_with_verification(&request, verification)?
+                        }
+                        None => database.submit_attempt(&request)?,
+                    };
+                    return Ok(emit_success(COMMAND_STAGE_SUBMIT, &outcome));
+                }
                 let outcome = database.submit_attempt(&request)?;
                 Ok(emit_success(COMMAND_STAGE_SUBMIT, &outcome))
             }
             StageCommand::Accept {
                 stage,
+                path,
                 attempt,
                 reason,
                 idempotency_key,
@@ -3552,7 +6566,21 @@ fn dispatch(cli: Cli) -> Result<SuccessExit, OlorError> {
                     attempt_id,
                     reason,
                 };
-                let outcome = database.accept_attempt(&request)?;
+                if let Some(replayed) = database.accept_attempt_replay(&request)? {
+                    return Ok(emit_success(COMMAND_STAGE_ACCEPT, &replayed));
+                }
+                // Preflight failures are passed through, not returned: accept
+                // withholds them until approver authorization has passed.
+                let verification = stage_verification_preflight(
+                    &database,
+                    stage_id,
+                    Some(attempt_id),
+                    None,
+                    None,
+                    path,
+                    Some(db_path.as_path()),
+                );
+                let outcome = database.accept_attempt_with_verification(&request, verification)?;
                 Ok(emit_success(COMMAND_STAGE_ACCEPT, &outcome))
             }
             StageCommand::Reject {
@@ -4012,6 +7040,20 @@ fn parse_repository_id(text: &str) -> Result<RepositoryId, OlorError> {
     })
 }
 
+fn parse_verification_run_id(text: &str) -> Result<VerificationRunId, OlorError> {
+    VerificationRunId::parse(text).map_err(|error| {
+        OlorError::usage(format!("invalid verification run id: {error}"))
+            .with_detail("id", json!(text))
+    })
+}
+
+fn parse_verification_waiver_id(text: &str) -> Result<VerificationWaiverId, OlorError> {
+    VerificationWaiverId::parse(text).map_err(|error| {
+        OlorError::usage(format!("invalid verification waiver id: {error}"))
+            .with_detail("id", json!(text))
+    })
+}
+
 fn parse_work_item_id(text: &str) -> Result<WorkItemId, OlorError> {
     WorkItemId::parse(text).map_err(|error| {
         OlorError::usage(format!("invalid work item id: {error}")).with_detail("id", json!(text))
@@ -4182,6 +7224,38 @@ fn validate_page_args(limit: i64, cursor: Option<&str>, kind: u8) -> Result<(), 
         crate::storage::decode_page_cursor(value, kind, 24)?;
     }
     Ok(())
+}
+
+/// Resolve the latest baseline revision per snapshot verifier for the
+/// creating repository's Git context. Unregistered/non-Git targets pin none.
+fn resolve_pinned_baselines(
+    database: &Database,
+    target: &Path,
+    loaded: &LoadedConfig,
+    template: Option<&str>,
+) -> Result<std::collections::BTreeMap<String, i64>, OlorError> {
+    let mut pins = std::collections::BTreeMap::new();
+    let Ok(git) = crate::discovery::inspect(target) else {
+        return Ok(pins);
+    };
+    let Some(repository_id) = crate::status::resolve_registered_repository_id(database, &git)?
+    else {
+        return Ok(pins);
+    };
+    for (verifier_key, definition_sha256, input_scope_digest) in
+        loaded.verifier_pin_keys(template)?
+    {
+        let key = crate::models::VerificationBaselineKey {
+            repository_id,
+            verifier_key: verifier_key.clone(),
+            definition_sha256,
+            input_scope_digest,
+        };
+        if let Some(baseline) = database.latest_verification_baseline(&key)? {
+            pins.insert(verifier_key, baseline.revision);
+        }
+    }
+    Ok(pins)
 }
 
 fn parse_idempotency_key(key: &str) -> Result<IdempotencyKey, OlorError> {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use olorin::storage::SCHEMA_VERSION;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -164,7 +165,12 @@ fn seed_v4_database(sandbox: &Sandbox) -> (PathBuf, String, Vec<u8>) {
         .query_row("SELECT id FROM work_items LIMIT 1", [], |row| row.get(0))
         .expect("fetch raw work item id");
     conn.execute_batch(
-        "DROP TABLE attempt_blockers; \
+        "PRAGMA foreign_keys = OFF; \
+         DROP TABLE verification_baselines; \
+         DROP TABLE verification_waivers; \
+         DROP TABLE verification_runs; \
+         DROP TABLE task_policy_snapshots; \
+         DROP TABLE attempt_blockers; \
          DROP TABLE attempt_evidence_waivers; \
          DROP TABLE evidence_artifacts; \
          DROP TABLE stage_deferrals; \
@@ -197,11 +203,11 @@ fn v4_migrates_atomically_preserving_rows_and_receipts_and_second_run_is_noop() 
         json!({
             "applied": true,
             "from": 4,
-            "to": 6,
+            "to": 7,
             "reason": null
         })
     );
-    assert_eq!(user_version(&db_path), 6);
+    assert_eq!(user_version(&db_path), SCHEMA_VERSION);
 
     assert_eq!(work_item_row(&db_path, &raw_id), row_before);
     assert_eq!(receipt(&db_path, "migrate-seed-work"), receipt_before);
@@ -219,8 +225,8 @@ fn v4_migrates_atomically_preserving_rows_and_receipts_and_second_run_is_noop() 
         second.json()["result"],
         json!({
             "applied": false,
-            "from": 6,
-            "to": 6,
+            "from": 7,
+            "to": 7,
             "reason": null
         })
     );
@@ -242,7 +248,7 @@ fn absent_database_succeeds_without_creating_file_or_parent() {
         json!({
             "applied": false,
             "from": null,
-            "to": 6,
+            "to": 7,
             "reason": "storage_not_initialized"
         })
     );
@@ -263,7 +269,7 @@ fn absent_database_succeeds_without_creating_file_or_parent() {
         json!({
             "applied": false,
             "from": null,
-            "to": 6,
+            "to": 7,
             "reason": "storage_not_initialized"
         })
     );
@@ -287,7 +293,7 @@ fn future_schema_refuses_with_schema_too_new_and_leaves_database_untouched() {
     assert_eq!(json["command"], json!("migrate"));
     assert_eq!(json["error"]["code"], json!("schema_too_new"));
     assert_eq!(json["error"]["details"]["found_version"], json!(99));
-    assert_eq!(json["error"]["details"]["supported_version"], json!(6));
+    assert_eq!(json["error"]["details"]["supported_version"], json!(7));
     assert_eq!(user_version(&db_path), 99);
     assert_eq!(journal_mode(&db_path), "delete");
 }

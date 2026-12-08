@@ -12,11 +12,13 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::VerificationClass;
 use crate::error::OlorError;
 use crate::idempotency::IdempotencyKey;
 use crate::ids::{
-    AttemptId, ClaimId, EvidenceId, ExternalRefId, FindingId, RepositoryId, StageId, TaskId,
-    WorkItemId, WorktreeId,
+    AttemptId, ClaimId, EvidenceId, ExternalRefId, FindingId, PolicySnapshotId, RepositoryId,
+    StageId, TaskId, VerificationBaselineId, VerificationRunId, VerificationWaiverId, WorkItemId,
+    WorktreeId,
 };
 use crate::time::{LeaseDuration, SnoozeDuration, Timestamp};
 use crate::version::{Generation, Version};
@@ -620,6 +622,77 @@ pub struct CreateTaskRequest {
     pub simple: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_approver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_snapshot: Option<TaskPolicySnapshotCapture>,
+}
+
+/// Frozen configuration material to capture atomically with a task's initial graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPolicySnapshotCapture {
+    pub config_digest: String,
+    pub source_path: String,
+    #[serde(default)]
+    pub source_revision: Option<String>,
+    pub selected_template: String,
+    pub resolved_graph: serde_json::Value,
+    pub resolved_policy: serde_json::Value,
+}
+
+/// Request to refresh a task's immutable policy snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPolicyRefreshRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub task_id: TaskId,
+    pub expected_version: Version,
+    pub reason: String,
+    pub policy_snapshot: TaskPolicySnapshotCapture,
+}
+
+/// Result of refreshing a task policy snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPolicyRefreshOutcome {
+    pub task_id: TaskId,
+    pub task_version: Version,
+    pub previous_revision: Option<i64>,
+    pub policy_snapshot: TaskPolicySnapshotSummary,
+    pub previous_config_digest: Option<String>,
+    pub captured_at_ms: Timestamp,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// One decoded immutable `task_policy_snapshots` row.
+///
+/// `resolved_graph` carries the complete stage graph plus the
+/// `stage_id_by_key` map frozen at capture time; `resolved_policy` carries the
+/// acceptance policy, resolved verifier definitions, pinned baselines and
+/// applicable waiver rules. Both are read back only inside a verification
+/// preflight or the read-only gate; no module re-derives them from live config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPolicySnapshotRecord {
+    pub id: PolicySnapshotId,
+    pub task_id: TaskId,
+    pub revision: i64,
+    pub config_digest: String,
+    pub previous_config_digest: Option<String>,
+    pub source_path: String,
+    pub source_revision: Option<String>,
+    pub selected_template: String,
+    pub resolved_graph: serde_json::Value,
+    pub resolved_policy: serde_json::Value,
+    pub captured_at_ms: Timestamp,
+    pub captured_by: ActorMetadata,
+    pub refresh_reason: Option<String>,
+}
+
+/// Public reference to an immutable task policy revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPolicySnapshotSummary {
+    pub id: PolicySnapshotId,
+    pub revision: i64,
+    pub config_digest: String,
+    pub selected_template: String,
 }
 
 /// Result of an explicit task creation.
@@ -639,6 +712,8 @@ pub struct CreateTaskOutcome {
     pub dependencies: Vec<StageDependency>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub key_to_stage_id: BTreeMap<String, StageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_snapshot: Option<TaskPolicySnapshotSummary>,
     /// Internal marker, excluded from JSON so replay returns the same result.
     #[serde(skip)]
     pub replayed: bool,
@@ -2030,6 +2105,8 @@ pub struct CreateGraphTaskRequest {
     pub title: String,
     pub description: Option<String>,
     pub default_approver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_snapshot: Option<TaskPolicySnapshotCapture>,
     pub graph: StageGraphSpec,
 }
 
@@ -2155,6 +2232,35 @@ pub struct GateStage {
     pub assignee: Option<String>,
     pub holder: Option<String>,
     pub claim_age_ms: Option<i64>,
+    /// Per-verifier disclosure when the stage's latest policy snapshot requires
+    /// verifiers. Absent for zero-policy repositories, so the old JSON is
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Vec<GateVerification>>,
+}
+
+/// One required verifier as the read-only gate sees it. The gate never hashes,
+/// parses artifacts or reads TOML: `stale` means the persisted run cannot be
+/// bound to the latest snapshot or is not a complete, valid observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateVerification {
+    pub verifier_key: String,
+    pub status: GateVerificationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_snapshot_revision: Option<i64>,
+}
+
+/// Per-verifier gate disclosure (`missing|failed|stale|waived|satisfied`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateVerificationStatus {
+    Missing,
+    Failed,
+    Stale,
+    Waived,
+    Satisfied,
 }
 
 /// One open stage plus the two facts the decision needs but the wire shape
@@ -2184,6 +2290,619 @@ pub struct GateDecision {
     pub reason: String,
     /// Human summary, present only with `--explain`.
     pub explanation: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Verification observation contract (schema v7)
+//
+// These DTOs are the typed boundary of the `verification_runs`,
+// `verification_waivers` and `verification_baselines` tables. Raw diagnostic
+// text and report payloads never appear here: only counts, bounded formal
+// metadata and content-addressed artifact pointers cross into SQLite.
+// ---------------------------------------------------------------------------
+
+/// Lifecycle of one persisted verification run (`verification_runs.lifecycle`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationRunLifecycle {
+    Running,
+    Finished,
+}
+
+impl VerificationRunLifecycle {
+    /// Exact `verification_runs.lifecycle` member.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Finished => "finished",
+        }
+    }
+
+    /// Decode the persisted member; `None` means the stored row is corrupt.
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "running" => Some(Self::Running),
+            "finished" => Some(Self::Finished),
+            _ => None,
+        }
+    }
+}
+
+/// Observed outcome of a verification run (`verification_runs.outcome`).
+///
+/// There is deliberately no `waived` member: a waiver is a policy-evaluation
+/// result, never a fabricated run row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationOutcome {
+    Passed,
+    Failed,
+    ExecutionError,
+    Timeout,
+    Unsupported,
+    Skipped,
+}
+
+impl VerificationOutcome {
+    /// Exact `verification_runs.outcome` member.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::ExecutionError => "execution_error",
+            Self::Timeout => "timeout",
+            Self::Unsupported => "unsupported",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    /// Decode the persisted member; `None` means the stored row is corrupt.
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "passed" => Some(Self::Passed),
+            "failed" => Some(Self::Failed),
+            "execution_error" => Some(Self::ExecutionError),
+            "timeout" => Some(Self::Timeout),
+            "unsupported" => Some(Self::Unsupported),
+            "skipped" => Some(Self::Skipped),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a finished run may be used as evidence (`verification_runs.eligibility`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationEligibility {
+    Valid,
+    Stale,
+    StaleFence,
+    Ineligible,
+}
+
+impl VerificationEligibility {
+    /// Exact `verification_runs.eligibility` member.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Stale => "stale",
+            Self::StaleFence => "stale_fence",
+            Self::Ineligible => "ineligible",
+        }
+    }
+
+    /// Decode the persisted member; `None` means the stored row is corrupt.
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "valid" => Some(Self::Valid),
+            "stale" => Some(Self::Stale),
+            "stale_fence" => Some(Self::StaleFence),
+            "ineligible" => Some(Self::Ineligible),
+            _ => None,
+        }
+    }
+}
+
+/// Who produced the observation (`verification_runs.provenance`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationProvenance {
+    ObservedByOlor,
+    ImportedReport,
+    AgentAssertion,
+}
+
+impl VerificationProvenance {
+    /// Exact `verification_runs.provenance` member.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ObservedByOlor => "observed_by_olor",
+            Self::ImportedReport => "imported_report",
+            Self::AgentAssertion => "agent_assertion",
+        }
+    }
+
+    /// Decode the persisted member; `None` means the stored row is corrupt.
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "observed_by_olor" => Some(Self::ObservedByOlor),
+            "imported_report" => Some(Self::ImportedReport),
+            "agent_assertion" => Some(Self::AgentAssertion),
+            _ => None,
+        }
+    }
+}
+
+/// How the run's fingerprints were established (`verification_runs.freshness_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationFreshnessMode {
+    PrePostHash,
+    PointInTimeImport,
+}
+
+impl VerificationFreshnessMode {
+    /// Exact `verification_runs.freshness_mode` member.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrePostHash => "pre_post_hash",
+            Self::PointInTimeImport => "point_in_time_import",
+        }
+    }
+
+    /// Decode the persisted member; `None` means the stored row is corrupt.
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "pre_post_hash" => Some(Self::PrePostHash),
+            "point_in_time_import" => Some(Self::PointInTimeImport),
+            _ => None,
+        }
+    }
+}
+
+/// Stored policy-evaluation verdict of one run (`verification_runs.policy_verdict`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyVerdict {
+    NotEvaluated,
+    Pass,
+    Fail,
+    Advisory,
+}
+
+impl PolicyVerdict {
+    /// Exact `verification_runs.policy_verdict` member.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotEvaluated => "not_evaluated",
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Advisory => "advisory",
+        }
+    }
+
+    /// Decode the persisted member; `None` means the stored row is corrupt.
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "not_evaluated" => Some(Self::NotEvaluated),
+            "pass" => Some(Self::Pass),
+            "fail" => Some(Self::Fail),
+            "advisory" => Some(Self::Advisory),
+            _ => None,
+        }
+    }
+}
+
+/// One content-addressed artifact pointer (`artifact://sha256/<digest>`).
+///
+/// The same triple is used for the primary report and for every entry of
+/// `artifact_refs_json`. It carries no payload, no diagnostics and no report
+/// text, and unknown fields are rejected on decode so a payload can never be
+/// smuggled through a stored pointer array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationArtifactRef {
+    pub uri: String,
+    pub sha256: String,
+    pub bytes: i64,
+}
+
+/// Fence and policy binding of one run.
+///
+/// Every field is optional because a repository-level run binds to nothing. The
+/// database additionally enforces the co-occurrence rules (`stage` needs
+/// `task`, `attempt` needs `stage`, `claim` needs `generation`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationRunBinding {
+    pub task_id: Option<TaskId>,
+    pub stage_id: Option<StageId>,
+    pub attempt_id: Option<AttemptId>,
+    pub claim_id: Option<ClaimId>,
+    pub generation: Option<Generation>,
+    pub policy_snapshot_revision: Option<i64>,
+}
+
+/// One already-observed (finished) verification run, as the importer supplies it.
+///
+/// Field order is the canonical JSON field order of the idempotency request;
+/// do not reorder these fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewVerificationRun {
+    pub repository_id: RepositoryId,
+    pub worktree_id: Option<WorktreeId>,
+    pub verifier_key: String,
+    pub verifier_revision: Version,
+    pub definition_sha256: String,
+    pub tool_version: Option<String>,
+    pub adapter_version: String,
+    #[serde(default)]
+    pub binding: VerificationRunBinding,
+    pub provenance: VerificationProvenance,
+    pub freshness_mode: VerificationFreshnessMode,
+    pub verification_class: VerificationClass,
+    pub exploration_complete: Option<bool>,
+    pub outcome: VerificationOutcome,
+    pub eligibility: VerificationEligibility,
+    pub complete: bool,
+    pub scope_declared: bool,
+    pub scope_complete: bool,
+    pub reusable: bool,
+    pub started_at_ms: Timestamp,
+    pub finished_at_ms: Timestamp,
+    pub duration_ms: i64,
+    pub pre_fingerprint: Option<String>,
+    pub post_fingerprint: Option<String>,
+    pub input_scope_digest: Option<String>,
+    pub errors: i64,
+    pub warnings: i64,
+    pub notes: i64,
+    pub policy_verdict: PolicyVerdict,
+    pub reason: Option<String>,
+    pub artifact: Option<VerificationArtifactRef>,
+    #[serde(default)]
+    pub artifact_refs: Vec<VerificationArtifactRef>,
+    pub bounds: Option<serde_json::Value>,
+    pub assumptions: Option<serde_json::Value>,
+    pub counterexamples: Option<serde_json::Value>,
+    pub exit_code: Option<i64>,
+    pub signal: Option<i64>,
+}
+
+/// Start-time facts of one explicit `verify run`.
+///
+/// The canonical request identity deliberately omits the pre-run fingerprint,
+/// tool version and start time: those are observations of the moment, while the
+/// definition, fence and scope declaration are the caller's request. A retry of
+/// the same key therefore replays without hashing or spawning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationRunStart {
+    pub repository_id: RepositoryId,
+    pub worktree_id: Option<WorktreeId>,
+    pub verifier_key: String,
+    pub verifier_revision: Version,
+    pub definition_sha256: String,
+    pub tool_version: Option<String>,
+    pub adapter_version: String,
+    #[serde(default)]
+    pub binding: VerificationRunBinding,
+    pub freshness_mode: VerificationFreshnessMode,
+    pub verification_class: VerificationClass,
+    pub exploration_complete: Option<bool>,
+    pub scope_declared: bool,
+    pub scope_complete: bool,
+    pub pre_fingerprint: Option<String>,
+    pub input_scope_digest: Option<String>,
+    pub started_at_ms: Timestamp,
+}
+
+/// Request to reserve one `running` run and its provisional receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeginVerificationRunRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub start: VerificationRunStart,
+}
+
+/// Receipt payload of `verify run`, in both its provisional (`running`) and
+/// final (`finished`) shape. A same-key retry decodes whichever one was last
+/// committed and reports it without spawning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyRunOutcome {
+    pub verification_run: VerificationRunRecord,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Request to persist one finished observation (`verify import` / `verify assert`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordVerificationRunRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub run: NewVerificationRun,
+}
+
+/// Result of persisting one finished observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordVerificationRunOutcome {
+    pub run: VerificationRunRecord,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Terminal facts the runner writes when it closes a `running` row.
+///
+/// Deliberately distinct from [`NewVerificationRun`]: the start-time facts
+/// (repository, binding, fingerprints, input scope digest, `scope_declared`)
+/// already exist on the running row and are never rewritten by the finish step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationRunFinish {
+    pub outcome: VerificationOutcome,
+    pub eligibility: VerificationEligibility,
+    pub complete: bool,
+    pub scope_complete: bool,
+    pub reusable: bool,
+    pub finished_at_ms: Timestamp,
+    pub duration_ms: i64,
+    pub post_fingerprint: Option<String>,
+    pub errors: i64,
+    pub warnings: i64,
+    pub notes: i64,
+    pub policy_verdict: PolicyVerdict,
+    pub reason: Option<String>,
+    pub artifact: Option<VerificationArtifactRef>,
+    #[serde(default)]
+    pub artifact_refs: Vec<VerificationArtifactRef>,
+    pub bounds: Option<serde_json::Value>,
+    pub assumptions: Option<serde_json::Value>,
+    pub counterexamples: Option<serde_json::Value>,
+    pub exit_code: Option<i64>,
+    pub signal: Option<i64>,
+}
+
+/// One decoded `verification_runs` row.
+///
+/// `lifecycle = running` rows carry `finished_at_ms`, `duration_ms`, `outcome`
+/// and `eligibility` as `None`; they are never policy-eligible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationRunRecord {
+    pub id: VerificationRunId,
+    pub repository_id: RepositoryId,
+    pub worktree_id: Option<WorktreeId>,
+    pub verifier_key: String,
+    pub verifier_revision: Version,
+    pub definition_sha256: String,
+    pub tool_version: Option<String>,
+    pub adapter_version: String,
+    pub binding: VerificationRunBinding,
+    pub provenance: VerificationProvenance,
+    pub freshness_mode: VerificationFreshnessMode,
+    pub verification_class: VerificationClass,
+    pub exploration_complete: Option<bool>,
+    pub lifecycle: VerificationRunLifecycle,
+    pub outcome: Option<VerificationOutcome>,
+    pub eligibility: Option<VerificationEligibility>,
+    pub complete: bool,
+    pub scope_declared: bool,
+    pub scope_complete: bool,
+    pub reusable: bool,
+    pub started_at_ms: Timestamp,
+    pub finished_at_ms: Option<Timestamp>,
+    pub duration_ms: Option<i64>,
+    pub pre_fingerprint: Option<String>,
+    pub post_fingerprint: Option<String>,
+    pub input_scope_digest: Option<String>,
+    pub errors: i64,
+    pub warnings: i64,
+    pub notes: i64,
+    pub policy_verdict: PolicyVerdict,
+    pub reason: Option<String>,
+    pub artifact: Option<VerificationArtifactRef>,
+    pub artifact_refs: Vec<VerificationArtifactRef>,
+    pub bounds: Option<serde_json::Value>,
+    pub assumptions: Option<serde_json::Value>,
+    pub counterexamples: Option<serde_json::Value>,
+    pub runner_pid: Option<i64>,
+    pub runner_start_token: Option<String>,
+    pub exit_code: Option<i64>,
+    pub signal: Option<i64>,
+}
+
+/// Bounded, filterable `verify list` selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListVerificationRunsFilter {
+    pub repository_id: Option<RepositoryId>,
+    pub verifier_key: Option<String>,
+    pub task_id: Option<TaskId>,
+    pub stage_id: Option<StageId>,
+    pub attempt_id: Option<AttemptId>,
+    pub lifecycle: Option<VerificationRunLifecycle>,
+    pub limit: i64,
+    pub cursor: Option<String>,
+}
+
+impl Default for ListVerificationRunsFilter {
+    fn default() -> Self {
+        Self {
+            repository_id: None,
+            verifier_key: None,
+            task_id: None,
+            stage_id: None,
+            attempt_id: None,
+            lifecycle: None,
+            limit: 50,
+            cursor: None,
+        }
+    }
+}
+
+/// One page of decoded runs, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationRunList {
+    pub repository_id: Option<RepositoryId>,
+    pub runs: Vec<VerificationRunRecord>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub limit: i64,
+}
+
+/// Exact fence binding used to select the latest run of one verification context.
+///
+/// Unlike [`ListVerificationRunsFilter`], an absent field means `IS NULL`: the
+/// query never falls back to "any stage" or "any claim", so an older pass of a
+/// different fence can never be returned as the latest run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationRunQuery {
+    pub repository_id: RepositoryId,
+    pub verifier_key: String,
+    pub worktree_id: Option<WorktreeId>,
+    pub task_id: Option<TaskId>,
+    pub stage_id: Option<StageId>,
+    pub attempt_id: Option<AttemptId>,
+    pub claim_id: Option<ClaimId>,
+    pub generation: Option<Generation>,
+}
+
+/// Identity of one append-only baseline history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationBaselineKey {
+    pub repository_id: RepositoryId,
+    pub verifier_key: String,
+    pub definition_sha256: String,
+    pub input_scope_digest: String,
+}
+/// Request to append revision `N+1` of one baseline history (`baseline set`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppendVerificationBaselineRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub key: VerificationBaselineKey,
+    pub run_id: VerificationRunId,
+    pub reason: String,
+}
+
+/// Result of appending one baseline revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppendVerificationBaselineOutcome {
+    pub baseline: VerificationBaselineRecord,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// One decoded `verification_baselines` row (append-only, never updated).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationBaselineRecord {
+    pub id: VerificationBaselineId,
+    pub repository_id: RepositoryId,
+    pub verifier_key: String,
+    pub definition_sha256: String,
+    pub input_scope_digest: String,
+    pub revision: i64,
+    pub run_id: VerificationRunId,
+    pub reason: String,
+    pub set_at_ms: Timestamp,
+    pub set_by: ActorMetadata,
+}
+
+/// Request to grant one waiver (`waiver add`).
+///
+/// `expires_at_ms = None` is the explicit permanent grant; an expiry must be in
+/// the future when the grant commits. The database stores the derived
+/// `permanent` flag, never a caller-supplied contradiction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantVerificationWaiverRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub repository_id: RepositoryId,
+    pub task_id: TaskId,
+    pub stage_id: Option<StageId>,
+    pub verifier_key: String,
+    pub scope_key: String,
+    pub diagnostic_identity: Option<String>,
+    pub config_rule_digest: String,
+    pub reason: String,
+    pub expires_at_ms: Option<Timestamp>,
+}
+
+/// Result of granting one waiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantVerificationWaiverOutcome {
+    pub waiver: VerificationWaiverRecord,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// Request to revoke one waiver (`waiver revoke`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeVerificationWaiverRequest {
+    pub idempotency_key: IdempotencyKey,
+    pub actor: ActorMetadata,
+    pub waiver_id: VerificationWaiverId,
+    pub reason: String,
+}
+
+/// Result of revoking one waiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeVerificationWaiverOutcome {
+    pub waiver: VerificationWaiverRecord,
+    #[serde(skip)]
+    pub replayed: bool,
+}
+
+/// One decoded `verification_waivers` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationWaiverRecord {
+    pub id: VerificationWaiverId,
+    pub repository_id: RepositoryId,
+    pub task_id: TaskId,
+    pub stage_id: Option<StageId>,
+    pub verifier_key: String,
+    pub scope_key: String,
+    pub diagnostic_identity: Option<String>,
+    pub config_rule_digest: String,
+    pub reason: String,
+    pub granted_by: ActorMetadata,
+    pub created_at_ms: Timestamp,
+    pub expires_at_ms: Option<Timestamp>,
+    pub permanent: bool,
+    pub revoked_at_ms: Option<Timestamp>,
+    pub revoked_by: Option<ActorMetadata>,
+    pub revoke_reason: Option<String>,
+}
+
+/// Bounded, filterable `waiver list` selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListVerificationWaiversFilter {
+    pub repository_id: Option<RepositoryId>,
+    pub task_id: Option<TaskId>,
+    pub stage_id: Option<StageId>,
+    pub verifier_key: Option<String>,
+    pub active_only: bool,
+    pub limit: i64,
+    pub cursor: Option<String>,
+}
+
+impl Default for ListVerificationWaiversFilter {
+    fn default() -> Self {
+        Self {
+            repository_id: None,
+            task_id: None,
+            stage_id: None,
+            verifier_key: None,
+            active_only: false,
+            limit: 50,
+            cursor: None,
+        }
+    }
+}
+
+/// One page of decoded waivers, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationWaiverList {
+    pub repository_id: Option<RepositoryId>,
+    pub waivers: Vec<VerificationWaiverRecord>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub limit: i64,
 }
 
 #[cfg(test)]

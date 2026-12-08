@@ -112,6 +112,7 @@ fn make_task(
         description: None,
         default_approver: None,
         simple: false,
+        policy_snapshot: None,
     })
     .expect("create task")
     .task

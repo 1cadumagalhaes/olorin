@@ -10,8 +10,9 @@ use crate::error::OlorError;
 use crate::execution::evaluate_task_eligibility;
 use crate::ids::{RepositoryId, WorkItemId, WorktreeId};
 use crate::models::{
-    ActiveTaskSummary, GateStage, GateStageRecord, RepositoryWorkflowSummary, StageExecutionState,
-    StatusStageItem, StatusWorkflowFilter, TaskRecord, TaskStatus, WorkflowStageCounts,
+    ActiveTaskSummary, GateStage, GateStageRecord, GateVerification, GateVerificationStatus,
+    RepositoryWorkflowSummary, StageExecutionState, StatusStageItem, StatusWorkflowFilter,
+    TaskRecord, TaskStatus, WorkflowStageCounts,
 };
 use crate::time::Timestamp;
 
@@ -384,6 +385,14 @@ impl Database {
                         } else {
                             None
                         };
+                        let verification = stage_verification_disclosure(
+                            &database.conn,
+                            &database.db_path,
+                            repository_id,
+                            task.id,
+                            stage.id,
+                            now,
+                        )?;
                         records.push(GateStageRecord {
                             stage: GateStage {
                                 stage_id: stage.id,
@@ -398,6 +407,7 @@ impl Database {
                                         .saturating_sub(claim.acquired_at_ms.unix_millis())
                                         .max(0)
                                 }),
+                                verification,
                             },
                             deferred_until_ms,
                             unblock_action: state
@@ -412,6 +422,86 @@ impl Database {
             Ok(records)
         })
     }
+}
+
+/// Per-verifier gate disclosure from persisted rows only: no TOML, no hashing,
+/// no artifact reads, no fingerprint and no verifier spawn.
+fn stage_verification_disclosure(
+    conn: &Connection,
+    db_path: &Path,
+    repository_id: RepositoryId,
+    task_id: crate::ids::TaskId,
+    stage_id: crate::ids::StageId,
+    now: Timestamp,
+) -> Result<Option<Vec<GateVerification>>, OlorError> {
+    let Some(snapshot) = super::task::load_policy_snapshot_conn(conn, db_path, task_id, None)?
+    else {
+        return Ok(None);
+    };
+    let rules = crate::verify::policy::required_rules(&snapshot, stage_id)?;
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    let mut items = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let active_waivers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM verification_waivers WHERE repository_id = ?1 \
+                 AND task_id = ?2 AND verifier_key = ?3 AND revoked_at_ms IS NULL \
+                 AND (permanent = 1 OR expires_at_ms > ?4) \
+                 AND (stage_id IS NULL OR stage_id = ?5)",
+                params![
+                    repository_id.to_blob().to_vec(),
+                    task_id.to_blob().to_vec(),
+                    rule.verifier_key,
+                    now.unix_millis(),
+                    stage_id.to_blob().to_vec()
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|error| {
+                super::conn::sql_failure(db_path, "count active gate waivers", error)
+            })?;
+        let run = super::verification::latest_gate_run_conn(
+            conn,
+            db_path,
+            repository_id,
+            task_id,
+            stage_id,
+            &rule.verifier_key,
+        )?;
+        let status = if active_waivers > 0 {
+            GateVerificationStatus::Waived
+        } else {
+            match run.as_ref() {
+                None => GateVerificationStatus::Missing,
+                Some(run)
+                    if run.lifecycle != crate::models::VerificationRunLifecycle::Finished
+                        || !run.complete
+                        || !run.scope_complete
+                        || run.eligibility
+                            != Some(crate::models::VerificationEligibility::Valid)
+                        || run.binding.policy_snapshot_revision != Some(snapshot.revision) =>
+                {
+                    GateVerificationStatus::Stale
+                }
+                Some(run)
+                    if run.outcome != Some(crate::models::VerificationOutcome::Passed)
+                        || run.policy_verdict != crate::models::PolicyVerdict::Pass =>
+                {
+                    GateVerificationStatus::Failed
+                }
+                Some(_) => GateVerificationStatus::Satisfied,
+            }
+        };
+        items.push(GateVerification {
+            verifier_key: rule.verifier_key,
+            status,
+            run_id: run.map(|run| run.id.to_string()),
+            policy_snapshot_revision: Some(snapshot.revision),
+        });
+    }
+    Ok(Some(items))
 }
 
 /// Resolve which work items the repository summary and the gate both speak for.
@@ -701,6 +791,7 @@ mod tests {
                 description: None,
                 simple: false,
                 default_approver: Some("reviewer".to_owned()),
+                policy_snapshot: None,
             })
             .expect("task 1")
             .task;
@@ -863,6 +954,7 @@ mod tests {
                 description: None,
                 simple: true,
                 default_approver: None,
+                policy_snapshot: None,
             })
             .expect("task 2");
         let now = Timestamp::now().expect("now");
@@ -1017,6 +1109,7 @@ mod tests {
                 description: None,
                 simple: false,
                 default_approver: None,
+                policy_snapshot: None,
             })
             .expect("create task")
             .task;

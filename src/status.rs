@@ -207,8 +207,22 @@ fn decide(records: Vec<GateStageRecord>, explain: bool, actor: Option<&str>) -> 
     let mut unsettled = 0usize;
     let mut held = 0usize;
     let mut elsewhere = 0usize;
+    let mut verification_blockers = 0usize;
 
     for record in records {
+        if let Some(verification) = record.stage.verification.as_ref() {
+            verification_blockers += verification
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item.status,
+                        crate::models::GateVerificationStatus::Missing
+                            | crate::models::GateVerificationStatus::Failed
+                            | crate::models::GateVerificationStatus::Stale
+                    )
+                })
+                .count();
+        }
         open_stages += 1;
         match record.stage.state {
             StageExecutionState::Eligible
@@ -249,11 +263,11 @@ fn decide(records: Vec<GateStageRecord>, explain: bool, actor: Option<&str>) -> 
         }
     }
 
-    let can_stop = runnable.is_empty() && unsettled == 0 && held == 0;
+    let can_stop = runnable.is_empty() && unsettled == 0 && held == 0 && verification_blockers == 0;
     let reason = if open_stages == 0 {
         "no open stages for this repository: nothing holds the turn".to_owned()
     } else {
-        gate_reason(&runnable, unsettled, held, elsewhere)
+        gate_reason(&runnable, unsettled, held, elsewhere, verification_blockers)
     };
     let explanation = explain.then(|| gate_explanation(can_stop, &runnable, &blocked, &reason));
     GateDecision {
@@ -265,8 +279,19 @@ fn decide(records: Vec<GateStageRecord>, explain: bool, actor: Option<&str>) -> 
     }
 }
 
-fn gate_reason(runnable: &[GateStage], unsettled: usize, held: usize, elsewhere: usize) -> String {
-    if runnable.is_empty() && unsettled == 0 && held == 0 && elsewhere == 0 {
+fn gate_reason(
+    runnable: &[GateStage],
+    unsettled: usize,
+    held: usize,
+    elsewhere: usize,
+    verification_blockers: usize,
+) -> String {
+    if runnable.is_empty()
+        && unsettled == 0
+        && held == 0
+        && elsewhere == 0
+        && verification_blockers == 0
+    {
         return "no runnable work: every open stage is deferred with a deadline, \
                 blocked with an unblock action, or already accepted"
             .to_owned();
@@ -300,6 +325,12 @@ fn gate_reason(runnable: &[GateStage], unsettled: usize, held: usize, elsewhere:
             "{elsewhere} stage{} held by another actor; recover or transfer {} once the lease expires",
             if elsewhere == 1 { "" } else { "s" },
             if elsewhere == 1 { "it" } else { "them" },
+        ));
+    }
+    if verification_blockers != 0 {
+        clauses.push(format!(
+            "{verification_blockers} required verifier{} not satisfied: import a passing observation, record a waiver, or reject the stage",
+            if verification_blockers == 1 { "" } else { "s" },
         ));
     }
     clauses.join("; ")

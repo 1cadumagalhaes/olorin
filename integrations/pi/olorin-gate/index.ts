@@ -17,7 +17,16 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const GATE_BINARY = "olor";
 const GATE_TIMEOUT_MS = 1500;
 const GATE_WORK_REMAINS = 10;
+const GATE_SCHEMA_ERROR = 6;
 const MAX_CONTINUATIONS = 2;
+
+/** The only two exit-6 schema codes that are actionable in-session. */
+const SCHEMA_REMEDIATION: Record<string, string> = {
+  migration_required:
+    "olor: the state database needs a schema migration before the gate can run. Run `olor migrate`, then continue.",
+  schema_too_new:
+    "olor: the state database was written by a newer Olorin schema. Upgrade the `olor` binary, then continue.",
+};
 /**
  * The identity this adapter acts under. The gate uses it to tell "I still hold a
  * claim" from "a peer is working": the first refuses the stop, the second only
@@ -84,6 +93,38 @@ export function decide(run: GateRun): Gate | null {
     return null;
   }
   return decision;
+}
+
+/**
+ * What one gate invocation means for the session.
+ *
+ * `killed` is checked first, then exit 10 (the unchanged gate decision), then
+ * exit 6. Only the two schema codes in {@link SCHEMA_REMEDIATION} are visible;
+ * every other exit-6 payload — malformed JSON, a missing `error.code`, a
+ * `storage` failure — stays a silent fail-open `null`.
+ */
+export type GateClassification =
+  | { kind: "gate"; gate: Gate }
+  | { kind: "schema"; code: "migration_required" | "schema_too_new"; content: string };
+
+export function classifyGateRun(run: GateRun): GateClassification | null {
+  if (run.killed) return null;
+  if (run.code === GATE_WORK_REMAINS) {
+    const gate = decide(run);
+    return gate ? { kind: "gate", gate } : null;
+  }
+  if (run.code !== GATE_SCHEMA_ERROR) return null;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(run.stdout);
+  } catch {
+    return null;
+  }
+  const code = (payload as { error?: { code?: unknown } } | null)?.error?.code;
+  if (typeof code !== "string") return null;
+  const content = SCHEMA_REMEDIATION[code];
+  if (!content) return null;
+  return { kind: "schema", code: code as "migration_required" | "schema_too_new", content };
 }
 
 function humanAge(ms: number | null): string {
@@ -154,9 +195,31 @@ export default function (pi: ExtensionAPI) {
         cwd: ctx.cwd,
         timeout: GATE_TIMEOUT_MS,
       });
-      const gate = decide({ code: run.code, stdout: run.stdout, killed: run.killed });
-      if (!gate) return;
+      const classified = classifyGateRun({
+        code: run.code,
+        stdout: run.stdout,
+        killed: run.killed,
+      });
+      if (!classified) return;
 
+      if (classified.kind === "schema") {
+        // Actionable once, visible to the operator, never a continuation: the
+        // session cannot fix a schema mismatch by asking the model again.
+        return {
+          entries: [
+            ...event.entries,
+            {
+              type: "custom_message" as const,
+              customType: "olorin-gate",
+              content: classified.content,
+              display: true,
+            },
+          ],
+          continue: false,
+        };
+      }
+
+      const gate = classified.gate;
       const message = {
         type: "custom_message" as const,
         customType: "olorin-gate",

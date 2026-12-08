@@ -67,6 +67,10 @@ mod schema;
 mod stage;
 mod status;
 mod task;
+mod verification;
+pub use verification::ProvisionalReceipt;
+pub(crate) use verification::RUN_OPERATION;
+pub use verification::begin_run_request_bytes;
 mod work;
 
 use std::cell::Cell;
@@ -87,7 +91,7 @@ use crate::models::{
 use crate::time::Timestamp;
 
 /// Schema version this binary writes and requires.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 pub(crate) const DEFAULT_PAGE_LIMIT: i64 = 50;
 pub(crate) const MAX_PAGE_LIMIT: i64 = 200;
@@ -250,6 +254,9 @@ const SQL_RECEIPT: &str =
 const SQL_INSERT_RECEIPT: &str = "INSERT INTO idempotency_keys \
      (key, operation, request_bytes, response_json, created_at_ms) \
      VALUES (?1, ?2, ?3, ?4, ?5)";
+
+const SQL_UPDATE_RECEIPT: &str = "UPDATE idempotency_keys SET response_json = ?1 \
+     WHERE key = ?2 AND operation = ?3 AND request_bytes = ?4";
 
 const SQL_INSERT_REPOSITORY: &str = "INSERT INTO repositories \
      (id, canonical_git_common_dir, created_at_ms, registered_by_actor, \
@@ -749,6 +756,51 @@ fn receipt(
         })),
         None => Ok(None),
     }
+}
+
+/// Two-phase receipt finalizer used by the explicit runner.
+///
+/// The provisional receipt is committed by the reservation transaction; the
+/// completion transaction verifies that the same key, operation and canonical
+/// request bytes still describe it and replaces only `response_json`. It must be
+/// called with the *completion* transaction's connection, so the run row and
+/// its receipt commit atomically. `mutate_idempotent` cannot do this: it replays
+/// any existing receipt and only ever inserts.
+pub(super) fn finalize_provisional_receipt(
+    conn: &Connection,
+    db_path: &Path,
+    key: &str,
+    operation: &str,
+    request_bytes: &[u8],
+    response_json: &[u8],
+) -> Result<(), OlorError> {
+    let stored = receipt(conn, db_path, key)?.ok_or_else(|| {
+        OlorError::internal("the provisional receipt disappeared before finalization")
+    })?;
+    if stored.operation != operation || stored.request_bytes != request_bytes {
+        return Err(OlorError::idempotency_conflict(
+            key,
+            &stored.operation,
+            operation,
+        ));
+    }
+    let changed = conn
+        .execute(
+            SQL_UPDATE_RECEIPT,
+            params![
+                response_json.to_vec(),
+                key,
+                operation,
+                request_bytes.to_vec()
+            ],
+        )
+        .map_err(|error| conn::sql_failure(db_path, "finalize a provisional receipt", error))?;
+    if changed != 1 {
+        return Err(OlorError::internal(
+            "the provisional receipt could not be finalized exactly once",
+        ));
+    }
+    Ok(())
 }
 
 fn insert_receipt(

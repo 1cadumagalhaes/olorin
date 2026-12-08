@@ -1,3 +1,21 @@
+## v0.4.0 (2026-12-08)
+Schema: v7, envelope v1
+
+### Mudanças de comportamento
+- Adiciona as quatro tabelas da v7 `task_policy_snapshots`, `verification_runs`, `verification_waivers` e `verification_baselines` numa migração aditiva; `olor migrate` é a atualização explícita, todo verbo de escrita migra atomicamente e leituras nunca migram.
+- Adiciona 14 folhas de verificação (65 no total): `verify run`, `verify import`, `verify assert`, `verify list`, `verify show`, `verify baseline set|show`, `verify waiver add|revoke|list`, mais as folhas de política da fatia 1; novos prefixos de id tipado `psnap_`, `vrun_`, `vwaiv_`, `vbase_`.
+- Adiciona `.olorin/config.toml` (`config_version = 1`) com `config validate`/`config effective` e `init`, e snapshots imutáveis de política de tarefa via `task create --template` e `task policy refresh` (recusado com reivindicações abertas).
+- `verify run` é o único verbo que lança um comando configurado: declarações argv-only (formas de shell exigem `allow_shell=true`), `env_clear()` com `env_allowlist`, executável canonizado, relógio limitado pela configuração, tetos por fluxo de saída e limpeza da árvore de processos (grupo POSIX; Job Object no Windows); conclusão exige saída do líder e EOF nos dois pipes.
+- Execuções vão de `running` para `finished` com recibo provisório finalizado na mesma transação dos fatos terminais; repetir a mesma chave relata a execução existente e nunca relança, e linhas `running` com pid comprovadamente ausente leem como `orphaned` derivado, sem mutação na leitura.
+- A frescura é honesta: impressões digitais pré/pós iguais para `valid`, `stale` para árvore alterada, `stale_fence` para reivindicação alterada/expirada/transferida, `ineligible` para tetos ou relatórios incompletos/inanalisáveis; importações são observações pontuais sem isolamento de snapshot.
+- `stage submit`, `stage accept` e `gate` leem apenas snapshots, execuções, baselines e dispensas persistidas; só calculam impressão digital quando o snapshot de política exige verificadores e nunca lançam processos; o gate do Pi exibe a remediação exit-6 `migration_required` / `schema_too_new` uma vez, visivelmente, sem consumir continuação.
+- O runner observa e carimba; ele não contém: um comando declarado roda com os privilégios do chamador, sistema de arquivos e rede, e o casamento de baseline/dispensa falha fechado em `identity_insufficient`.
+- Alvos de release: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (estáticos), `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`.
+
+### Notas de atualização
+- A atualização de v6 para v7 é aditiva: quatro tabelas novas, nenhum `ALTER TABLE`, nenhuma linha reescrita; um arquivo anterior à v6 migra pelo mesmo caminho.
+- Execute `olor migrate` ou `make install`. O schema v7 é só-para-frente: após a migração, um binário antigo reporta `schema_too_new` (saída 6) e deve ser atualizado.
+
 ## v0.3.0 (2026-11-30)
 Schema: v6, envelope v1
 

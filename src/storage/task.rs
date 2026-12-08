@@ -38,10 +38,10 @@
 //! * ids are 16-byte BLOBs, so `ORDER BY stage_id, depends_on_stage_id` is
 //!   exactly canonical stage-id text order (UUID bytes are big-endian hex).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::json;
 
@@ -50,13 +50,15 @@ use super::{Database, Mutation, codec};
 use crate::error::OlorError;
 use crate::execution;
 use crate::idempotency::IdempotencyKey;
-use crate::ids::{StageId, TaskId, WorkItemId};
+use crate::ids::{PolicySnapshotId, StageId, TaskId, WorkItemId};
 use crate::models::{
     ActorMetadata, CreateGraphTaskRequest, CreateTaskOutcome, CreateTaskRequest, ListScope,
     ListTasksFilter, SetTaskApproverRequest, SetTaskEditorsRequest, StageDependency,
-    StageExecutionState, StageRecord, TaskDetail, TaskEditOutcome, TaskList, TaskRecord,
-    TaskStatus, TaskStatusFilter, TaskSummary, WorkflowStageCounts, validate_actor,
-    validate_description, validate_title,
+    StageExecutionState, StageRecord, TaskDetail, TaskEditOutcome, TaskList,
+    TaskPolicyRefreshOutcome, TaskPolicyRefreshRequest, TaskPolicySnapshotCapture,
+    TaskPolicySnapshotRecord, TaskPolicySnapshotSummary, TaskRecord, TaskStatus, TaskStatusFilter,
+    TaskSummary, WorkflowStageCounts, validate_actor, validate_description, validate_reason,
+    validate_title,
 };
 use crate::roles;
 use crate::time::Timestamp;
@@ -64,6 +66,7 @@ use crate::version::Version;
 
 /// Frozen operation ids stored with each receipt.
 pub(crate) const CREATE_TASK_OPERATION: &str = "task.create";
+pub(crate) const REFRESH_TASK_POLICY_OPERATION: &str = "task.policy.refresh";
 pub(crate) const SET_TASK_EDITORS_OPERATION: &str = "task.editors.set";
 pub(crate) const SET_TASK_APPROVER_OPERATION: &str = "task.approver.set";
 
@@ -110,6 +113,8 @@ struct CanonicalCreateTaskRequest<'a> {
     simple: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     default_approver: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_snapshot: Option<&'a TaskPolicySnapshotCapture>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -124,7 +129,19 @@ struct CanonicalCreateGraphTaskRequest<'a> {
     title: &'a str,
     description: Option<&'a str>,
     default_approver: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_snapshot: Option<&'a TaskPolicySnapshotCapture>,
     graph: &'a crate::models::StageGraphSpec,
+}
+
+#[derive(Serialize)]
+struct CanonicalRefreshTaskPolicyRequest<'a> {
+    operation: &'a str,
+    actor: &'a ActorMetadata,
+    task_id: String,
+    expected_version: i64,
+    reason: &'a str,
+    policy_snapshot: &'a TaskPolicySnapshotCapture,
 }
 
 #[derive(Serialize)]
@@ -177,6 +194,7 @@ impl Database {
             description.as_deref(),
             request.simple,
             default_approver.as_deref(),
+            request.policy_snapshot.as_ref(),
         )?;
 
         let outcome = self.mutate_idempotent(
@@ -216,12 +234,29 @@ impl Database {
                     Vec::new()
                 };
 
+                let policy_snapshot = request.policy_snapshot.as_ref().map(|capture| {
+                    insert_policy_snapshot(
+                        conn,
+                        db_path,
+                        task.id,
+                        capture,
+                        serde_json::json!({"stages": [], "dependencies": [], "stage_id_by_key": {}}),
+                        PolicySnapshotInsertContext {
+                            revision: 1,
+                            previous_config_digest: None,
+                            refresh_reason: None,
+                            now,
+                            actor: &actor,
+                        },
+                    )
+                }).transpose()?;
                 Ok(CreateTaskOutcome {
                     task,
                     stages,
                     initial_claim: None,
                     dependencies: Vec::new(),
                     key_to_stage_id: std::collections::BTreeMap::new(),
+                    policy_snapshot,
                     replayed: false,
                 })
             },
@@ -328,6 +363,7 @@ impl Database {
             title: &title,
             description: description.as_deref(),
             default_approver: default_approver.as_deref(),
+            policy_snapshot: request.policy_snapshot.as_ref(),
             graph: &request.graph,
         })
         .map_err(|e| OlorError::internal(e.to_string()))?;
@@ -364,12 +400,37 @@ impl Database {
                     &[],
                     &[],
                 )?;
+                let policy_snapshot = request
+                    .policy_snapshot
+                    .as_ref()
+                    .map(|capture| {
+                        let resolved_graph = serde_json::json!({
+                            "graph": request.graph,
+                            "stage_id_by_key": inserted.key_to_stage_id,
+                        });
+                        insert_policy_snapshot(
+                            conn,
+                            db_path,
+                            task.id,
+                            capture,
+                            resolved_graph,
+                            PolicySnapshotInsertContext {
+                                revision: 1,
+                                previous_config_digest: None,
+                                refresh_reason: None,
+                                now,
+                                actor: &actor,
+                            },
+                        )
+                    })
+                    .transpose()?;
                 Ok(CreateTaskOutcome {
                     task,
                     stages: inserted.stages,
                     dependencies: inserted.dependencies,
                     key_to_stage_id: inserted.key_to_stage_id,
                     initial_claim: None,
+                    policy_snapshot,
                     replayed: false,
                 })
             },
@@ -378,6 +439,120 @@ impl Database {
             mut value,
             replayed,
         } = result;
+        value.replayed = replayed;
+        Ok(value)
+    }
+
+    /// The latest immutable policy snapshot of one task.
+    pub fn latest_task_policy_snapshot(
+        &self,
+        task_id: TaskId,
+    ) -> Result<Option<TaskPolicySnapshotRecord>, OlorError> {
+        load_policy_snapshot_conn(&self.conn, &self.db_path, task_id, None)
+    }
+
+    /// One pinned immutable policy snapshot revision of one task.
+    pub fn task_policy_snapshot(
+        &self,
+        task_id: TaskId,
+        revision: i64,
+    ) -> Result<Option<TaskPolicySnapshotRecord>, OlorError> {
+        if revision <= 0 {
+            return Err(
+                OlorError::usage("snapshot revision must be a positive integer")
+                    .with_detail("field", json!("revision")),
+            );
+        }
+        load_policy_snapshot_conn(&self.conn, &self.db_path, task_id, Some(revision))
+    }
+
+    /// Capture a new immutable task policy revision and advance the task version.
+    pub fn refresh_task_policy(
+        &mut self,
+        request: &TaskPolicyRefreshRequest,
+    ) -> Result<TaskPolicyRefreshOutcome, OlorError> {
+        let actor = ActorMetadata::parse(
+            request.actor.actor.clone(),
+            request.actor.session.clone(),
+            request.actor.harness.clone(),
+        )?;
+        let key = IdempotencyKey::parse(request.idempotency_key.as_str())
+            .map_err(|error| OlorError::usage(error.message().to_owned()))?;
+        let reason = validate_reason(&request.reason)?;
+        validate_policy_capture(&request.policy_snapshot)?;
+        let bytes = serde_json::to_vec(&CanonicalRefreshTaskPolicyRequest {
+            operation: REFRESH_TASK_POLICY_OPERATION,
+            actor: &actor,
+            task_id: request.task_id.to_string(),
+            expected_version: request.expected_version.get(),
+            reason: &reason,
+            policy_snapshot: &request.policy_snapshot,
+        })
+        .map_err(|error| OlorError::internal(error.to_string()))?;
+        let mutation = self.mutate_idempotent(
+            REFRESH_TASK_POLICY_OPERATION,
+            key.as_str(),
+            &bytes,
+            |conn, db_path, now| {
+                let task = load_task(conn, db_path, request.task_id)?.ok_or_else(|| task_not_found(request.task_id))?;
+                super::stage::require_editor(&actor, &task)?;
+                require_expected_version(TaskId::ENTITY, task.id, request.expected_version, task.version)?;
+                let status = helpers::load_task_closure(conn, db_path, task.id)?;
+                execution::require_task_open(&task, &status)?;
+                let open_claim: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM claims WHERE task_id=?1 AND ended_at_ms IS NULL)",
+                    params![task.id.to_blob().to_vec()],
+                    |row| row.get(0),
+                ).map_err(|error| super::conn::sql_failure(db_path, "check task policy refresh claims", error))?;
+                if open_claim {
+                    return Err(OlorError::invalid_transition("task policy cannot be refreshed while a claim is open")
+                        .with_detail("reason", json!("task_has_open_claims"))
+                        .with_detail("task_id", json!(task.id.to_string())));
+                }
+                let previous: Option<(i64, String, String)> = conn.query_row(
+                    "SELECT revision, config_digest, resolved_graph_json FROM task_policy_snapshots WHERE task_id=?1 ORDER BY revision DESC LIMIT 1",
+                    params![task.id.to_blob().to_vec()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ).optional().map_err(|error| super::conn::sql_failure(db_path, "read the previous policy snapshot", error))?;
+                let (previous_revision, previous_digest, previous_graph) = match previous {
+                    Some((revision, digest, graph)) => (Some(revision), Some(digest), Some(graph)),
+                    None => (None, None, None),
+                };
+                let revision = previous_revision.unwrap_or(0).checked_add(1).ok_or_else(|| OlorError::storage("policy snapshot revision overflow"))?;
+                let resolved_graph = refresh_resolved_graph(
+                    conn, db_path, task.id, &request.policy_snapshot, previous_graph.as_deref(),
+                )?;
+                let snapshot = insert_policy_snapshot(
+                    conn,
+                    db_path,
+                    task.id,
+                    &request.policy_snapshot,
+                    resolved_graph,
+                    PolicySnapshotInsertContext {
+                        revision,
+                        previous_config_digest: previous_digest.as_deref(),
+                        refresh_reason: Some(&reason),
+                        now,
+                        actor: &actor,
+                    },
+                )?;
+                let task_version = next_version(task.version)?;
+                set_task_version(conn, db_path, task.id, task_version)?;
+                Ok(TaskPolicyRefreshOutcome {
+                    task_id: task.id,
+                    task_version,
+                    previous_revision,
+                    policy_snapshot: snapshot,
+                    previous_config_digest: previous_digest,
+                    captured_at_ms: now,
+                    replayed: false,
+                })
+            },
+        )?;
+        let Mutation {
+            mut value,
+            replayed,
+        } = mutation;
         value.replayed = replayed;
         Ok(value)
     }
@@ -638,6 +813,203 @@ impl Database {
     }
 }
 
+fn validate_policy_capture(capture: &TaskPolicySnapshotCapture) -> Result<(), OlorError> {
+    let digest_valid = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    if !digest_valid(&capture.config_digest) {
+        return Err(
+            OlorError::usage("policy snapshot config_digest must be lowercase SHA-256")
+                .with_detail("field", json!("config_digest")),
+        );
+    }
+    if capture.source_path.trim().is_empty() || capture.selected_template.trim().is_empty() {
+        return Err(OlorError::usage(
+            "policy snapshot source_path and selected_template must not be empty",
+        )
+        .with_detail("field", json!("policy_snapshot")));
+    }
+    if !capture.resolved_policy.is_object() {
+        return Err(
+            OlorError::usage("resolved policy snapshot must be a JSON object")
+                .with_detail("field", json!("resolved_policy")),
+        );
+    }
+    Ok(())
+}
+
+/// Decode the latest (`revision = None`) or one pinned policy snapshot.
+pub(crate) fn load_policy_snapshot_conn(
+    conn: &Connection,
+    db_path: &Path,
+    task_id: TaskId,
+    revision: Option<i64>,
+) -> Result<Option<TaskPolicySnapshotRecord>, OlorError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, task_id, revision, config_digest, previous_config_digest, source_path, \
+             source_revision, selected_template, resolved_graph_json, resolved_policy_json, \
+             captured_at_ms, captured_by_actor, captured_by_session, captured_by_harness, \
+             refresh_reason FROM task_policy_snapshots WHERE task_id = ?1 \
+             AND (?2 IS NULL OR revision = ?2) ORDER BY revision DESC LIMIT 1",
+        )
+        .map_err(|error| {
+            super::conn::sql_failure(db_path, "prepare a policy snapshot read", error)
+        })?;
+    statement
+        .query_row(
+            params![task_id.to_blob().to_vec(), revision],
+            policy_snapshot_row,
+        )
+        .optional()
+        .map_err(|error| super::conn::sql_failure(db_path, "read a policy snapshot", error))
+}
+
+fn policy_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskPolicySnapshotRecord> {
+    let invalid = |message: &str| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Blob,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                message.to_owned(),
+            )),
+        )
+    };
+    let id: Vec<u8> = row.get(0)?;
+    let task_id: Vec<u8> = row.get(1)?;
+    let id = PolicySnapshotId::from_blob(&id).map_err(|_| invalid("invalid policy snapshot id"))?;
+    let task_id = TaskId::from_blob(&task_id).map_err(|_| invalid("invalid task id"))?;
+    let graph_text: String = row.get(8)?;
+    let policy_text: String = row.get(9)?;
+    let resolved_graph: serde_json::Value =
+        serde_json::from_str(&graph_text).map_err(|_| invalid("invalid resolved graph JSON"))?;
+    let resolved_policy: serde_json::Value =
+        serde_json::from_str(&policy_text).map_err(|_| invalid("invalid resolved policy JSON"))?;
+    let actor: String = row.get(11)?;
+    let session: Option<String> = row.get(12)?;
+    let harness: Option<String> = row.get(13)?;
+    let captured_by = ActorMetadata::parse(actor, session, harness)
+        .map_err(|_| invalid("invalid policy snapshot actor"))?;
+    Ok(TaskPolicySnapshotRecord {
+        id,
+        task_id,
+        revision: row.get(2)?,
+        config_digest: row.get(3)?,
+        previous_config_digest: row.get(4)?,
+        source_path: row.get(5)?,
+        source_revision: row.get(6)?,
+        selected_template: row.get(7)?,
+        resolved_graph,
+        resolved_policy,
+        captured_at_ms: Timestamp::from_unix_millis(row.get(10)?),
+        captured_by,
+        refresh_reason: row.get(14)?,
+    })
+}
+
+struct PolicySnapshotInsertContext<'a> {
+    revision: i64,
+    previous_config_digest: Option<&'a str>,
+    refresh_reason: Option<&'a str>,
+    now: Timestamp,
+    actor: &'a ActorMetadata,
+}
+
+fn insert_policy_snapshot(
+    conn: &Connection,
+    db_path: &Path,
+    task_id: TaskId,
+    capture: &TaskPolicySnapshotCapture,
+    resolved_graph: serde_json::Value,
+    context: PolicySnapshotInsertContext<'_>,
+) -> Result<TaskPolicySnapshotSummary, OlorError> {
+    validate_policy_capture(capture)?;
+    if !resolved_graph.is_object() {
+        return Err(
+            OlorError::usage("resolved graph snapshot must be a JSON object")
+                .with_detail("field", json!("resolved_graph")),
+        );
+    }
+    let id = PolicySnapshotId::generate();
+    let graph_json = serde_json::to_string(&resolved_graph)
+        .map_err(|error| OlorError::internal(error.to_string()))?;
+    let policy_json = serde_json::to_string(&capture.resolved_policy)
+        .map_err(|error| OlorError::internal(error.to_string()))?;
+    conn.execute(
+        "INSERT INTO task_policy_snapshots (id, task_id, revision, config_digest, previous_config_digest, source_path, source_revision, selected_template, resolved_graph_json, resolved_policy_json, captured_at_ms, captured_by_actor, captured_by_session, captured_by_harness, refresh_reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            id.to_blob().to_vec(), task_id.to_blob().to_vec(), context.revision,
+            capture.config_digest, context.previous_config_digest, capture.source_path,
+            capture.source_revision, capture.selected_template, graph_json, policy_json,
+            context.now.unix_millis(), context.actor.actor, context.actor.session,
+            context.actor.harness, context.refresh_reason,
+        ],
+    ).map_err(|error| super::conn::sql_failure(db_path, "insert task policy snapshot", error))?;
+    Ok(TaskPolicySnapshotSummary {
+        id,
+        revision: context.revision,
+        config_digest: capture.config_digest.clone(),
+        selected_template: capture.selected_template.clone(),
+    })
+}
+
+fn refresh_resolved_graph(
+    conn: &Connection,
+    db_path: &Path,
+    task_id: TaskId,
+    capture: &TaskPolicySnapshotCapture,
+    previous_graph_json: Option<&str>,
+) -> Result<serde_json::Value, OlorError> {
+    let graph: crate::models::StageGraphSpec =
+        serde_json::from_value(capture.resolved_graph.clone()).map_err(|error| {
+            OlorError::usage(format!("invalid policy snapshot graph: {error}"))
+                .with_detail("field", json!("resolved_graph"))
+        })?;
+    super::graph::validate_stage_graph_spec(&graph)?;
+    let existing = stages_of(conn, db_path, task_id)?;
+    let old_mapping = previous_graph_json
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|value| value.get("stage_id_by_key").cloned())
+        .and_then(|value| serde_json::from_value::<BTreeMap<String, StageId>>(value).ok())
+        .unwrap_or_default();
+    let existing_ids: BTreeSet<StageId> = existing.iter().map(|stage| stage.id).collect();
+    let mut used = BTreeSet::new();
+    let mut stage_id_by_key = std::collections::BTreeMap::new();
+    for node in &graph.stages {
+        let known = old_mapping
+            .get(&node.key)
+            .copied()
+            .filter(|id| existing_ids.contains(id) && !used.contains(id));
+        let matched = if let Some(id) = known {
+            Some(id)
+        } else {
+            let mut matches = existing
+                .iter()
+                .filter(|stage| stage.title == node.title && !used.contains(&stage.id));
+            let first = matches.next().map(|stage| stage.id);
+            if matches.next().is_some() {
+                None
+            } else {
+                first
+            }
+        };
+        let Some(stage_id) = matched else {
+            return Err(OlorError::conflict(
+                "the selected workflow stages cannot be mapped unambiguously to this task",
+            )
+            .with_detail("reason", json!("template_graph_mismatch"))
+            .with_detail("stage_key", json!(node.key)));
+        };
+        used.insert(stage_id);
+        stage_id_by_key.insert(node.key.clone(), stage_id);
+    }
+    Ok(serde_json::json!({ "graph": graph, "stage_id_by_key": stage_id_by_key }))
+}
+
 fn canonical_create_task_bytes(
     actor: &ActorMetadata,
     work_item_id: WorkItemId,
@@ -645,6 +1017,7 @@ fn canonical_create_task_bytes(
     description: Option<&str>,
     simple: bool,
     default_approver: Option<&str>,
+    policy_snapshot: Option<&TaskPolicySnapshotCapture>,
 ) -> Result<Vec<u8>, OlorError> {
     let work_item_text = work_item_id.to_string();
     let canonical = CanonicalCreateTaskRequest {
@@ -655,6 +1028,7 @@ fn canonical_create_task_bytes(
         description,
         simple,
         default_approver,
+        policy_snapshot,
     };
     serde_json::to_vec(&canonical).map_err(|error| {
         OlorError::internal(format!(

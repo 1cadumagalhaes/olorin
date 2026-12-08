@@ -39,6 +39,33 @@ jobs:
         run: make install-check
       - name: Gate contract check
         run: make gate-check
+      - name: Dependency audit (plan §2.6 budget)
+        run: |
+          cargo tree --locked -e normal
+          echo '--- forbidden-crate scan (must be empty) ---'
+          python3 - <<'PY'
+          import pathlib, re, sys
+          lock = pathlib.Path('Cargo.lock').read_text()
+          forbidden = [
+              'tree-sitter', 'datalog', 'souffle', 'z3', 'cvc5', 'kissat', 'minisat',
+              'tokio', 'async-std', 'async_global_executor', 'smol', 'futures',
+              'reqwest', 'rmcp', 'rquickjs', 'roxmltree', 'xmltree', 'abi_stable',
+              'process-control', 'command-group',
+          ]
+          names = re.findall(r'^name = "([^"]+)"', lock, flags=re.M)
+          hits = [n for n in names if n in forbidden]
+          if hits:
+              sys.exit(f'forbidden crates in Cargo.lock: {hits}')
+          print(f'lock packages: {len(names)}, forbidden hits: 0')
+          src = pathlib.Path('Cargo.toml').read_text()
+          # count entries under [dependencies] and every [target.<...>.dependencies] table
+          deps = 0
+          for m in re.finditer(r'^\[dependencies\]\s*\n(.*?)(?=^\[|\Z)', src, flags=re.M | re.S):
+              deps += len([l for l in m.group(1).splitlines() if re.match(r'^[a-zA-Z0-9_-]+\s*=', l)])
+          for m in re.finditer(r'^\[target\.[^\]]+\.dependencies\]\s*\n(.*?)(?=^\[|\Z)', src, flags=re.M | re.S):
+              deps += len([l for l in m.group(1).splitlines() if re.match(r'^[a-zA-Z0-9_-]+\s*=', l)])
+          print(f'direct dependencies (Cargo.toml, incl. target tables): {deps}')
+          PY
       - name: Build release binary
         run: cargo build --locked --workspace --release
 

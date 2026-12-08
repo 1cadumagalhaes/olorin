@@ -29,6 +29,10 @@ pub const TELEMETRY_DIR_NAME: &str = "olorin-telemetry";
 pub const TELEMETRY_FILE_NAME: &str = "events.jsonl";
 /// Environment variable that overrides the telemetry log path outright.
 pub const TELEMETRY_LOG_ENV: &str = "OLOR_TELEMETRY_LOG";
+/// Directory name for content-addressed verification artifacts.
+pub const ARTIFACT_DIR_NAME: &str = "olorin-artifacts";
+/// Environment variable that overrides the verification artifact root.
+pub const ARTIFACT_DIR_ENV: &str = "OLOR_ARTIFACT_DIR";
 
 /// Target OS family for default state-directory resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +124,45 @@ pub fn resolve_telemetry_log_path_for(
 
     state_root_for(platform, &mut env_var)
         .map(|root| root.join(TELEMETRY_DIR_NAME).join(TELEMETRY_FILE_NAME))
+}
+
+/// Resolve the content-addressed artifact root for this process.
+pub fn resolve_artifact_dir(explicit_db_path: Option<&Path>) -> Result<PathBuf, OlorError> {
+    resolve_artifact_dir_for(Platform::current(), explicit_db_path, |name| {
+        std::env::var_os(name)
+    })
+}
+
+/// Pure, testable artifact-root resolution for any platform and environment.
+///
+/// The resolver is metadata-only: it never creates the returned directory.
+pub fn resolve_artifact_dir_for(
+    platform: Platform,
+    explicit_db_path: Option<&Path>,
+    mut env_var: impl FnMut(&str) -> Option<OsString>,
+) -> Result<PathBuf, OlorError> {
+    if let Some(explicit) = env_var(ARTIFACT_DIR_ENV)
+        && !explicit.is_empty()
+        && explicit.to_str().is_none_or(|text| !text.trim().is_empty())
+    {
+        return Ok(PathBuf::from(explicit));
+    }
+    if let Some(db_path) = explicit_db_path {
+        let parent = db_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return Ok(parent.join(ARTIFACT_DIR_NAME));
+    }
+    state_root_for(platform, &mut env_var)
+        .map(|root| root.join(ARTIFACT_DIR_NAME))
+        .ok_or_else(|| {
+            OlorError::usage("cannot resolve the default verification artifact directory")
+                .with_next_action(
+                    "pass-artifact-dir",
+                    "set OLOR_ARTIFACT_DIR or configure an absolute platform state root",
+                )
+        })
 }
 
 /// Absolute state root of the platform, before any Olorin subdirectory.
@@ -518,5 +561,66 @@ mod tests {
                 "blank override {blank:?} falls through"
             );
         }
+    }
+
+    #[test]
+    fn artifact_root_override_and_explicit_database_precedence_are_deterministic() {
+        for platform in [Platform::Linux, Platform::MacOs, Platform::Windows] {
+            assert_eq!(
+                resolve_artifact_dir_for(
+                    platform,
+                    Some(Path::new("/db/olorin.sqlite3")),
+                    env_map(&[(ARTIFACT_DIR_ENV, "/custom/artifacts")]),
+                )
+                .expect("override wins"),
+                PathBuf::from("/custom/artifacts")
+            );
+            assert_eq!(
+                resolve_artifact_dir_for(
+                    platform,
+                    Some(Path::new("/db/olorin.sqlite3")),
+                    env_map(&[]),
+                )
+                .expect("database parent wins"),
+                PathBuf::from("/db").join(ARTIFACT_DIR_NAME)
+            );
+        }
+        assert_eq!(
+            resolve_artifact_dir_for(
+                Platform::Linux,
+                Some(Path::new("olorin.sqlite3")),
+                env_map(&[]),
+            )
+            .expect("bare filename uses current directory"),
+            PathBuf::from(".").join(ARTIFACT_DIR_NAME)
+        );
+    }
+
+    #[test]
+    fn artifact_root_uses_platform_state_root_without_creating_it() {
+        let cases = [
+            (
+                Platform::Linux,
+                vec![("XDG_STATE_HOME", "/state")],
+                PathBuf::from("/state/olorin-artifacts"),
+            ),
+            (
+                Platform::MacOs,
+                vec![("HOME", "/Users/a")],
+                PathBuf::from("/Users/a/Library/Application Support/olorin-artifacts"),
+            ),
+            (
+                Platform::Windows,
+                vec![("LOCALAPPDATA", r"C:\Users\a\AppData\Local")],
+                PathBuf::from(r"C:\Users\a\AppData\Local").join(ARTIFACT_DIR_NAME),
+            ),
+        ];
+        for (platform, env, expected) in cases {
+            assert_eq!(
+                resolve_artifact_dir_for(platform, None, env_map(&env)).expect("state root"),
+                expected
+            );
+        }
+        assert!(resolve_artifact_dir_for(Platform::Linux, None, env_map(&[])).is_err());
     }
 }

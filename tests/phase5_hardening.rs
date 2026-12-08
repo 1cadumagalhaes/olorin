@@ -49,7 +49,7 @@ use olorin::models::{
     SupersedeStageRequest, TaskClosureOutcomeKind, TransferClaimRequest, UnbindWorktreeRequest,
     UpdateFindingRequest,
 };
-use olorin::storage::Database;
+use olorin::storage::{Database, SCHEMA_VERSION};
 use olorin::time::LeaseDuration;
 use olorin::version::{Generation, Version};
 use rusqlite::{Connection, params};
@@ -357,6 +357,7 @@ fn simple_task(db: &mut Database, key_text: &str, work_item: WorkItemId) -> (Tas
             description: None,
             default_approver: None,
             simple: true,
+            policy_snapshot: None,
         })
         .unwrap_or_else(|error| panic!("task.create {key_text}: {}", error.message()));
     let stage = outcome
@@ -578,6 +579,7 @@ fn idempotency_matrix_covers_repository_work_and_task_writes() {
         description: None,
         default_approver: None,
         simple: false,
+        policy_snapshot: None,
     };
     let mut modified = request.clone();
     modified.title = "A different task".to_owned();
@@ -599,6 +601,7 @@ fn idempotency_matrix_covers_repository_work_and_task_writes() {
         description: Some("one stage".to_owned()),
         default_approver: None,
         simple: true,
+        policy_snapshot: None,
     };
     let mut modified = request.clone();
     modified.description = Some("another description".to_owned());
@@ -1368,6 +1371,7 @@ fn idempotency_key_reuse_across_operations_conflicts() {
             description: None,
             default_approver: None,
             simple: true,
+            policy_snapshot: None,
         }),
     );
 
@@ -1855,6 +1859,7 @@ fn injected_receipt_insert_rolls_back_the_domain_row() {
         description: None,
         default_approver: None,
         simple: true,
+        policy_snapshot: None,
     };
     let error = db
         .create_task(&task_request)
@@ -1903,6 +1908,10 @@ fn degrade_to_v3(db_path: &Path) {
     raw(db_path)
         .execute_batch(
             "PRAGMA foreign_keys = OFF;
+             DROP TABLE IF EXISTS verification_baselines;
+             DROP TABLE IF EXISTS verification_waivers;
+             DROP TABLE IF EXISTS verification_runs;
+             DROP TABLE IF EXISTS task_policy_snapshots;
              DROP TABLE IF EXISTS attempt_blockers;
              DROP TABLE IF EXISTS attempt_evidence_waivers;
              DROP TABLE IF EXISTS evidence_artifacts;
@@ -2043,7 +2052,7 @@ fn migration_three_to_four_rolls_back_on_a_colliding_view() {
         reader.schema_state().expect("schema state"),
         olorin::storage::SchemaState::Older {
             found: 3,
-            required: 6,
+            required: 7,
         }
     );
     drop(reader);
@@ -2054,7 +2063,7 @@ fn migration_three_to_four_rolls_back_on_a_colliding_view() {
         .execute_batch("DROP VIEW worktree_work_item_bindings;")
         .expect("remove the colliding view");
     let migrated = Database::open_read_write(&db_path).expect("the clean migration succeeds");
-    assert_eq!(user_version(&db_path), 6);
+    assert_eq!(user_version(&db_path), SCHEMA_VERSION);
     assert_eq!(
         migrated.describe_task(task).expect("task show").task.id,
         task,

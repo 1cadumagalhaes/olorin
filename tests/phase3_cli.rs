@@ -2700,7 +2700,7 @@ fn v5_blocked_attempts_read_as_unclassified_and_still_refuse_claim() {
 
     let before_counts = schema_v5_row_counts(&sandbox.db_path());
     Connection::open(sandbox.db_path()).expect("open fixture")
-        .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE attempt_blockers; DROP TABLE attempt_evidence_waivers; DROP TABLE evidence_artifacts; PRAGMA user_version=5;")
+        .execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE verification_baselines; DROP TABLE verification_waivers; DROP TABLE verification_runs; DROP TABLE task_policy_snapshots; DROP TABLE attempt_blockers; DROP TABLE attempt_evidence_waivers; DROP TABLE evidence_artifacts; PRAGMA user_version=5;")
         .expect("downgrade fixture to v5");
     sandbox
         .run(&["stage", "show", &stage])

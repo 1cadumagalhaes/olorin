@@ -5,7 +5,7 @@ description: Use olor for multi-step or multi-agent work, task/stage DAGs, defer
 
 # Olorin (`olor`)
 
-Olorin v0.3 uses Schema v6. `olor` records work and validates transitions. It does not run agents or choose the next step. Read state, choose an allowed transition, and write it with a unique idempotency key.
+Olorin v0.4 uses Schema v7. `olor` records work and validates transitions. It does not run agents or choose the next step. Read state, choose an allowed transition, and write it with a unique idempotency key.
 
 ## Envelope and exit codes
 
@@ -199,6 +199,22 @@ olor stage submit <STAGE> --claim-id <CLAIM> --generation <G> --outcome succeede
 
 `--self-accept` is valid only when the actor is the effective approver. Evidence (via `olor evidence add`) or an explicit waiver (`--no-evidence --reason "..."` on `stage submit`) is mandatory for `--outcome succeeded`.
 
-## 9. Command reference
+## 9. Verification workflow
 
-`references/commands.md` documents all 51 leaf subcommands, required flags, graph schema, versions, and result fields. Use it when composing any command.
+Verification is opt-in. Declare verifiers under `[verifiers.<key>]` in `.olorin/config.toml`, then run them only with `olor verify run <VERIFIER> --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>`. This is the one verb that launches a subprocess; the command runs with **your** caller privileges, so treat it as observed execution, not a sandbox. `gate` and `status` never fingerprint the tree and never spawn; `stage submit` / `stage accept` fingerprint only when the task policy snapshot requires verifiers, and never spawn anything.
+
+```sh
+olor verify run <VERIFIER> --path . --idempotency-key <KEY> --actor <ACTOR> --harness <HARNESS> --session <SESSION>
+olor verify show <VRUN_ID> --path .
+```
+
+- Read `result.verification_run.outcome` and `.eligibility`. `valid` needs equal pre/post fingerprints, a complete report and a live fence; a tree edited during the run is `stale`, a changed/expired/transferred claim is `stale_fence`, and a cap/unparseable/missing artifact is `ineligible`.
+- A recorded `failed`, `timeout` or `unsupported` is a successful command (`ok:true`, exit 0) and a real result; do not retry the same command blindly.
+- A `running` row whose recorded pid is provably absent is reported as `orphaned`. Olorin never mutates or cleans it up on a read.
+- **After `stale`, `stale_fence` or `orphaned`, use a new idempotency key** for a new observation. Reusing the old key reports the old run and never respawns.
+- Imported observations (`verify import`) are `point_in_time_import` evidence and claim no snapshot isolation. A complete fresh failing run is still `valid`; policy decides whether it blocks.
+- `stage submit` / `stage accept` evaluate policy from persisted runs; they fingerprint only when the task policy snapshot requires verifiers, and never spawn. When a required verifier is missing, stale or failing, the transition is refused with `details.reason` and `details.verification[]`.
+
+## 10. Command reference
+
+`references/commands.md` documents all 65 leaf subcommands, required flags, graph schema, versions, and result fields. Use it when composing any command.

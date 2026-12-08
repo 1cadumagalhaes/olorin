@@ -172,6 +172,9 @@ where
             | "finding"
             | "evidence"
             | "ref"
+            | "config"
+            | "init"
+            | "verify"
     ) {
         return None;
     }
@@ -196,6 +199,7 @@ where
                 | "cancel"
                 | "defer"
                 | "resume"
+                | "policy"
         ),
         "stage" => matches!(
             second.as_str(),
@@ -221,6 +225,12 @@ where
         ),
         "finding" => matches!(second.as_str(), "add" | "update" | "list" | "show"),
         "evidence" | "ref" => matches!(second.as_str(), "add" | "list"),
+        "config" => matches!(second.as_str(), "validate" | "effective"),
+        "verify" => matches!(
+            second.as_str(),
+            "import" | "run" | "assert" | "list" | "show" | "baseline" | "waiver"
+        ),
+        "init" => false,
         _ => false,
     };
     if !valid_second {
@@ -233,8 +243,11 @@ where
     };
     let valid_third = match (hint[0].as_str(), hint[1].as_str()) {
         ("task", "editors" | "approver") | ("stage", "approver") => third == "set",
+        ("task", "policy") => third == "refresh",
         ("stage", "depends") => matches!(third.as_str(), "add" | "remove"),
         ("stage", "graph") => third == "apply",
+        ("verify", "baseline") => matches!(third.as_str(), "set" | "show"),
+        ("verify", "waiver") => matches!(third.as_str(), "add" | "revoke" | "list"),
         _ => false,
     };
     if valid_third {
@@ -352,6 +365,26 @@ mod tests {
         assert_eq!(
             argv_hint(["stage", "show", "stage_019abcdef", "--bogus"]),
             Some(vec!["stage".to_owned(), "show".to_owned()])
+        );
+        assert_eq!(
+            argv_hint(["task", "policy", "refresh", "task_secret"]),
+            Some(vec!["task".into(), "policy".into(), "refresh".into()])
+        );
+        assert_eq!(
+            argv_hint(["config", "validate", "/private/repo"]),
+            Some(vec!["config".into(), "validate".into()])
+        );
+        assert_eq!(
+            argv_hint(["config", "unknown", "secret"]),
+            Some(vec!["config".into()])
+        );
+        assert_eq!(
+            argv_hint(["init", "--apply", "--confirm"]),
+            Some(vec!["init".into()])
+        );
+        assert_eq!(
+            argv_hint(["verify", "baseline", "set", "vbase_private"]),
+            Some(vec!["verify".into(), "baseline".into(), "set".into()])
         );
         assert_eq!(argv_hint(["secret phrase"]), None);
         assert_eq!(argv_hint(["--bogus"]), None);

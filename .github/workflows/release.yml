@@ -125,6 +125,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ needs.validate.outputs.tag }}
+          # The size delta rebuilds the frozen v0.3 baseline commit; without full
+          # history that commit is not present in the tag checkout.
+          fetch-depth: 0
 
       - name: Install musl-gcc (Linux)
         if: runner.os == 'Linux'
@@ -140,6 +143,69 @@ jobs:
           CC_aarch64_unknown_linux_musl: musl-gcc
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --locked --release --target "${{ matrix.target }}"
+
+      - name: Static binary check (Linux musl)
+        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/olor"
+          FILE_OUT=$(file -b "$BIN")
+          printf '%s\n' "$FILE_OUT"
+          case "$FILE_OUT" in
+            *"statically linked"* | *"static-pie linked"*) ;;
+            *)
+              echo "Linux musl artifact is not static: $FILE_OUT" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Build frozen v0.3 baseline for size delta
+        if: matrix.smoke == 'native' || matrix.smoke == 'macos-cross' || matrix.smoke == 'windows'
+        shell: bash
+        env:
+          BASELINE_COMMIT: b77f84be
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          BASELINE_DIR="${RUNNER_TEMP}/olorin-baseline"
+          BASELINE_TARGET="${RUNNER_TEMP}/olorin-baseline-target"
+          rm -rf "$BASELINE_DIR" "$BASELINE_TARGET"
+          git worktree add --detach "$BASELINE_DIR" "$BASELINE_COMMIT"
+          (
+            cd "$BASELINE_DIR"
+            CARGO_TARGET_DIR="$BASELINE_TARGET" cargo build --locked --release --target "$TARGET"
+          )
+          suffix=""
+          case "$TARGET" in
+            *windows*) suffix=".exe" ;;
+          esac
+          CURRENT="target/${TARGET}/release/olor${suffix}"
+          BASELINE="${BASELINE_TARGET}/${TARGET}/release/olor${suffix}"
+          [ -f "$CURRENT" ] || { echo "missing current binary: $CURRENT" >&2; exit 1; }
+          [ -f "$BASELINE" ] || { echo "missing baseline binary: $BASELINE" >&2; exit 1; }
+          CURRENT_BYTES=$(wc -c < "$CURRENT" | tr -d ' ')
+          BASELINE_BYTES=$(wc -c < "$BASELINE" | tr -d ' ')
+          DELTA=$((CURRENT_BYTES - BASELINE_BYTES))
+          if [ "$BASELINE_BYTES" -gt 0 ]; then
+            DELTA_PCT=$(python3 -c "print(f'{($DELTA / $BASELINE_BYTES) * 100:+.2f}')")
+          else
+            DELTA_PCT="n/a"
+          fi
+          {
+            echo "### Release size — ${TARGET}"
+            echo ""
+            echo "| Binary | Bytes |"
+            echo "|---|---:|"
+            echo "| ${TAG} (current) | ${CURRENT_BYTES} |"
+            echo "| b77f84be (v0.3 baseline) | ${BASELINE_BYTES} |"
+            echo "| Delta | ${DELTA} (${DELTA_PCT}%) |"
+            echo ""
+            echo "Built on the same runner, toolchain and target with an isolated CARGO_TARGET_DIR."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "${TARGET}: ${CURRENT_BYTES} bytes vs baseline ${BASELINE_BYTES} bytes (delta ${DELTA}, ${DELTA_PCT}%)"
 
       - name: Smoke test (native)
         if: matrix.smoke == 'native'

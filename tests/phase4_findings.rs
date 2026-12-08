@@ -367,6 +367,7 @@ fn findings_outlive_closed_tasks_and_remain_independently_editable() {
             description: None,
             default_approver: None,
             simple: false,
+            policy_snapshot: None,
         })
         .expect("task")
         .task;
@@ -455,6 +456,7 @@ fn finding_with_open_attempt_survives_task_cancellation() {
             description: None,
             default_approver: None,
             simple: true,
+            policy_snapshot: None,
         })
         .expect("task");
     let stage = task.stages[0].id;
@@ -548,6 +550,7 @@ fn findings_remain_available_after_task_failure() {
             description: None,
             default_approver: None,
             simple: false,
+            policy_snapshot: None,
         })
         .expect("task")
         .task;
@@ -618,6 +621,7 @@ fn validates_full_origin_hierarchy_and_open_findings_do_not_block_claims() {
             description: None,
             default_approver: None,
             simple: true,
+            policy_snapshot: None,
         })
         .expect("simple task");
     let stage = task.stages.first().expect("one stage");
@@ -666,6 +670,7 @@ fn validates_full_origin_hierarchy_and_open_findings_do_not_block_claims() {
             description: None,
             default_approver: None,
             simple: true,
+            policy_snapshot: None,
         })
         .expect("second simple task");
     for (idempotency, invalid_origin) in [

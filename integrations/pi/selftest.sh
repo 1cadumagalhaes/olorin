@@ -131,7 +131,7 @@ import { pathToFileURL } from "node:url";
 
 const extUrl = pathToFileURL(process.argv[2]).href;
 const mod = await import(extUrl);
-const { decide, summarize, resolveGateActor } = mod;
+const { decide, summarize, resolveGateActor, classifyGateRun } = mod;
 const registerExtension = mod.default;
 
 const wrapGate = (gate) => JSON.stringify({ ok: true, command: "gate", result: { gate } });
@@ -322,6 +322,89 @@ try {
   const s6 = await onBeforeSettle({ entries: [] }, { cwd: "/repo" });
   assert.equal(execCalls.length, 6);
   assert.equal(s6, undefined);
+
+// 7. Exit 6: only the two schema codes are visible; the rest stay silent and
+//    no exit-6 outcome consumes a continuation.
+const wrapError = (code, message = "schema mismatch") =>
+  JSON.stringify({ schema_version: 1, ok: false, command: "gate", error: { code, message, details: {}, next_actions: [] } });
+
+assert.deepEqual(classifyGateRun({ code: 10, stdout: wrapGate(runnableGate) }), {
+  kind: "gate",
+  gate: runnableGate,
+});
+assert.equal(classifyGateRun({ code: 6, stdout: wrapError("migration_required") })?.kind, "schema");
+assert.match(classifyGateRun({ code: 6, stdout: wrapError("migration_required") })?.content ?? "", /`olor migrate`/);
+assert.equal(classifyGateRun({ code: 6, stdout: wrapError("schema_too_new") })?.kind, "schema");
+assert.match(classifyGateRun({ code: 6, stdout: wrapError("schema_too_new") })?.content ?? "", /Upgrade the `olor` binary/);
+
+// Silent: killed/timeout, malformed JSON, missing code, storage/other codes,
+// missing binary, and any non-10/6 exit.
+assert.equal(classifyGateRun({ code: 6, stdout: wrapError("migration_required"), killed: true }), null);
+assert.equal(classifyGateRun({ code: 6, stdout: "{not-json" }), null);
+assert.equal(classifyGateRun({ code: 6, stdout: "{}" }), null);
+assert.equal(classifyGateRun({ code: 6, stdout: wrapError("storage") }), null);
+assert.equal(classifyGateRun({ code: 6, stdout: wrapError("something_else") }), null);
+assert.equal(classifyGateRun({ code: null, stdout: "" }), null);
+assert.equal(classifyGateRun({ code: 0, stdout: wrapGate({ ...runnableGate, can_stop: true, runnable: [] }) }), null);
+assert.equal(classifyGateRun({ code: 2, stdout: wrapError("migration_required") }), null);
+
+// A fresh extension: one exit-10 continuation, then an exit-6 envelope (no
+// counter increment, visible, continue:false), then another exit-10 still
+// continues because the cap was not consumed.
+const schemaHandlers = new Map();
+const schemaCalls = [];
+let schemaRun = { code: 10, stdout: wrapGate(runnableGate), killed: false };
+const schemaPi = {
+  on(event, fn) {
+    schemaHandlers.set(event, fn);
+  },
+  async exec(binary, args, options) {
+    schemaCalls.push({ binary, args, options });
+    return schemaRun;
+  },
+};
+registerExtension(schemaPi);
+const schemaBeforeSettle = schemaHandlers.get("agent_before_settle");
+
+const schemaS1 = await schemaBeforeSettle({ entries: [] }, { cwd: "/repo" });
+assert.equal(schemaS1?.continue, true);
+
+schemaRun = { code: 6, stdout: wrapError("migration_required"), killed: false };
+const schemaVisible = await schemaBeforeSettle({ entries: [] }, { cwd: "/repo" });
+assert.equal(schemaVisible?.continue, false);
+assert.equal(schemaVisible?.entries.length, 1);
+assert.equal(schemaVisible?.entries[0].type, "custom_message");
+assert.equal(schemaVisible?.entries[0].customType, "olorin-gate");
+assert.equal(schemaVisible?.entries[0].display, true);
+assert.match(schemaVisible?.entries[0].content, /`olor migrate`/);
+
+schemaRun = { code: 6, stdout: wrapError("schema_too_new"), killed: false };
+const upgradeVisible = await schemaBeforeSettle({ entries: [] }, { cwd: "/repo" });
+assert.equal(upgradeVisible?.continue, false);
+assert.equal(upgradeVisible?.entries[0].display, true);
+assert.match(upgradeVisible?.entries[0].content, /Upgrade the `olor` binary/);
+
+// Silent exit-6 cases: fail open with no entries and no continuation change.
+for (const silent of [
+  { code: 6, stdout: "{not-json", killed: false },
+  { code: 6, stdout: wrapError("storage"), killed: false },
+  { code: 6, stdout: wrapError("migration_required"), killed: true },
+  { code: null, stdout: "", killed: false },
+]) {
+  schemaRun = silent;
+  const result = await schemaBeforeSettle({ entries: [{ type: "assistant" }] }, { cwd: "/repo" });
+  assert.equal(result, undefined);
+}
+
+// The two exit-6 messages did not increment the continuation counter: this
+// third exit-10 in this fresh extension is only the second continuation.
+schemaRun = { code: 10, stdout: wrapGate(runnableGate), killed: false };
+const schemaS3 = await schemaBeforeSettle({ entries: [] }, { cwd: "/repo" });
+assert.equal(schemaS3?.continue, true);
+schemaRun = { code: 10, stdout: wrapGate(runnableGate), killed: false };
+const schemaS4 = await schemaBeforeSettle({ entries: [] }, { cwd: "/repo" });
+assert.equal(schemaS4?.continue, false);
+assert.equal(schemaCalls.length, 9);
 } finally {
   if (savedActor === undefined) delete process.env.OLOR_ACTOR;
   else process.env.OLOR_ACTOR = savedActor;
@@ -334,4 +417,4 @@ else
   node "$work/check-extension.mjs" "$ext" || fail "pi extension node verification failed"
 fi
 echo "ok - pi extension decide, summarize, resolveGateActor, and 3rd-settle cap"
-echo "gate-selftest: ok (5/5 cli, 6/6 extension)"
+echo "gate-selftest: ok (5/5 cli, 8/8 extension)"

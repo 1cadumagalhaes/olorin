@@ -1,6 +1,6 @@
-# `olor` CLI reference — all 51 leaf subcommands
+# `olor` CLI reference — all 65 leaf subcommands
 
-Verified against `olor 0.3.0`. If this file and `olor <cmd> --help` disagree,
+Verified against `olor 0.4.0`. If this file and `olor <cmd> --help` disagree,
 the binary is right and this file is a bug.
 
 ## Reading this file
@@ -434,6 +434,71 @@ Exactly one target. `--system` is a free token (`github`, `jira`, …). At least
 one of `--external-id` / `--url`. Append-only: no update, no delete, no version.
 
 ---
+
+## verify (10)
+
+Declared verifiers live under `[verifiers.<key>]` in `.olorin/config.toml`.
+`verify run` is the **only** verb that executes a verifier; it does so with the
+caller's privileges and is an observer/stamper, not a sandbox.
+
+```text
+olor verify run <VERIFIER> [--path <DIR>] [--repository <REPO_ID>]
+               [--stage <STAGE_ID> --claim-id <CLAIM_ID> --generation <N>]
+               [--no-reuse]                                                     W
+olor verify import <VERIFIER> --format sarif|cargo-json|go-test-json|junit|exit|custom-json
+               [--report <PATH>] [--exit-code <N>] [--formal-meta <PATH>]
+               [--path <DIR>] [--repository <REPO_ID>]
+               [--stage <STAGE_ID> --claim-id <CLAIM_ID> --generation <N>
+                --attempt <ATTEMPT_ID>]                                         W
+olor verify assert <VERIFIER> --outcome passed|failed|execution-error|timeout|unsupported|skipped
+               --reason <TEXT> [--class command|trace-match|bounded-check|exhaustive-model|inductive-proof]
+               [--exploration-complete] [--formal-json <JSON> | --formal-file <PATH>]
+               [--path <DIR>] [--repository <REPO_ID>]
+               [--stage <STAGE_ID> --claim-id <CLAIM_ID> --generation <N>
+                --attempt <ATTEMPT_ID>]                                         W
+olor verify list [--path <DIR>] [--repository <REPO_ID>] [--verifier <KEY>]
+               [--stage <STAGE_ID>] [--attempt <ATTEMPT_ID>]
+               [--limit <N>] [--cursor <CURSOR>]                                # read
+olor verify show <VRUN_ID> [--path <DIR>] [--repository <REPO_ID>]              # read
+olor verify baseline set <VERIFIER> --run <VRUN_ID> --reason <TEXT>
+               [--path <DIR>] [--repository <REPO_ID>]                          W
+olor verify baseline show <VERIFIER> [--revision <N>]
+               [--path <DIR>] [--repository <REPO_ID>]                          # read
+olor verify waiver add <VERIFIER> --task <TASK_ID> --scope <KEY> --reason <TEXT>
+               [--stage <STAGE_ID>] [--identity <IDENTITY>]
+               [--expires-at <RFC3339> | --permanent]
+               [--path <DIR>] [--repository <REPO_ID>]                          W
+olor verify waiver revoke <WAIVER_ID> --reason <TEXT>
+               [--path <DIR>] [--repository <REPO_ID>]                          W
+olor verify waiver list [--verifier <KEY>] [--stage <STAGE_ID>] [--include-revoked]
+               [--limit <N>] [--cursor <CURSOR>]
+               [--path <DIR>] [--repository <REPO_ID>]                          # read
+```
+
+- `verify run` returns `.result.verification_run` with derived `replayed`,
+  `reused` and `orphaned`, plus `outcome`, `eligibility`, fingerprints, counts,
+  artifact pointers and the fence binding. Recorded `failed`, `timeout` and
+  `unsupported` runs are successful decisions (`ok:true`, exit 0); a
+  pre-spawn config/fence failure is `usage`/2 or `invalid_transition`/5.
+  `--no-reuse` disables the `unchanged_inputs` reuse lookup.
+- Freshness: `pre_post_hash` runs are `valid` only with equal pre/post
+  fingerprints, a complete report and a live fence; a changed tree is `stale`,
+  a changed/expired/transferred claim is `stale_fence`. Imports are
+  `point_in_time_import`. A `running` row with a provably absent recorded pid is
+  reported `orphaned`, never mutated or cleaned up. A same-key retry reports the
+  existing run and never spawns a second one; after `stale`/`stale_fence`/
+  `orphaned`, use a new key for a new observation.
+- Runner guardrails: argv-only (shell forms need `allow_shell = true`),
+  `env_clear()` plus `env_allowlist`, canonicalized executable, `--path` must be
+  a worktree, wall clock capped at 1 h, and stdout/stderr capped by
+  `max_output_bytes` (a cap hit is `execution_error`, never `passed`).
+  Artifacts are content-addressed under the resolved artifact root and returned
+  as `{uri,sha256,bytes}` pointers; no raw payload is emitted.
+- `verify import` / `verify assert` are writes even when the recorded outcome is
+  malformed, failed or timeout: they persist the observation and exit 0.
+  `baseline set` accepts only a finished, complete, `passed`, `valid` run with
+  verified artifacts; `waiver add` requires an `[[waivers.allowed]]` rule, and
+  `--permanent` requires `allow_permanent = true`.
 
 ## Idempotency in one paragraph
 
