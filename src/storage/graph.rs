@@ -466,6 +466,7 @@ mod tests {
                 title: "Graph task".into(),
                 description: None,
                 default_approver: None,
+                policy_snapshot: None,
                 graph: StageGraphSpec {
                     stages: vec![StageGraphNodeSpec {
                         key: "first".into(),

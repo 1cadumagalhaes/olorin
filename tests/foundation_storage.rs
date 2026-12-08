@@ -154,7 +154,7 @@ fn reasons(error: &OlorError) -> &serde_json::Value {
 }
 
 #[test]
-fn migration_creates_schema_v2_atomically_and_idempotently() {
+fn migration_creates_schema_v7_atomically_and_idempotently() {
     let scratch = Scratch::new("migrate");
     let db_path = scratch.db_path();
     assert_eq!(
@@ -192,7 +192,11 @@ fn migration_creates_schema_v2_atomically_and_idempotently() {
             "task_closures".to_owned(),
             "task_deferrals".to_owned(),
             "task_editors".to_owned(),
+            "task_policy_snapshots".to_owned(),
             "tasks".to_owned(),
+            "verification_baselines".to_owned(),
+            "verification_runs".to_owned(),
+            "verification_waivers".to_owned(),
             "work_item_repositories".to_owned(),
             "work_items".to_owned(),
             "worktree_work_item_bindings".to_owned(),
@@ -203,7 +207,7 @@ fn migration_creates_schema_v2_atomically_and_idempotently() {
     // A second open is a no-op: no duplicate DDL, same version.
     drop(Database::open_read_write(&db_path).expect("second open"));
     assert_eq!(user_version(&db_path), SCHEMA_VERSION);
-    assert_eq!(table_names(&db_path).len(), 24);
+    assert_eq!(table_names(&db_path).len(), 28);
 }
 
 #[test]
@@ -293,7 +297,7 @@ fn a_future_schema_is_reported_and_never_modified() {
     let db_path = scratch.db_path();
     {
         let conn = raw(&db_path);
-        conn.execute_batch("CREATE TABLE legacy (value TEXT); PRAGMA user_version = 7;")
+        conn.execute_batch("CREATE TABLE legacy (value TEXT); PRAGMA user_version = 8;")
             .expect("future schema");
     }
 
@@ -301,7 +305,7 @@ fn a_future_schema_is_reported_and_never_modified() {
     assert_eq!(
         db.schema_state().expect("state"),
         SchemaState::Future {
-            found: 7,
+            found: 8,
             supported: SCHEMA_VERSION
         }
     );
@@ -309,10 +313,10 @@ fn a_future_schema_is_reported_and_never_modified() {
 
     let error = Database::open_read_write(&db_path).expect_err("future schema is refused");
     assert_eq!(error.code(), ErrorCode::SchemaTooNew);
-    assert_eq!(error.details()["found_version"], json!(7));
+    assert_eq!(error.details()["found_version"], json!(8));
     assert_eq!(error.details()["supported_version"], json!(SCHEMA_VERSION));
 
-    assert_eq!(user_version(&db_path), 7, "the version is untouched");
+    assert_eq!(user_version(&db_path), 8, "the version is untouched");
     assert_eq!(journal_mode(&db_path).to_lowercase(), "delete");
     assert_eq!(table_names(&db_path), vec!["legacy".to_owned()]);
 }
@@ -1543,7 +1547,11 @@ fn concurrent_fresh_opens_migrate_once_and_every_registration_succeeds() {
             "task_closures".to_owned(),
             "task_deferrals".to_owned(),
             "task_editors".to_owned(),
+            "task_policy_snapshots".to_owned(),
             "tasks".to_owned(),
+            "verification_baselines".to_owned(),
+            "verification_runs".to_owned(),
+            "verification_waivers".to_owned(),
             "work_item_repositories".to_owned(),
             "work_items".to_owned(),
             "worktree_work_item_bindings".to_owned(),

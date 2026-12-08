@@ -679,6 +679,7 @@ mod tests {
                 description: None,
                 simple: false,
                 default_approver: None,
+                policy_snapshot: None,
             })
             .expect("task 1")
             .task;

@@ -193,6 +193,7 @@ fn create_task(db: &mut Database, key: &str, work_item: WorkItemId, simple: bool
         description: Some("Task description".to_owned()),
         default_approver: None,
         simple,
+        policy_snapshot: None,
     })
     .expect("task is created")
     .task
@@ -922,6 +923,7 @@ fn a_simple_task_creates_exactly_one_required_stage_in_the_same_commit() {
             description: Some("one stage".to_owned()),
             default_approver: None,
             simple: true,
+            policy_snapshot: None,
         })
         .expect("simple task is created");
 
@@ -974,6 +976,7 @@ fn a_simple_task_creates_exactly_one_required_stage_in_the_same_commit() {
             description: Some("one stage".to_owned()),
             default_approver: None,
             simple: true,
+            policy_snapshot: None,
         })
         .expect("replay");
     assert!(replay.replayed);
@@ -1000,6 +1003,7 @@ fn a_normal_task_keeps_its_shipped_receipt_bytes_and_json() {
             description: None,
             default_approver: None,
             simple: false,
+            policy_snapshot: None,
         })
         .expect("normal task is created");
 
@@ -1084,6 +1088,7 @@ fn a_receipt_written_before_this_slice_replays_byte_for_byte() {
             description: None,
             default_approver: None,
             simple: false,
+            policy_snapshot: None,
         })
         .expect("old receipt replays");
 
@@ -1114,6 +1119,7 @@ fn simple_and_normal_intents_never_share_an_idempotency_key() {
         description: None,
         default_approver: None,
         simple: false,
+        policy_snapshot: None,
     };
     db.create_task(&normal).expect("normal task");
 
@@ -1135,6 +1141,7 @@ fn simple_and_normal_intents_never_share_an_idempotency_key() {
         description: None,
         default_approver: None,
         simple: true,
+        policy_snapshot: None,
     };
     db.create_task(&simple).expect("simple task");
     simple.simple = false;
@@ -1173,6 +1180,7 @@ fn a_failing_stage_insert_rolls_back_the_task_the_stage_and_the_receipt() {
         description: None,
         default_approver: None,
         simple: true,
+        policy_snapshot: None,
     };
     let error = db
         .create_task(&request)

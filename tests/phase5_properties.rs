@@ -28,23 +28,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use olorin::config::VerificationClass;
 use olorin::dag::{self, DagError};
 use olorin::error::{ErrorCode, OlorError};
 use olorin::execution::{derive_claim_status, evaluate_stage_state};
 use olorin::idempotency::IdempotencyKey;
+use olorin::ids::VerificationRunId;
+use olorin::ids::VerificationWaiverId;
 use olorin::ids::{AttemptId, FindingId, RepositoryId, StageId, TaskId, WorkItemId, WorktreeId};
 use olorin::models::{
     AcceptAttemptRequest, ActorMetadata, AddEvidenceRequest, AddExternalRefRequest,
-    AddFindingRequest, AddStageDependencyRequest, AddStageRequest, AssignStageRequest,
-    AttemptRecord, BindWorktreeRequest, ClaimRecord, ClaimStageRequest, CloseTaskRequest,
+    AddFindingRequest, AddStageDependencyRequest, AddStageRequest,
+    AppendVerificationBaselineRequest, AssignStageRequest, AttemptRecord, BindWorktreeRequest,
+    ClaimRecord, ClaimStageRequest, CloseTaskRequest, CreateGraphTaskRequest,
     CreateSimpleClaimedTaskRequest, CreateTaskRequest, CreateWorkItemRequest, EditStageRequest,
-    EvidenceTarget, ExternalRefTarget, FindingOrigin, GitLocation, PhysicalGitContext,
-    RecoverClaimRequest, RegisterRepositoryRequest, RegistrationOutcome, RejectAttemptRequest,
-    ReleaseClaimRequest, RemoteRef, RemoveStageDependencyRequest, RemoveStageRequest,
-    RenewClaimRequest, RepositoryWorkflowSummary, SetTaskApproverRequest, SetTaskEditorsRequest,
-    StageApproverRequest, StageExecutionState, SubmitAttemptRequest, SubmitOutcomeKind,
-    SupersedeStageRequest, TaskClosureOutcomeKind, TaskDetail, TaskRecord, TransferClaimRequest,
-    UnbindWorktreeRequest, UpdateFindingRequest, WorkflowStageCounts,
+    EvidenceTarget, ExternalRefTarget, FindingOrigin, GitLocation, GrantVerificationWaiverRequest,
+    NewVerificationRun, PhysicalGitContext, RecordVerificationRunRequest, RecoverClaimRequest,
+    RegisterRepositoryRequest, RegistrationOutcome, RejectAttemptRequest, ReleaseClaimRequest,
+    RemoteRef, RemoveStageDependencyRequest, RemoveStageRequest, RenewClaimRequest,
+    RepositoryWorkflowSummary, RevokeVerificationWaiverRequest, SetTaskApproverRequest,
+    SetTaskEditorsRequest, StageApproverRequest, StageExecutionState, StageGraphNodeSpec,
+    StageGraphSpec, SubmitAttemptRequest, SubmitOutcomeKind, SupersedeStageRequest,
+    TaskClosureOutcomeKind, TaskDetail, TaskPolicyRefreshRequest, TaskPolicySnapshotCapture,
+    TaskRecord, TransferClaimRequest, UnbindWorktreeRequest, UpdateFindingRequest,
+    VerificationBaselineKey, VerificationEligibility, VerificationFreshnessMode,
+    VerificationOutcome, VerificationProvenance, VerificationRunBinding, WorkflowStageCounts,
 };
 use olorin::storage::Database;
 use olorin::time::{LeaseDuration, Timestamp};
@@ -437,7 +445,7 @@ const FUZZ_SEEDS: [u64; 6] = [
     0x0505_0000_0000_0005,
     0x0505_0000_0000_0006,
 ];
-const STEPS_PER_SEED: usize = 60;
+const STEPS_PER_SEED: usize = 144;
 
 fn actor(name: &str) -> ActorMetadata {
     ActorMetadata::parse(name, None, None).expect("actor names in this file are valid")
@@ -545,6 +553,7 @@ struct FrozenTask {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 enum Replayable {
     AddStage(AddStageRequest),
     Claim(ClaimStageRequest),
@@ -553,6 +562,11 @@ enum Replayable {
     Close(CloseTaskRequest),
     AddFinding(AddFindingRequest),
     UpdateFinding(UpdateFindingRequest),
+    RefreshPolicy(TaskPolicyRefreshRequest),
+    ImportRun(RecordVerificationRunRequest),
+    GrantWaiver(GrantVerificationWaiverRequest),
+    RevokeWaiver(RevokeVerificationWaiverRequest),
+    SetBaseline(AppendVerificationBaselineRequest),
 }
 
 #[derive(Debug, Default)]
@@ -584,6 +598,17 @@ struct Stats {
     dependency_refusals: usize,
     closed_mutations_refused: usize,
     findings_on_closed_repository: usize,
+    snapshots_created: usize,
+    policies_refreshed: usize,
+    policy_refresh_refusals: usize,
+    runs_imported: usize,
+    run_import_refusals: usize,
+    waivers_granted: usize,
+    waiver_refusals: usize,
+    waivers_revoked: usize,
+    waiver_revoke_refusals: usize,
+    baselines_set: usize,
+    baseline_refusals: usize,
 }
 
 impl Stats {
@@ -615,6 +640,17 @@ impl Stats {
         self.dependency_refusals += other.dependency_refusals;
         self.closed_mutations_refused += other.closed_mutations_refused;
         self.findings_on_closed_repository += other.findings_on_closed_repository;
+        self.snapshots_created += other.snapshots_created;
+        self.policies_refreshed += other.policies_refreshed;
+        self.policy_refresh_refusals += other.policy_refresh_refusals;
+        self.runs_imported += other.runs_imported;
+        self.run_import_refusals += other.run_import_refusals;
+        self.waivers_granted += other.waivers_granted;
+        self.waiver_refusals += other.waiver_refusals;
+        self.waivers_revoked += other.waivers_revoked;
+        self.waiver_revoke_refusals += other.waiver_revoke_refusals;
+        self.baselines_set += other.baselines_set;
+        self.baseline_refusals += other.baseline_refusals;
     }
 }
 
@@ -637,6 +673,11 @@ struct Shadow {
     closed: BTreeSet<TaskId>,
     frozen: HashMap<TaskId, FrozenTask>,
     attempts: HashMap<Vec<u8>, ImmutableAttempt>,
+    snapshot_revisions: HashMap<TaskId, i64>,
+    runs: Vec<VerificationRunId>,
+    run_key: HashMap<VerificationRunId, (RepositoryId, String, String)>,
+    waivers: Vec<VerificationWaiverId>,
+    revoked_waivers: HashSet<VerificationWaiverId>,
     successes: Vec<Replayable>,
 }
 
@@ -661,6 +702,11 @@ impl Shadow {
             closed: BTreeSet::new(),
             frozen: HashMap::new(),
             attempts: HashMap::new(),
+            snapshot_revisions: HashMap::new(),
+            runs: Vec::new(),
+            run_key: HashMap::new(),
+            waivers: Vec::new(),
+            revoked_waivers: HashSet::new(),
             successes: Vec::new(),
         }
     }
@@ -833,6 +879,32 @@ enum Action {
     Replay {
         index: usize,
     },
+    CreateTaskWithPolicySnapshot {
+        work_item: WorkItemId,
+        stage_title: String,
+    },
+    RefreshTaskPolicy {
+        task: TaskId,
+        actor_name: String,
+    },
+    ImportVerificationRun {
+        repository: RepositoryId,
+        invalid: bool,
+    },
+    GrantWaiver {
+        repository: RepositoryId,
+        task: TaskId,
+        stage: Option<StageId>,
+        expired: bool,
+    },
+    RevokeWaiver {
+        waiver: VerificationWaiverId,
+        already_revoked: bool,
+    },
+    SetBaseline {
+        run: VerificationRunId,
+        mismatched: bool,
+    },
 }
 
 impl Action {
@@ -860,6 +932,12 @@ impl Action {
             Self::CreateWorkItem { .. }
             | Self::CreateTask { .. }
             | Self::CreateSimpleClaimedTask { .. }
+            | Self::CreateTaskWithPolicySnapshot { .. }
+            | Self::RefreshTaskPolicy { .. }
+            | Self::ImportVerificationRun { .. }
+            | Self::GrantWaiver { .. }
+            | Self::RevokeWaiver { .. }
+            | Self::SetBaseline { .. }
             | Self::AddFinding { .. }
             | Self::UpdateFinding { .. }
             | Self::AddEvidenceFinding { .. }
@@ -1084,6 +1162,36 @@ impl Machine {
                     && reason == "dependencies_unmet"
                 {
                     self.stats.dependency_refusals += 1;
+                } else if let Some(reason) = error
+                    .details()
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    match action {
+                        Action::RefreshTaskPolicy { .. } if reason == "task_has_open_claims" => {
+                            self.stats.policy_refresh_refusals += 1;
+                        }
+                        Action::ImportVerificationRun { invalid: true, .. } => {
+                            self.stats.run_import_refusals += 1;
+                        }
+                        Action::GrantWaiver { expired: true, .. }
+                            if reason == "waiver_expiry_not_future" =>
+                        {
+                            self.stats.waiver_refusals += 1;
+                        }
+                        Action::RevokeWaiver {
+                            already_revoked: true,
+                            ..
+                        } if reason == "waiver_already_revoked" => {
+                            self.stats.waiver_revoke_refusals += 1;
+                        }
+                        Action::SetBaseline {
+                            mismatched: true, ..
+                        } if reason == "baseline_run_mismatch" => {
+                            self.stats.baseline_refusals += 1;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1195,6 +1303,12 @@ impl Machine {
             Action::BindWorktree { .. } => self.stats.binds += 1,
             Action::UnbindWorktree { .. } => self.stats.unbinds += 1,
             Action::Replay { .. } => self.stats.replays += 1,
+            Action::CreateTaskWithPolicySnapshot { .. } => self.stats.snapshots_created += 1,
+            Action::RefreshTaskPolicy { .. } => self.stats.policies_refreshed += 1,
+            Action::ImportVerificationRun { .. } => self.stats.runs_imported += 1,
+            Action::GrantWaiver { .. } => self.stats.waivers_granted += 1,
+            Action::RevokeWaiver { .. } => self.stats.waivers_revoked += 1,
+            Action::SetBaseline { .. } => self.stats.baselines_set += 1,
             Action::CreateWorkItem { .. }
             | Action::SetEditors { .. }
             | Action::SetTaskApprover { .. }
@@ -1245,6 +1359,7 @@ impl Machine {
                     description: Some("fuzz task".to_owned()),
                     default_approver: None,
                     simple: false,
+                    policy_snapshot: None,
                 };
                 match self.db.create_task(&request) {
                     Ok(outcome) => {
@@ -1852,6 +1967,241 @@ impl Machine {
                     Err(error) => Err(error),
                 }
             }
+            Action::CreateTaskWithPolicySnapshot {
+                work_item,
+                stage_title,
+            } => {
+                let graph = StageGraphSpec {
+                    stages: vec![StageGraphNodeSpec {
+                        key: "policy".to_owned(),
+                        title: stage_title.clone(),
+                        description: None,
+                        required: true,
+                        assignee: None,
+                        approver: None,
+                        depends_on: Vec::new(),
+                    }],
+                    dependencies: Vec::new(),
+                };
+                let request = CreateGraphTaskRequest {
+                    idempotency_key: self.key("graph-policy-task"),
+                    actor: actor(OWNER),
+                    work_item_id: *work_item,
+                    title: format!("policy-{}-{}", self.seed, self.step),
+                    description: None,
+                    default_approver: None,
+                    policy_snapshot: Some(self.policy_capture(&graph, 'd')),
+                    graph,
+                };
+                match self.db.create_graph_task(&request) {
+                    Ok(outcome) => {
+                        let task = outcome.task;
+                        self.absorb_task(&task);
+                        for stage in &outcome.stages {
+                            self.shadow.stage_task.insert(stage.id, task.id);
+                        }
+                        self.shadow.snapshot_revisions.insert(task.id, 1);
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Action::RefreshTaskPolicy { task, actor_name } => {
+                let detail = self
+                    .db
+                    .describe_task(*task)
+                    .unwrap_or_else(|error| panic!("{context}: describe_task failed: {error:?}"));
+                let Some(stage) = detail.stages.first() else {
+                    return Ok(());
+                };
+                let graph = StageGraphSpec {
+                    stages: vec![StageGraphNodeSpec {
+                        key: "refresh".to_owned(),
+                        title: stage.title.clone(),
+                        description: None,
+                        required: stage.required,
+                        assignee: None,
+                        approver: None,
+                        depends_on: Vec::new(),
+                    }],
+                    dependencies: Vec::new(),
+                };
+                let request = TaskPolicyRefreshRequest {
+                    idempotency_key: self.key("policy-refresh"),
+                    actor: actor(actor_name),
+                    task_id: *task,
+                    expected_version: detail.task.version,
+                    reason: "phase5 property refresh".to_owned(),
+                    policy_snapshot: self.policy_capture(&graph, 'e'),
+                };
+                match self.db.refresh_task_policy(&request) {
+                    Ok(outcome) => {
+                        self.shadow
+                            .snapshot_revisions
+                            .insert(*task, outcome.policy_snapshot.revision);
+                        self.shadow
+                            .successes
+                            .push(Replayable::RefreshPolicy(request));
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Action::ImportVerificationRun {
+                repository,
+                invalid,
+            } => {
+                let now = Timestamp::now().expect("read the clock for a verification run");
+                let digest_a = if *invalid { None } else { Some("a".repeat(64)) };
+                let request = RecordVerificationRunRequest {
+                    idempotency_key: self.key("import-run"),
+                    actor: actor(OWNER),
+                    run: NewVerificationRun {
+                        repository_id: *repository,
+                        worktree_id: self
+                            .shadow
+                            .worktrees
+                            .iter()
+                            .find(|(repo, _)| repo == repository)
+                            .map(|(_, worktree)| *worktree),
+                        verifier_key: "fuzz-verifier".to_owned(),
+                        verifier_revision: Version::new(1).expect("version 1"),
+                        definition_sha256: "b".repeat(64),
+                        tool_version: Some("fuzz-1".to_owned()),
+                        adapter_version: "fuzz-adapter-v1".to_owned(),
+                        binding: VerificationRunBinding::default(),
+                        provenance: VerificationProvenance::ImportedReport,
+                        freshness_mode: VerificationFreshnessMode::PointInTimeImport,
+                        verification_class: VerificationClass::Command,
+                        exploration_complete: None,
+                        outcome: VerificationOutcome::Passed,
+                        eligibility: VerificationEligibility::Valid,
+                        complete: true,
+                        scope_declared: true,
+                        scope_complete: true,
+                        reusable: true,
+                        started_at_ms: now,
+                        finished_at_ms: now,
+                        duration_ms: 0,
+                        pre_fingerprint: digest_a,
+                        post_fingerprint: Some("a".repeat(64)),
+                        input_scope_digest: Some("c".repeat(64)),
+                        errors: 0,
+                        warnings: 0,
+                        notes: 0,
+                        policy_verdict: olorin::models::PolicyVerdict::NotEvaluated,
+                        reason: None,
+                        artifact: None,
+                        artifact_refs: Vec::new(),
+                        bounds: None,
+                        assumptions: None,
+                        counterexamples: None,
+                        exit_code: Some(0),
+                        signal: None,
+                    },
+                };
+                match self.db.record_finished_verification_run(&request) {
+                    Ok(outcome) => {
+                        let id = outcome.run.id;
+                        self.shadow.runs.push(id);
+                        self.shadow
+                            .run_key
+                            .insert(id, (*repository, "b".repeat(64), "c".repeat(64)));
+                        self.shadow.successes.push(Replayable::ImportRun(request));
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Action::GrantWaiver {
+                repository,
+                task,
+                stage,
+                expired,
+            } => {
+                let now = Timestamp::now().expect("read the clock for a waiver");
+                let expires_at_ms = Some(if *expired {
+                    Timestamp::from_unix_millis(now.unix_millis().saturating_sub(60_000))
+                } else {
+                    Timestamp::from_unix_millis(now.unix_millis() + 3_600_000)
+                });
+                let request = GrantVerificationWaiverRequest {
+                    idempotency_key: self.key("waiver-grant"),
+                    actor: actor(OWNER),
+                    repository_id: *repository,
+                    task_id: *task,
+                    stage_id: *stage,
+                    verifier_key: "fuzz-verifier".to_owned(),
+                    scope_key: format!("scope-{}-{}", self.seed, self.step),
+                    diagnostic_identity: None,
+                    config_rule_digest: "d".repeat(64),
+                    reason: "phase5 property waiver".to_owned(),
+                    expires_at_ms,
+                };
+                match self.db.grant_verification_waiver(&request) {
+                    Ok(outcome) => {
+                        self.shadow.waivers.push(outcome.waiver.id);
+                        self.shadow.successes.push(Replayable::GrantWaiver(request));
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Action::RevokeWaiver {
+                waiver,
+                already_revoked,
+            } => {
+                let request = RevokeVerificationWaiverRequest {
+                    idempotency_key: self.key("waiver-revoke"),
+                    actor: actor(OWNER),
+                    waiver_id: *waiver,
+                    reason: "phase5 property revoke".to_owned(),
+                };
+                match self.db.revoke_verification_waiver(&request) {
+                    Ok(outcome) => {
+                        self.shadow.revoked_waivers.insert(outcome.waiver.id);
+                        self.shadow
+                            .successes
+                            .push(Replayable::RevokeWaiver(request));
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let _ = already_revoked;
+                        Err(error)
+                    }
+                }
+            }
+            Action::SetBaseline { run, mismatched } => {
+                let (repository, definition, scope) = self
+                    .shadow
+                    .run_key
+                    .get(run)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{context}: run {run} has no shadow key"));
+                let request = AppendVerificationBaselineRequest {
+                    idempotency_key: self.key("baseline-set"),
+                    actor: actor(OWNER),
+                    key: VerificationBaselineKey {
+                        repository_id: repository,
+                        verifier_key: "fuzz-verifier".to_owned(),
+                        definition_sha256: if *mismatched {
+                            "f".repeat(64)
+                        } else {
+                            definition
+                        },
+                        input_scope_digest: scope,
+                    },
+                    run_id: *run,
+                    reason: "phase5 property baseline".to_owned(),
+                };
+                match self.db.append_verification_baseline(&request) {
+                    Ok(_) => {
+                        self.shadow.successes.push(Replayable::SetBaseline(request));
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             Action::Replay { index } => {
                 let replay = self.shadow.successes[*index].clone();
                 self.replay(&replay, context)
@@ -1910,8 +2260,60 @@ impl Machine {
                     "{context}: an exact-key finding update replay must be marked replayed"
                 );
             }
+            Replayable::RefreshPolicy(request) => {
+                let outcome = self.db.refresh_task_policy(request)?;
+                assert!(
+                    outcome.replayed,
+                    "{context}: an exact-key policy refresh replay must be marked replayed"
+                );
+            }
+            Replayable::ImportRun(request) => {
+                let outcome = self.db.record_finished_verification_run(request)?;
+                assert!(
+                    outcome.replayed,
+                    "{context}: an exact-key verification run replay must be marked replayed"
+                );
+            }
+            Replayable::GrantWaiver(request) => {
+                let outcome = self.db.grant_verification_waiver(request)?;
+                assert!(
+                    outcome.replayed,
+                    "{context}: an exact-key waiver grant replay must be marked replayed"
+                );
+            }
+            Replayable::RevokeWaiver(request) => {
+                let outcome = self.db.revoke_verification_waiver(request)?;
+                assert!(
+                    outcome.replayed,
+                    "{context}: an exact-key waiver revoke replay must be marked replayed"
+                );
+            }
+            Replayable::SetBaseline(request) => {
+                let outcome = self.db.append_verification_baseline(request)?;
+                assert!(
+                    outcome.replayed,
+                    "{context}: an exact-key baseline replay must be marked replayed"
+                );
+            }
         }
         Ok(())
+    }
+
+    fn policy_capture(&self, graph: &StageGraphSpec, nibble: char) -> TaskPolicySnapshotCapture {
+        TaskPolicySnapshotCapture {
+            config_digest: nibble.to_string().repeat(64),
+            source_path: ".olorin/config.toml".to_owned(),
+            source_revision: None,
+            selected_template: "fuzz".to_owned(),
+            resolved_graph: serde_json::to_value(graph).expect("graph serializes"),
+            resolved_policy: serde_json::json!({
+                "workflow": "fuzz",
+                "policy": {},
+                "verifiers": {},
+                "waiver_rules": [],
+                "pinned_baselines": {},
+            }),
+        }
     }
 
     /// Absorb one task plus its ownership metadata into the shadow model.
@@ -2171,7 +2573,73 @@ impl Machine {
         self.verify_dependency_ordering(context);
         self.verify_terminal_closures(context);
         self.verify_foreign_keys(context);
+        self.verify_verification_state(context);
         self.verify_status_consistency(context, now, &details);
+    }
+
+    /// Schema-v7 state invariants: lifecycle completeness, freshness honesty,
+    /// dense immutable snapshot/baseline revisions and waiver consistency.
+    fn verify_verification_state(&self, context: &str) {
+        let bad_running = self.count(
+            "SELECT COUNT(*) FROM verification_runs WHERE lifecycle='running' \
+             AND (finished_at_ms IS NOT NULL OR duration_ms IS NOT NULL \
+                  OR outcome IS NOT NULL OR eligibility IS NOT NULL OR complete != 0)",
+            context,
+        );
+        assert_eq!(
+            bad_running, 0,
+            "{context}: a running verification run carried terminal facts"
+        );
+        let bad_valid = self.count(
+            "SELECT COUNT(*) FROM verification_runs WHERE eligibility='valid' \
+             AND (lifecycle != 'finished' OR complete != 1 OR scope_complete != 1 \
+                  OR outcome NOT IN ('passed','failed') OR input_scope_digest IS NULL \
+                  OR pre_fingerprint IS NULL OR post_fingerprint IS NULL \
+                  OR pre_fingerprint != post_fingerprint)",
+            context,
+        );
+        assert_eq!(
+            bad_valid, 0,
+            "{context}: an eligibility=valid row violated freshness completeness"
+        );
+        let bad_running_eligible = self.count(
+            "SELECT COUNT(*) FROM verification_runs WHERE lifecycle='running' AND eligibility IS NOT NULL",
+            context,
+        );
+        assert_eq!(
+            bad_running_eligible, 0,
+            "{context}: a running row was policy eligible"
+        );
+        let bad_snapshots = self.count(
+            "SELECT COUNT(*) FROM (SELECT task_id FROM task_policy_snapshots GROUP BY task_id \
+             HAVING MIN(revision) != 1 OR MAX(revision) != COUNT(*) OR COUNT(DISTINCT revision) != COUNT(*))",
+            context,
+        );
+        assert_eq!(
+            bad_snapshots, 0,
+            "{context}: policy snapshot revisions are not dense 1..=N"
+        );
+        let bad_baselines = self.count(
+            "SELECT COUNT(*) FROM (SELECT repository_id, verifier_key, definition_sha256, input_scope_digest \
+             FROM verification_baselines GROUP BY repository_id, verifier_key, definition_sha256, input_scope_digest \
+             HAVING MIN(revision) != 1 OR MAX(revision) != COUNT(*) OR COUNT(DISTINCT revision) != COUNT(*))",
+            context,
+        );
+        assert_eq!(
+            bad_baselines, 0,
+            "{context}: baseline revisions are not dense 1..=N"
+        );
+        let bad_waivers = self.count(
+            "SELECT COUNT(*) FROM verification_waivers WHERE \
+             (permanent=1 AND expires_at_ms IS NOT NULL) \
+             OR (permanent=0 AND (expires_at_ms IS NULL OR expires_at_ms <= created_at_ms)) \
+             OR (revoked_at_ms IS NULL) != (revoked_by_actor IS NULL)",
+            context,
+        );
+        assert_eq!(
+            bad_waivers, 0,
+            "{context}: waiver permanence/revocation facts are contradictory"
+        );
     }
 
     fn verify_versions(&mut self, context: &str, details: &BTreeMap<TaskId, TaskDetail>) {
@@ -2720,8 +3188,24 @@ impl Machine {
                         )
                         .to_owned(),
                         blocker_reason: state.blocker_reason.clone(),
-                        blocker_class: None,
-                        unblock_action: None,
+                        blocker_class: (state.state == StageExecutionState::ExternallyBlocked)
+                            .then(|| {
+                                state
+                                    .latest_attempt
+                                    .as_ref()
+                                    .and_then(|attempt| attempt.blocker.as_ref())
+                                    .map(|blocker| blocker.class.as_str().to_owned())
+                            })
+                            .flatten(),
+                        unblock_action: (state.state == StageExecutionState::ExternallyBlocked)
+                            .then(|| {
+                                state
+                                    .latest_attempt
+                                    .as_ref()
+                                    .and_then(|attempt| attempt.blocker.as_ref())
+                                    .map(|blocker| blocker.unblock_action.clone())
+                            })
+                            .flatten(),
                         deferral: state.deferral.clone(),
                         holder: state
                             .open_claim
@@ -2959,7 +3443,36 @@ fn plan(rng: &mut SplitMix64, shadow: &Shadow, views: &[TaskView], step: usize) 
     // actor, lease and outcome inside the family. Rotation is what guarantees
     // that rarely reachable transitions (supersession, stale recovery, transfer,
     // completion) are actually exercised instead of merely being possible.
-    match step % 10 {
+    if step.is_multiple_of(29) && !claimed.is_empty() {
+        let (stage, claim) = claimed[rng.pick_index(claimed.len())].clone();
+        if let Some(to_actor) = [WORKER1, WORKER2, EDITOR, OUTSIDER]
+            .into_iter()
+            .find(|actor| *actor != claim.holder.actor)
+        {
+            return Action::Transfer {
+                stage,
+                actor_name: claim.holder.actor.clone(),
+                to_actor: to_actor.to_owned(),
+            };
+        }
+    }
+    if step.is_multiple_of(23) && !shadow.bindings.is_empty() {
+        let mut bound: Vec<WorktreeId> = shadow.bindings.keys().copied().collect();
+        bound.sort();
+        return Action::UnbindWorktree {
+            worktree: bound[rng.pick_index(bound.len())],
+            actor_name: random_actor(rng, true),
+        };
+    }
+    if step.is_multiple_of(17) && !shadow.worktrees.is_empty() && !shadow.work_items.is_empty() {
+        let (_, worktree) = shadow.worktrees[rng.pick_index(shadow.worktrees.len())];
+        return Action::BindWorktree {
+            worktree,
+            work_item: shadow.work_items[rng.pick_index(shadow.work_items.len())],
+            actor_name: random_actor(rng, true),
+        };
+    }
+    match step % 16 {
         // Families are rotated so that a fresh, never-attempted stage is created
         // every decade; the next two families can then edit its graph and
         // supersede it before a claim turns it into history.
@@ -3018,6 +3531,118 @@ fn plan(rng: &mut SplitMix64, shadow: &Shadow, views: &[TaskView], step: usize) 
             if let Some(action) = close_action(rng, views, &task_ids) {
                 return action;
             }
+        }
+        10 => {
+            if !shadow.work_items.is_empty() {
+                let work_item = shadow.work_items[rng.pick_index(shadow.work_items.len())];
+                return Action::CreateTaskWithPolicySnapshot {
+                    work_item,
+                    stage_title: format!("policy-stage-{step}"),
+                };
+            }
+        }
+        11 => {
+            let claimed_tasks: HashSet<TaskId> = claimed
+                .iter()
+                .map(|(stage, _)| shadow.stage_task[stage])
+                .collect();
+            let with_stages = |task: &TaskId| shadow.stage_task.values().any(|owner| owner == task);
+            let candidates: Vec<TaskId> = task_ids
+                .iter()
+                .copied()
+                .filter(|task| !claimed_tasks.contains(task) && with_stages(task))
+                .collect();
+            let open_claim_candidates: Vec<TaskId> = task_ids
+                .iter()
+                .copied()
+                .filter(|task| claimed_tasks.contains(task))
+                .collect();
+            if !open_claim_candidates.is_empty() && (candidates.is_empty() || rng.percent(25)) {
+                return Action::RefreshTaskPolicy {
+                    task: open_claim_candidates[rng.pick_index(open_claim_candidates.len())],
+                    actor_name: OWNER.to_owned(),
+                };
+            }
+            if !candidates.is_empty() {
+                return Action::RefreshTaskPolicy {
+                    task: candidates[rng.pick_index(candidates.len())],
+                    actor_name: OWNER.to_owned(),
+                };
+            }
+            if !task_ids.is_empty() {
+                return Action::RefreshTaskPolicy {
+                    task: task_ids[rng.pick_index(task_ids.len())],
+                    actor_name: OWNER.to_owned(),
+                };
+            }
+        }
+        12 => {
+            if !shadow.repos.is_empty() {
+                return Action::ImportVerificationRun {
+                    repository: shadow.repos[rng.pick_index(shadow.repos.len())],
+                    invalid: rng.percent(25),
+                };
+            }
+        }
+        13 => {
+            if !task_ids.is_empty() && !shadow.repos.is_empty() {
+                let task = task_ids[rng.pick_index(task_ids.len())];
+                let repository = shadow.task_work_item.get(&task).and_then(|work_item| {
+                    shadow
+                        .work_item_repos
+                        .get(work_item)
+                        .and_then(|repos| repos.first().copied())
+                });
+                if let Some(repository) = repository {
+                    let stages: Vec<StageId> = shadow
+                        .stage_task
+                        .iter()
+                        .filter(|(_, owner)| **owner == task)
+                        .map(|(stage, _)| *stage)
+                        .collect();
+                    let stage = if !stages.is_empty() && rng.percent(35) {
+                        Some(stages[rng.pick_index(stages.len())])
+                    } else {
+                        None
+                    };
+                    return Action::GrantWaiver {
+                        repository,
+                        task,
+                        stage,
+                        expired: rng.percent(25),
+                    };
+                }
+            }
+        }
+        14 => {
+            if !shadow.waivers.is_empty() {
+                let revoked: Vec<VerificationWaiverId> = shadow
+                    .waivers
+                    .iter()
+                    .copied()
+                    .filter(|waiver| shadow.revoked_waivers.contains(waiver))
+                    .collect();
+                let live: Vec<VerificationWaiverId> = shadow
+                    .waivers
+                    .iter()
+                    .copied()
+                    .filter(|waiver| !shadow.revoked_waivers.contains(waiver))
+                    .collect();
+                let already_revoked = !revoked.is_empty() && (live.is_empty() || rng.percent(25));
+                let pool = if already_revoked { &revoked } else { &live };
+                if let Some(waiver) = pool.get(rng.pick_index(pool.len())) {
+                    return Action::RevokeWaiver {
+                        waiver: *waiver,
+                        already_revoked,
+                    };
+                }
+            }
+        }
+        15 if !shadow.runs.is_empty() => {
+            return Action::SetBaseline {
+                run: shadow.runs[rng.pick_index(shadow.runs.len())],
+                mismatched: rng.percent(25),
+            };
         }
         _ => {}
     }
@@ -3121,6 +3746,76 @@ fn plan(rng: &mut SplitMix64, shadow: &Shadow, views: &[TaskView], step: usize) 
             Action::UnbindWorktree {
                 worktree: bound[rng.pick_index(bound.len())],
                 actor_name: random_actor(rng, true),
+            },
+        ));
+    }
+    if !shadow.work_items.is_empty() {
+        let work_item = shadow.work_items[rng.pick_index(shadow.work_items.len())];
+        picks.push((
+            3,
+            Action::CreateTaskWithPolicySnapshot {
+                work_item,
+                stage_title: format!("fallback-policy-{step}"),
+            },
+        ));
+    }
+    let refreshable: Vec<TaskId> = task_ids
+        .iter()
+        .copied()
+        .filter(|task| shadow.stage_task.values().any(|owner| owner == task))
+        .collect();
+    if !refreshable.is_empty() {
+        picks.push((
+            2,
+            Action::RefreshTaskPolicy {
+                task: refreshable[rng.pick_index(refreshable.len())],
+                actor_name: OWNER.to_owned(),
+            },
+        ));
+    }
+    if !shadow.repos.is_empty() {
+        picks.push((
+            3,
+            Action::ImportVerificationRun {
+                repository: shadow.repos[rng.pick_index(shadow.repos.len())],
+                invalid: rng.percent(25),
+            },
+        ));
+    }
+    if !task_ids.is_empty() && !shadow.repos.is_empty() {
+        let task = task_ids[rng.pick_index(task_ids.len())];
+        if let Some(repository) = shadow.task_work_item.get(&task).and_then(|work_item| {
+            shadow
+                .work_item_repos
+                .get(work_item)
+                .and_then(|repos| repos.first().copied())
+        }) {
+            picks.push((
+                2,
+                Action::GrantWaiver {
+                    repository,
+                    task,
+                    stage: None,
+                    expired: rng.percent(25),
+                },
+            ));
+        }
+    }
+    if !shadow.waivers.is_empty() {
+        picks.push((
+            2,
+            Action::RevokeWaiver {
+                waiver: shadow.waivers[rng.pick_index(shadow.waivers.len())],
+                already_revoked: false,
+            },
+        ));
+    }
+    if !shadow.runs.is_empty() {
+        picks.push((
+            2,
+            Action::SetBaseline {
+                run: shadow.runs[rng.pick_index(shadow.runs.len())],
+                mismatched: rng.percent(25),
             },
         ));
     }
@@ -3465,14 +4160,10 @@ fn lifecycle_from(
             if claimed.is_empty() {
                 return None;
             }
-            let (stage, _) = claimed[rng.pick_index(claimed.len())];
+            let (stage, claim) = claimed[rng.pick_index(claimed.len())].clone();
             Some(Action::Transfer {
                 stage,
-                actor_name: if rng.percent(70) {
-                    OWNER.to_owned()
-                } else {
-                    EDITOR.to_owned()
-                },
+                actor_name: claim.holder.actor.clone(),
                 to_actor: random_actor(rng, false),
             })
         }
@@ -3973,6 +4664,50 @@ fn multi_actor_state_machine_preserves_invariants() {
         "seeds={FUZZ_SEEDS:?}: no evidence was ever added"
     );
     assert!(
+        totals.snapshots_created >= 1,
+        "seeds={FUZZ_SEEDS:?}: no task with a policy snapshot was created"
+    );
+    assert!(
+        totals.policies_refreshed >= 1,
+        "seeds={FUZZ_SEEDS:?}: no policy snapshot was ever refreshed"
+    );
+    assert!(
+        totals.policy_refresh_refusals >= 1,
+        "seeds={FUZZ_SEEDS:?}: refreshing a policy with an open claim was never refused"
+    );
+    assert!(
+        totals.runs_imported >= 1,
+        "seeds={FUZZ_SEEDS:?}: no verification run was ever imported"
+    );
+    assert!(
+        totals.run_import_refusals >= 1,
+        "seeds={FUZZ_SEEDS:?}: no invalid verification run import was refused"
+    );
+    assert!(
+        totals.waivers_granted >= 1,
+        "seeds={FUZZ_SEEDS:?}: no verification waiver was ever granted"
+    );
+    assert!(
+        totals.waiver_refusals >= 1,
+        "seeds={FUZZ_SEEDS:?}: no expired waiver grant was refused"
+    );
+    assert!(
+        totals.waivers_revoked >= 1,
+        "seeds={FUZZ_SEEDS:?}: no verification waiver was ever revoked"
+    );
+    assert!(
+        totals.waiver_revoke_refusals >= 1,
+        "seeds={FUZZ_SEEDS:?}: a second waiver revoke was never refused"
+    );
+    assert!(
+        totals.baselines_set >= 1,
+        "seeds={FUZZ_SEEDS:?}: no verification baseline was ever set"
+    );
+    assert!(
+        totals.baseline_refusals >= 1,
+        "seeds={FUZZ_SEEDS:?}: no mismatched baseline append was refused"
+    );
+    assert!(
         totals.refs_added >= 1,
         "seeds={FUZZ_SEEDS:?}: no external reference was ever added"
     );
@@ -4065,5 +4800,271 @@ fn splitmix64_stream_is_deterministic_and_stable() {
     assert_eq!(
         items, sorted_shuffled,
         "seed=7: shuffle must be a permutation"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mutation tests — each frozen v7 guard must go red when the state it protects
+// is corrupted behind the API's back.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verification_guards_reject_mutated_state() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let scratch = Scratch::new(0x4D55_5441_5445);
+    let mut machine = Machine::new(0x4D55_5441_5445, &scratch);
+    let repository = machine.shadow.repos[0];
+    machine
+        .execute(
+            &Action::CreateWorkItem {
+                repos: vec![repository],
+            },
+            "mutation setup",
+        )
+        .expect("create a work item");
+    let work_item = machine.shadow.work_items[0];
+    machine
+        .execute(
+            &Action::CreateTaskWithPolicySnapshot {
+                work_item,
+                stage_title: "mutation stage".to_owned(),
+            },
+            "mutation setup",
+        )
+        .expect("create a policy-snapshot task");
+    let task = *machine
+        .shadow
+        .snapshot_revisions
+        .keys()
+        .next()
+        .expect("the snapshot task exists");
+    machine
+        .execute(
+            &Action::ImportVerificationRun {
+                repository,
+                invalid: false,
+            },
+            "mutation setup",
+        )
+        .expect("import a finished verification run");
+    let run = machine.shadow.runs[0];
+
+    let rw = Connection::open(scratch.db_path()).expect("open a second writer");
+
+    // (1) A policy snapshot is immutable JSON: mutating its bytes must trip the
+    // frozen v7 CHECK constraint.
+    let mutated = catch_unwind(AssertUnwindSafe(|| {
+        rw.execute(
+            "UPDATE task_policy_snapshots SET resolved_policy_json='not-json' WHERE task_id=?1",
+            rusqlite::params![task.to_blob()],
+        )
+        .expect("mutating policy bytes behind the API is rejected");
+    }));
+    assert!(
+        mutated.is_err(),
+        "a mutated old snapshot payload survived the v7 snapshot CHECK"
+    );
+
+    // (3) A stale generation can never be stamped valid: pre != post violates
+    // the eligibility=valid CHECK.
+    let stale_valid = catch_unwind(AssertUnwindSafe(|| {
+        rw.execute(
+            "UPDATE verification_runs SET post_fingerprint=?1 WHERE id=?2",
+            rusqlite::params!["d".repeat(64), run.to_blob()],
+        )
+        .expect("stale fingerprints cannot be marked valid");
+    }));
+    assert!(
+        stale_valid.is_err(),
+        "a run whose live bytes changed was still allowed to be valid"
+    );
+
+    // (4) The exact policy guard: a bounded check can never satisfy a
+    // proof-level requirement. `satisfies` is what `verify::policy` calls, so
+    // deleting the rank comparison makes this assertion red.
+    assert!(
+        !VerificationClass::BoundedCheck.satisfies(VerificationClass::InductiveProof),
+        "bounded_check must not satisfy an inductive_proof requirement"
+    );
+    assert!(
+        VerificationClass::InductiveProof.satisfies(VerificationClass::InductiveProof)
+            && VerificationClass::InductiveProof.satisfies(VerificationClass::BoundedCheck),
+        "a proof must satisfy both proof- and bounded-level minima"
+    );
+
+    // (2) Refreshing a policy while a claim is open is refused by the API.
+    let claimed_task = machine
+        .db
+        .create_simple_claimed_task(&CreateSimpleClaimedTaskRequest {
+            idempotency_key: unique_key(0x4D55_5441_5445, "mutation-claimed-task"),
+            actor: actor(OWNER),
+            work_item_id: work_item,
+            title: "mutation claimed task".to_owned(),
+            description: None,
+            lease_ms: Some(LeaseDuration::DEFAULT),
+        })
+        .expect("create a claimed task")
+        .task
+        .id;
+    let refresh_error = machine
+        .execute(
+            &Action::RefreshTaskPolicy {
+                task: claimed_task,
+                actor_name: OWNER.to_owned(),
+            },
+            "mutation refresh",
+        )
+        .expect_err("refreshing a policy with an open claim must fail");
+    assert_eq!(
+        refresh_error
+            .details()
+            .get("reason")
+            .and_then(serde_json::Value::as_str),
+        Some("task_has_open_claims"),
+        "a refresh with an open claim must report task_has_open_claims"
+    );
+
+    // (5) Expired and already-revoked waivers are refused by the API.
+    let expired_error = machine
+        .execute(
+            &Action::GrantWaiver {
+                repository,
+                task,
+                stage: None,
+                expired: true,
+            },
+            "mutation waiver",
+        )
+        .expect_err("a waiver that is already expired must be refused");
+    assert_eq!(
+        expired_error
+            .details()
+            .get("reason")
+            .and_then(serde_json::Value::as_str),
+        Some("waiver_expiry_not_future"),
+        "an expired waiver must report waiver_expiry_not_future"
+    );
+    let other_repository = machine.shadow.repos[1];
+    let wrong_scope_error = machine
+        .execute(
+            &Action::GrantWaiver {
+                repository: other_repository,
+                task,
+                stage: None,
+                expired: false,
+            },
+            "mutation waiver",
+        )
+        .expect_err("a waiver whose task belongs to another repository must be refused");
+    assert_eq!(
+        wrong_scope_error
+            .details()
+            .get("reason")
+            .and_then(serde_json::Value::as_str),
+        Some("waiver_scope_mismatch"),
+        "a cross-repository waiver must report waiver_scope_mismatch"
+    );
+    machine
+        .execute(
+            &Action::GrantWaiver {
+                repository,
+                task,
+                stage: None,
+                expired: false,
+            },
+            "mutation waiver",
+        )
+        .expect("grant a live waiver");
+    let waiver = *machine.shadow.waivers.last().expect("a waiver exists");
+    machine
+        .execute(
+            &Action::RevokeWaiver {
+                waiver,
+                already_revoked: false,
+            },
+            "mutation waiver",
+        )
+        .expect("revoke the live waiver");
+    machine.step = 1;
+    let revoked_error = machine
+        .execute(
+            &Action::RevokeWaiver {
+                waiver,
+                already_revoked: true,
+            },
+            "mutation waiver",
+        )
+        .expect_err("a second revoke must be refused");
+    assert_eq!(
+        revoked_error
+            .details()
+            .get("reason")
+            .and_then(serde_json::Value::as_str),
+        Some("waiver_already_revoked"),
+        "a revoked waiver must report waiver_already_revoked"
+    );
+
+    // (6) A running (identity-insufficient) run cannot seed a baseline.
+    let running_id = VerificationRunId::from_blob(&blob16(0xBAD0_0001, 1))
+        .expect("the generated running run id is 16 bytes");
+    rw.execute(
+        "INSERT INTO verification_runs \
+         (id, repository_id, verifier_key, verifier_revision, definition_sha256, \
+          adapter_version, provenance, freshness_mode, verification_class, lifecycle, \
+          started_at_ms, input_scope_digest) \
+         VALUES (?1, ?2, 'fuzz-verifier', 1, ?3, 'fuzz-adapter-v1', 'imported_report', \
+                 'point_in_time_import', 'command', 'running', 1, ?4)",
+        rusqlite::params![
+            running_id.to_blob(),
+            repository.to_blob(),
+            "b".repeat(64),
+            "c".repeat(64)
+        ],
+    )
+    .expect("insert a running verification run");
+    let baseline_key = VerificationBaselineKey {
+        repository_id: repository,
+        verifier_key: "fuzz-verifier".to_owned(),
+        definition_sha256: "b".repeat(64),
+        input_scope_digest: "c".repeat(64),
+    };
+    let baseline_error = machine
+        .db
+        .append_verification_baseline(&AppendVerificationBaselineRequest {
+            idempotency_key: unique_key(0x4D55_5441_5445, "mutation-baseline-running"),
+            actor: actor(OWNER),
+            key: baseline_key.clone(),
+            run_id: running_id,
+            reason: "mutation probe".to_owned(),
+        })
+        .expect_err("a running run cannot seed a baseline");
+    assert_eq!(
+        baseline_error
+            .details()
+            .get("reason")
+            .and_then(serde_json::Value::as_str),
+        Some("baseline_run_running"),
+        "a running baseline seed must report baseline_run_running"
+    );
+    let mut wrong_scope = baseline_key;
+    wrong_scope.input_scope_digest = "e".repeat(64);
+    let mismatched_error = machine
+        .db
+        .append_verification_baseline(&AppendVerificationBaselineRequest {
+            idempotency_key: unique_key(0x4D55_5441_5445, "mutation-baseline-scope"),
+            actor: actor(OWNER),
+            key: wrong_scope,
+            run_id: run,
+            reason: "mutation probe".to_owned(),
+        })
+        .expect_err("a wrong-scope baseline seed must fail");
+    assert_eq!(
+        mismatched_error
+            .details()
+            .get("reason")
+            .and_then(serde_json::Value::as_str),
+        Some("baseline_run_mismatch"),
+        "a baseline seed with the wrong identity must report baseline_run_mismatch"
     );
 }

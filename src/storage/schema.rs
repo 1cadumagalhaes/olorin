@@ -113,8 +113,8 @@ pub(crate) const V5_TABLES: [&str; 21] = [
     "task_deferrals",
 ];
 
-/// Every table this binary owns, in creation order.
-pub(crate) const OWNED_TABLES: [&str; 24] = [
+/// Every table in the frozen v6 schema, in creation order.
+pub(crate) const V6_TABLES: [&str; 24] = [
     "repositories",
     "repository_remotes",
     "worktrees",
@@ -139,6 +139,38 @@ pub(crate) const OWNED_TABLES: [&str; 24] = [
     "attempt_blockers",
     "attempt_evidence_waivers",
     "evidence_artifacts",
+];
+
+/// Every table this binary owns, in creation order.
+pub(crate) const OWNED_TABLES: [&str; 28] = [
+    "repositories",
+    "repository_remotes",
+    "worktrees",
+    "idempotency_keys",
+    "work_items",
+    "work_item_repositories",
+    "tasks",
+    "task_editors",
+    "stages",
+    "stage_dependencies",
+    "task_closures",
+    "stage_assignments",
+    "stage_supersessions",
+    "attempts",
+    "claims",
+    "findings",
+    "evidence",
+    "external_refs",
+    "worktree_work_item_bindings",
+    "stage_deferrals",
+    "task_deferrals",
+    "attempt_blockers",
+    "attempt_evidence_waivers",
+    "evidence_artifacts",
+    "task_policy_snapshots",
+    "verification_runs",
+    "verification_waivers",
+    "verification_baselines",
 ];
 
 /// Every v2 object name (tables and indexes) that a v1 database must not use.
@@ -764,6 +796,164 @@ CREATE TABLE evidence_artifacts (
 CREATE INDEX evidence_artifacts_sha256 ON evidence_artifacts (sha256);
 "#;
 
+/// Every object introduced by the additive v7 migration, in DDL order.
+pub(crate) const V7_OBJECT_NAMES: [&str; 15] = [
+    "task_policy_snapshots",
+    "task_policy_snapshots_config",
+    "task_policy_snapshots_source",
+    "verification_runs",
+    "verification_runs_repo_verifier",
+    "verification_runs_task",
+    "verification_runs_attempt",
+    "verification_runs_claim_generation",
+    "verification_runs_artifact_sha256",
+    "verification_runs_running",
+    "verification_waivers",
+    "verification_waivers_scope",
+    "verification_waivers_active_expiry",
+    "verification_baselines",
+    "verification_baselines_run",
+];
+
+/// Schema v7 adds policy snapshots and verification observation tables: four
+/// tables and eleven indexes. It is create-only; no legacy table is altered.
+pub(crate) const V7_DDL: &str = r#"
+CREATE TABLE task_policy_snapshots (
+    id BLOB NOT NULL PRIMARY KEY CHECK (typeof(id)='blob' AND length(id)=16),
+    task_id BLOB NOT NULL CHECK (typeof(task_id)='blob' AND length(task_id)=16) REFERENCES tasks(id) ON DELETE RESTRICT,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    config_digest TEXT NOT NULL CHECK (length(config_digest)=64 AND config_digest=lower(config_digest) AND config_digest NOT GLOB '*[^0-9a-f]*'),
+    previous_config_digest TEXT CHECK (previous_config_digest IS NULL OR (length(previous_config_digest)=64 AND previous_config_digest=lower(previous_config_digest) AND previous_config_digest NOT GLOB '*[^0-9a-f]*')),
+    source_path TEXT NOT NULL CHECK (length(source_path)>0),
+    source_revision TEXT CHECK (source_revision IS NULL OR length(source_revision)>0),
+    selected_template TEXT CHECK (selected_template IS NULL OR length(selected_template)>0),
+    resolved_graph_json TEXT NOT NULL CHECK (json_valid(resolved_graph_json) AND json_type(resolved_graph_json)='object'),
+    resolved_policy_json TEXT NOT NULL CHECK (json_valid(resolved_policy_json) AND json_type(resolved_policy_json)='object'),
+    captured_at_ms INTEGER NOT NULL,
+    captured_by_actor TEXT NOT NULL CHECK (length(captured_by_actor)>0),
+    captured_by_session TEXT,
+    captured_by_harness TEXT,
+    refresh_reason TEXT CHECK (refresh_reason IS NULL OR length(refresh_reason)>0),
+    UNIQUE (task_id, revision)
+) STRICT;
+CREATE INDEX task_policy_snapshots_config ON task_policy_snapshots (config_digest, captured_at_ms);
+CREATE INDEX task_policy_snapshots_source ON task_policy_snapshots (source_path, captured_at_ms);
+
+CREATE TABLE verification_runs (
+    id BLOB NOT NULL PRIMARY KEY CHECK (typeof(id)='blob' AND length(id)=16),
+    repository_id BLOB NOT NULL CHECK (typeof(repository_id)='blob' AND length(repository_id)=16) REFERENCES repositories(id) ON DELETE RESTRICT,
+    worktree_id BLOB CHECK (worktree_id IS NULL OR (typeof(worktree_id)='blob' AND length(worktree_id)=16)) REFERENCES worktrees(id) ON DELETE RESTRICT,
+    verifier_key TEXT NOT NULL CHECK (length(verifier_key)>0),
+    verifier_revision INTEGER NOT NULL CHECK (verifier_revision>0),
+    definition_sha256 TEXT NOT NULL CHECK (length(definition_sha256)=64 AND definition_sha256=lower(definition_sha256) AND definition_sha256 NOT GLOB '*[^0-9a-f]*'),
+    tool_version TEXT CHECK (tool_version IS NULL OR length(tool_version)>0),
+    adapter_version TEXT NOT NULL CHECK (length(adapter_version)>0),
+    task_id BLOB CHECK (task_id IS NULL OR (typeof(task_id)='blob' AND length(task_id)=16)) REFERENCES tasks(id) ON DELETE RESTRICT,
+    stage_id BLOB CHECK (stage_id IS NULL OR (typeof(stage_id)='blob' AND length(stage_id)=16)),
+    attempt_id BLOB CHECK (attempt_id IS NULL OR (typeof(attempt_id)='blob' AND length(attempt_id)=16)),
+    claim_id BLOB CHECK (claim_id IS NULL OR (typeof(claim_id)='blob' AND length(claim_id)=16)) REFERENCES claims(id) ON DELETE RESTRICT,
+    generation INTEGER CHECK (generation IS NULL OR generation>0),
+    policy_snapshot_revision INTEGER CHECK (policy_snapshot_revision IS NULL OR policy_snapshot_revision>0),
+    provenance TEXT NOT NULL CHECK (provenance IN ('observed_by_olor','imported_report','agent_assertion')),
+    freshness_mode TEXT NOT NULL CHECK (freshness_mode IN ('pre_post_hash','point_in_time_import')),
+    verification_class TEXT NOT NULL CHECK (verification_class IN ('command','trace_match','bounded_check','exhaustive_model','inductive_proof')),
+    exploration_complete INTEGER CHECK (exploration_complete IS NULL OR exploration_complete IN (0,1)),
+    lifecycle TEXT NOT NULL CHECK (lifecycle IN ('running','finished')),
+    outcome TEXT CHECK (outcome IS NULL OR outcome IN ('passed','failed','execution_error','timeout','unsupported','skipped')),
+    eligibility TEXT CHECK (eligibility IS NULL OR eligibility IN ('valid','stale','stale_fence','ineligible')),
+    complete INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0,1)),
+    scope_declared INTEGER NOT NULL DEFAULT 0 CHECK (scope_declared IN (0,1)),
+    scope_complete INTEGER NOT NULL DEFAULT 0 CHECK (scope_complete IN (0,1)),
+    reusable INTEGER NOT NULL DEFAULT 0 CHECK (reusable IN (0,1)),
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms>=0),
+    pre_fingerprint TEXT CHECK (pre_fingerprint IS NULL OR (length(pre_fingerprint)=64 AND pre_fingerprint=lower(pre_fingerprint) AND pre_fingerprint NOT GLOB '*[^0-9a-f]*')),
+    post_fingerprint TEXT CHECK (post_fingerprint IS NULL OR (length(post_fingerprint)=64 AND post_fingerprint=lower(post_fingerprint) AND post_fingerprint NOT GLOB '*[^0-9a-f]*')),
+    input_scope_digest TEXT CHECK (input_scope_digest IS NULL OR (length(input_scope_digest)=64 AND input_scope_digest=lower(input_scope_digest) AND input_scope_digest NOT GLOB '*[^0-9a-f]*')),
+    errors INTEGER NOT NULL DEFAULT 0 CHECK (errors>=0),
+    warnings INTEGER NOT NULL DEFAULT 0 CHECK (warnings>=0),
+    notes INTEGER NOT NULL DEFAULT 0 CHECK (notes>=0),
+    policy_verdict TEXT NOT NULL DEFAULT 'not_evaluated' CHECK (policy_verdict IN ('not_evaluated','pass','fail','advisory')),
+    reason TEXT CHECK (reason IS NULL OR length(reason)>0),
+    artifact_uri TEXT CHECK (artifact_uri IS NULL OR length(artifact_uri)>0),
+    artifact_sha256 TEXT CHECK (artifact_sha256 IS NULL OR (length(artifact_sha256)=64 AND artifact_sha256=lower(artifact_sha256) AND artifact_sha256 NOT GLOB '*[^0-9a-f]*')),
+    artifact_bytes INTEGER CHECK (artifact_bytes IS NULL OR artifact_bytes>=0),
+    artifact_refs_json TEXT CHECK (artifact_refs_json IS NULL OR (json_valid(artifact_refs_json) AND json_type(artifact_refs_json)='array')),
+    bounds_json TEXT CHECK (bounds_json IS NULL OR json_valid(bounds_json)),
+    assumptions_json TEXT CHECK (assumptions_json IS NULL OR json_valid(assumptions_json)),
+    counterexamples_json TEXT CHECK (counterexamples_json IS NULL OR json_valid(counterexamples_json)),
+    runner_pid INTEGER CHECK (runner_pid IS NULL OR runner_pid>0),
+    runner_start_token TEXT CHECK (runner_start_token IS NULL OR length(runner_start_token)>0),
+    exit_code INTEGER,
+    signal INTEGER CHECK (signal IS NULL OR signal>0),
+    FOREIGN KEY (task_id, stage_id) REFERENCES stages(task_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (task_id, stage_id, attempt_id) REFERENCES attempts(task_id, stage_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (task_id, policy_snapshot_revision) REFERENCES task_policy_snapshots(task_id, revision) ON DELETE RESTRICT,
+    CHECK ((stage_id IS NULL) OR task_id IS NOT NULL),
+    CHECK ((attempt_id IS NULL) OR (task_id IS NOT NULL AND stage_id IS NOT NULL)),
+    CHECK ((claim_id IS NULL AND generation IS NULL) OR (claim_id IS NOT NULL AND generation IS NOT NULL AND task_id IS NOT NULL AND stage_id IS NOT NULL AND attempt_id IS NOT NULL)),
+    CHECK (policy_snapshot_revision IS NULL OR task_id IS NOT NULL),
+    CHECK ((artifact_uri IS NULL AND artifact_sha256 IS NULL AND artifact_bytes IS NULL) OR (artifact_uri IS NOT NULL AND artifact_sha256 IS NOT NULL AND artifact_bytes IS NOT NULL)),
+    CHECK ((lifecycle='running' AND finished_at_ms IS NULL AND duration_ms IS NULL AND outcome IS NULL AND eligibility IS NULL AND complete=0)
+        OR (lifecycle='finished' AND finished_at_ms IS NOT NULL AND duration_ms IS NOT NULL AND outcome IS NOT NULL AND eligibility IS NOT NULL AND finished_at_ms>=started_at_ms)),
+    CHECK (eligibility IS NOT 'valid' OR (lifecycle='finished' AND complete=1 AND scope_complete=1 AND outcome IN ('passed','failed') AND input_scope_digest IS NOT NULL AND pre_fingerprint IS NOT NULL AND post_fingerprint IS NOT NULL AND pre_fingerprint=post_fingerprint)),
+    CHECK (reusable=0 OR (scope_declared=1 AND scope_complete=1 AND complete=1 AND eligibility='valid'))
+) STRICT;
+CREATE INDEX verification_runs_repo_verifier ON verification_runs (repository_id, verifier_key, started_at_ms DESC, id);
+CREATE INDEX verification_runs_task ON verification_runs (task_id, stage_id, started_at_ms DESC) WHERE task_id IS NOT NULL;
+CREATE INDEX verification_runs_attempt ON verification_runs (attempt_id, started_at_ms DESC) WHERE attempt_id IS NOT NULL;
+CREATE INDEX verification_runs_claim_generation ON verification_runs (claim_id, generation) WHERE claim_id IS NOT NULL;
+CREATE INDEX verification_runs_artifact_sha256 ON verification_runs (artifact_sha256) WHERE artifact_sha256 IS NOT NULL;
+CREATE INDEX verification_runs_running ON verification_runs (started_at_ms) WHERE lifecycle='running';
+
+CREATE TABLE verification_waivers (
+    id BLOB NOT NULL PRIMARY KEY CHECK (typeof(id)='blob' AND length(id)=16),
+    repository_id BLOB NOT NULL CHECK (typeof(repository_id)='blob' AND length(repository_id)=16) REFERENCES repositories(id) ON DELETE RESTRICT,
+    task_id BLOB NOT NULL CHECK (typeof(task_id)='blob' AND length(task_id)=16) REFERENCES tasks(id) ON DELETE RESTRICT,
+    stage_id BLOB CHECK (stage_id IS NULL OR (typeof(stage_id)='blob' AND length(stage_id)=16)),
+    verifier_key TEXT NOT NULL CHECK (length(verifier_key)>0),
+    scope_key TEXT NOT NULL CHECK (length(scope_key)>0),
+    diagnostic_identity TEXT CHECK (diagnostic_identity IS NULL OR length(diagnostic_identity)>0),
+    config_rule_digest TEXT NOT NULL CHECK (length(config_rule_digest)=64 AND config_rule_digest=lower(config_rule_digest) AND config_rule_digest NOT GLOB '*[^0-9a-f]*'),
+    reason TEXT NOT NULL CHECK (length(reason)>0),
+    granted_by_actor TEXT NOT NULL CHECK (length(granted_by_actor)>0),
+    granted_by_session TEXT,
+    granted_by_harness TEXT,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER,
+    permanent INTEGER NOT NULL CHECK (permanent IN (0,1)),
+    revoked_at_ms INTEGER,
+    revoked_by_actor TEXT CHECK (revoked_by_actor IS NULL OR length(revoked_by_actor)>0),
+    revoked_by_session TEXT,
+    revoked_by_harness TEXT,
+    revoke_reason TEXT CHECK (revoke_reason IS NULL OR length(revoke_reason)>0),
+    FOREIGN KEY (task_id, stage_id) REFERENCES stages(task_id, id) ON DELETE RESTRICT,
+    CHECK ((permanent=1 AND expires_at_ms IS NULL) OR (permanent=0 AND expires_at_ms IS NOT NULL AND expires_at_ms>created_at_ms)),
+    CHECK ((revoked_at_ms IS NULL AND revoked_by_actor IS NULL AND revoked_by_session IS NULL AND revoked_by_harness IS NULL AND revoke_reason IS NULL)
+        OR (revoked_at_ms IS NOT NULL AND revoked_at_ms>=created_at_ms AND revoked_by_actor IS NOT NULL AND revoke_reason IS NOT NULL AND length(revoke_reason)>0))
+) STRICT;
+CREATE INDEX verification_waivers_scope ON verification_waivers (repository_id, verifier_key, task_id, stage_id, diagnostic_identity, expires_at_ms);
+CREATE INDEX verification_waivers_active_expiry ON verification_waivers (expires_at_ms) WHERE revoked_at_ms IS NULL AND permanent=0;
+
+CREATE TABLE verification_baselines (
+    id BLOB NOT NULL PRIMARY KEY CHECK (typeof(id)='blob' AND length(id)=16),
+    repository_id BLOB NOT NULL CHECK (typeof(repository_id)='blob' AND length(repository_id)=16) REFERENCES repositories(id) ON DELETE RESTRICT,
+    verifier_key TEXT NOT NULL CHECK (length(verifier_key)>0),
+    definition_sha256 TEXT NOT NULL CHECK (length(definition_sha256)=64 AND definition_sha256=lower(definition_sha256) AND definition_sha256 NOT GLOB '*[^0-9a-f]*'),
+    input_scope_digest TEXT NOT NULL CHECK (length(input_scope_digest)=64 AND input_scope_digest=lower(input_scope_digest) AND input_scope_digest NOT GLOB '*[^0-9a-f]*'),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    run_id BLOB NOT NULL CHECK (typeof(run_id)='blob' AND length(run_id)=16) REFERENCES verification_runs(id) ON DELETE RESTRICT,
+    reason TEXT NOT NULL CHECK (length(reason)>0),
+    set_at_ms INTEGER NOT NULL,
+    set_by_actor TEXT NOT NULL CHECK (length(set_by_actor)>0),
+    set_by_session TEXT,
+    set_by_harness TEXT,
+    UNIQUE (repository_id, verifier_key, definition_sha256, input_scope_digest, revision)
+) STRICT;
+CREATE INDEX verification_baselines_run ON verification_baselines (run_id);
+"#;
+
 /// Read `PRAGMA user_version`; `0` means no schema has ever been applied.
 pub(crate) fn user_version(conn: &Connection, db_path: &Path) -> Result<i64, OlorError> {
     conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
@@ -821,6 +1011,7 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<i64
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
+            apply_ddl(&tx, db_path, V7_DDL, "apply schema v7")?;
         }
         1 => {
             ensure_tables_present(&tx, db_path, found, &V1_TABLES)?;
@@ -829,11 +1020,13 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<i64
             refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
             refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
             refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            refuse_collision(&tx, db_path, &V7_OBJECT_NAMES, 7)?;
             apply_ddl(&tx, db_path, V2_DDL, "apply schema v2")?;
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
+            apply_ddl(&tx, db_path, V7_DDL, "apply schema v7")?;
         }
         2 => {
             ensure_tables_present(&tx, db_path, found, &V2_TABLES)?;
@@ -841,31 +1034,44 @@ pub(crate) fn ensure_schema(db_path: &Path, conn: &mut Connection) -> Result<i64
             refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
             refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
             refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            refuse_collision(&tx, db_path, &V7_OBJECT_NAMES, 7)?;
             apply_ddl(&tx, db_path, V3_DDL, "apply schema v3")?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
+            apply_ddl(&tx, db_path, V7_DDL, "apply schema v7")?;
         }
         3 => {
             ensure_tables_present(&tx, db_path, found, &V3_TABLES)?;
             refuse_collision(&tx, db_path, &V4_OBJECT_NAMES, 4)?;
             refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
             refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            refuse_collision(&tx, db_path, &V7_OBJECT_NAMES, 7)?;
             apply_ddl(&tx, db_path, V4_DDL, "apply schema v4")?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
+            apply_ddl(&tx, db_path, V7_DDL, "apply schema v7")?;
         }
         4 => {
             ensure_tables_present(&tx, db_path, found, &V4_TABLES)?;
             refuse_collision(&tx, db_path, &V5_OBJECT_NAMES, 5)?;
             refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            refuse_collision(&tx, db_path, &V7_OBJECT_NAMES, 7)?;
             apply_ddl(&tx, db_path, V5_DDL, "apply schema v5")?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
+            apply_ddl(&tx, db_path, V7_DDL, "apply schema v7")?;
         }
         5 => {
             ensure_tables_present(&tx, db_path, found, &V5_TABLES)?;
             refuse_collision(&tx, db_path, &V6_OBJECT_NAMES, 6)?;
+            refuse_collision(&tx, db_path, &V7_OBJECT_NAMES, 7)?;
             apply_ddl(&tx, db_path, V6_DDL, "apply schema v6")?;
+            apply_ddl(&tx, db_path, V7_DDL, "apply schema v7")?;
+        }
+        6 => {
+            ensure_tables_present(&tx, db_path, found, &V6_TABLES)?;
+            refuse_collision(&tx, db_path, &V7_OBJECT_NAMES, 7)?;
+            apply_ddl(&tx, db_path, V7_DDL, "apply schema v7")?;
         }
         other => return Err(unsupported_version(db_path, other)),
     }
@@ -1202,9 +1408,10 @@ mod tests {
             apply_ddl(&conn, Path::new(":memory:"), ddl, "apply schema").expect("schema applies");
         }
         assert_eq!(V5_TABLES.len(), 21);
-        assert_eq!(OWNED_TABLES.len(), 24);
+        assert_eq!(V6_TABLES.len(), 24);
         assert!(!V6_DDL.to_ascii_uppercase().contains("ALTER TABLE"));
         let tables = table_names(&conn);
+        assert_eq!(tables.len(), 24);
         for table in [
             "attempt_blockers",
             "attempt_evidence_waivers",

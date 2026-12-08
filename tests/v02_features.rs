@@ -1,4 +1,4 @@
-//! Olorin v0.2 integration coverage for the v4→v5 upgrade boundary.
+//! Olorin v0.2 integration coverage for legacy v4 upgrade behavior.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use olorin::idempotency::IdempotencyKey;
 use olorin::models::{
     ActorMetadata, CreateTaskRequest, CreateWorkItemRequest, DeferStageRequest, ResumeStageRequest,
 };
-use olorin::storage::Database;
+use olorin::storage::{Database, SCHEMA_VERSION};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -136,7 +136,7 @@ fn v4_read_refusal_and_first_write_migrate_atomically_without_changing_receipts(
         .expect("count historical receipts");
     let conn = Connection::open(&db_path).expect("open fixture");
     conn.execute_batch(
-        "DROP TABLE attempt_blockers; DROP TABLE attempt_evidence_waivers; DROP TABLE evidence_artifacts; DROP TABLE stage_deferrals; DROP TABLE task_deferrals; PRAGMA user_version = 4;",
+        "DROP TABLE verification_baselines; DROP TABLE verification_waivers; DROP TABLE verification_runs; DROP TABLE task_policy_snapshots; DROP TABLE attempt_blockers; DROP TABLE attempt_evidence_waivers; DROP TABLE evidence_artifacts; DROP TABLE stage_deferrals; DROP TABLE task_deferrals; PRAGMA user_version = 4;",
     )
     .expect("make a schema-v4 fixture");
     drop(conn);
@@ -152,9 +152,13 @@ fn v4_read_refusal_and_first_write_migrate_atomically_without_changing_receipts(
     assert_eq!(read.json["error"]["code"], json!("migration_required"));
     assert_eq!(user_version(&db_path), 4, "reads do not migrate");
 
-    let write = create_work(&sandbox, "v02-work-after", "First v5 write");
+    let write = create_work(&sandbox, "v02-work-after", "First current-schema write");
     assert_eq!(write.code, 0, "{}", write.json);
-    assert_eq!(user_version(&db_path), 6, "first write reaches schema v6");
+    assert_eq!(
+        user_version(&db_path),
+        SCHEMA_VERSION,
+        "first write reaches the current schema"
+    );
     assert_eq!(receipt(&db_path, "v02-work-before"), historical_receipt);
     assert_eq!(receipt(&db_path, "v02-work-second"), second_receipt);
     let conn = Connection::open(&db_path).expect("inspect migrated rows");
@@ -214,6 +218,7 @@ fn stage_deferral_is_derived_on_reads_and_resume_is_idempotent() {
             description: None,
             default_approver: None,
             simple: true,
+            policy_snapshot: None,
         })
         .expect("simple task");
     let stage = task.stages[0].clone();
@@ -289,6 +294,7 @@ fn stage_deferral_is_derived_on_reads_and_resume_is_idempotent() {
             description: None,
             default_approver: None,
             simple: true,
+            policy_snapshot: None,
         })
         .expect("expiring task");
     let expiring_stage = expiring_task.stages[0].clone();
@@ -324,14 +330,14 @@ fn stage_deferral_is_derived_on_reads_and_resume_is_idempotent() {
 }
 
 #[test]
-fn v4_to_v6_migration_rolls_back_partial_tables_and_retries_cleanly() {
+fn v4_to_v7_migration_rolls_back_partial_tables_and_retries_cleanly() {
     let sandbox = Sandbox::new();
     let created = create_work(&sandbox, "rollback-seed", "Seed");
     assert_eq!(created.code, 0, "{}", created.json);
     let db_path = sandbox.db();
     let conn = Connection::open(&db_path).expect("open fixture");
     conn.execute_batch(
-        "DROP TABLE attempt_blockers; DROP TABLE attempt_evidence_waivers; DROP TABLE evidence_artifacts; DROP TABLE stage_deferrals; DROP TABLE task_deferrals; \
+        "DROP TABLE verification_baselines; DROP TABLE verification_waivers; DROP TABLE verification_runs; DROP TABLE task_policy_snapshots; DROP TABLE attempt_blockers; DROP TABLE attempt_evidence_waivers; DROP TABLE evidence_artifacts; DROP TABLE stage_deferrals; DROP TABLE task_deferrals; \
          CREATE VIEW task_deferrals AS SELECT 1 AS collision; PRAGMA user_version = 4;",
     )
     .expect("install a late migration obstacle");
@@ -356,7 +362,11 @@ fn v4_to_v6_migration_rolls_back_partial_tables_and_retries_cleanly() {
 
     let retried = create_work(&sandbox, "rollback-retry", "Migration retry");
     assert_eq!(retried.code, 0, "{}", retried.json);
-    assert_eq!(user_version(&db_path), 6, "migration retry succeeds");
+    assert_eq!(
+        user_version(&db_path),
+        SCHEMA_VERSION,
+        "migration retry succeeds"
+    );
 }
 
 #[test]
@@ -1100,7 +1110,8 @@ fn v5_table_name_collision_refuses_a_v4_migration_without_advancing_version() {
     let db_path = sandbox.db();
     let conn = Connection::open(&db_path).expect("open fixture");
     conn.execute_batch(
-        "DROP TABLE task_deferrals; CREATE TABLE task_deferrals (foreign_data TEXT); \
+        "DROP TABLE verification_baselines; DROP TABLE verification_waivers; DROP TABLE verification_runs; DROP TABLE task_policy_snapshots; \
+         DROP TABLE task_deferrals; CREATE TABLE task_deferrals (foreign_data TEXT); \
          DROP TABLE stage_deferrals; PRAGMA user_version = 4;",
     )
     .expect("install colliding v5 object into v4 fixture");

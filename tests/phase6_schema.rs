@@ -169,10 +169,10 @@ fn row_counts(path: &PathBuf) -> Vec<(String, i64)> {
 }
 
 #[test]
-fn migration_from_v5_fixture_preserves_every_row_and_reaches_v6() {
+fn migration_from_v5_fixture_preserves_every_row_and_reaches_v7() {
     let path = database_path();
     {
-        let mut db = Database::open_read_write(&path).expect("create schema-v6 fixture");
+        let mut db = Database::open_read_write(&path).expect("create current-schema fixture");
         let seeded = seed_workflow(&mut db, "preserve");
         db.add_evidence(&AddEvidenceRequest {
             idempotency_key: key("preserve-ev"),
@@ -194,6 +194,10 @@ fn migration_from_v5_fixture_preserves_every_row_and_reaches_v6() {
     let conn = Connection::open(&path).expect("open fixture");
     conn.execute_batch(
         "PRAGMA foreign_keys = OFF;
+         DROP TABLE verification_baselines;
+         DROP TABLE verification_waivers;
+         DROP TABLE verification_runs;
+         DROP TABLE task_policy_snapshots;
          DROP TABLE attempt_blockers;
          DROP TABLE attempt_evidence_waivers;
          DROP TABLE evidence_artifacts;
@@ -235,7 +239,7 @@ fn migration_from_v5_fixture_preserves_every_row_and_reaches_v6() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     for table in [
         "attempt_blockers",
         "attempt_evidence_waivers",
@@ -400,6 +404,10 @@ fn v5_to_v6_schema_collision_rolls_back_and_leaves_table_untouched() {
     let conn = Connection::open(&path).expect("open raw");
     conn.execute_batch(
         "PRAGMA foreign_keys = OFF;
+         DROP TABLE verification_baselines;
+         DROP TABLE verification_waivers;
+         DROP TABLE verification_runs;
+         DROP TABLE task_policy_snapshots;
          DROP TABLE attempt_blockers;
          DROP TABLE attempt_evidence_waivers;
          DROP TABLE evidence_artifacts;
@@ -721,6 +729,10 @@ fn pre_v6_receipts_replay_after_v5_to_v6_migration() {
         let conn = Connection::open(&path).expect("open raw");
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
+             DROP TABLE verification_baselines;
+             DROP TABLE verification_waivers;
+             DROP TABLE verification_runs;
+             DROP TABLE task_policy_snapshots;
              DROP TABLE attempt_blockers;
              DROP TABLE attempt_evidence_waivers;
              DROP TABLE evidence_artifacts;

@@ -168,6 +168,7 @@ fn create_task(db: &mut Database, key: &str, work_item: WorkItemId, title: &str)
         description: None,
         default_approver: None,
         simple: false,
+        policy_snapshot: None,
     })
     .expect("task is created")
     .task

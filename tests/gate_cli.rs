@@ -157,6 +157,7 @@ fn make_task(db: &mut Database, work: WorkItemId, title: &str, key_value: &str) 
         description: None,
         default_approver: None,
         simple: false,
+        policy_snapshot: None,
     })
     .expect("create task")
     .task
@@ -776,6 +777,10 @@ fn gate_refuses_an_older_v5_database_without_migrating() {
     let conn = rusqlite::Connection::open(sandbox.db_path()).expect("open sqlite");
     conn.execute_batch(
         "PRAGMA foreign_keys=OFF; \
+         DROP TABLE verification_baselines; \
+         DROP TABLE verification_waivers; \
+         DROP TABLE verification_runs; \
+         DROP TABLE task_policy_snapshots; \
          DROP TABLE attempt_blockers; \
          DROP TABLE attempt_evidence_waivers; \
          DROP TABLE evidence_artifacts; \

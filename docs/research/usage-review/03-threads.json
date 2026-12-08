@@ -1,0 +1,909 @@
+{
+  "generated_at": "2026-12-07T22:26:02Z",
+  "window": {
+    "start_ms": 1796160111000,
+    "start_iso": "2026-12-01T21:21:51Z",
+    "end": "2026-12-07T22:26:02Z",
+    "filter": "orchestration_v2_projection_threads.created_at",
+    "why": "created_at is immutable; updated_at is rewritten by every projection write (e.g. 222 fleet threads share the single timestamp 2026-12-07T15:32) and would smuggle pre-window threads into the cohort. Pre-window threads touched inside the window are reported separately as pre_window_touched."
+  },
+  "sources": [
+    "desktop: ~/.t3/userdata/statev2.sqlite (2.6 GB, live, opened mode=ro with WAL honoured)",
+    "fleet: ssh fleet -> ~/.t3/userdata/statev2.sqlite (live, mode=ro, script streamed to remote python3; DB never copied)",
+    "tables: orchestration_v2_projection_threads/_runs/_turn_items/_messages/_subagents, projection_thread_pull_requests, projection_projects, issue_tracker_bindings",
+    "script: docs/research/usage-review/queries/03-threads.py (same code path for both envs)"
+  ],
+  "metrics": {
+    "desktop.links.pct_window_threads_with_pr": 3.0,
+    "desktop.links.pr_table_rows_window_threads": 0,
+    "desktop.links.threads_any_pr_link": 4,
+    "desktop.olorin.like_rows_returned": 1565,
+    "desktop.olorin.pct_live_threads": 53.3,
+    "desktop.olorin.pct_window_threads": 36.8,
+    "desktop.olorin.regex_confirmed_items": 753,
+    "desktop.olorin.threads_read_only_verbs_only": 15,
+    "desktop.olorin.threads_with_mutating_verbs": 33,
+    "desktop.olorin.threads_with_olorin": 49,
+    "desktop.runs.cancelled": 0,
+    "desktop.runs.completed": 378,
+    "desktop.runs.failed": 11,
+    "desktop.runs.interrupted": 7,
+    "desktop.runs.still_running": 13,
+    "desktop.runs.thread_age_p50_hours": 0.228,
+    "desktop.runs.threads_with_multiple_runs_live": 20,
+    "desktop.runs.threads_zero_assistant_messages_live": 0,
+    "desktop.runs.window_total": 409,
+    "desktop.structure.live_threads_without_olorin": 43,
+    "desktop.structure.pct_live_threads_olorin_only_record": 46.7,
+    "desktop.threads.all_time_total": 864,
+    "desktop.threads.archived_live": 0,
+    "desktop.threads.non_subagent_live": 29,
+    "desktop.threads.pinned_live": 0,
+    "desktop.threads.pre_window_touched": 21,
+    "desktop.threads.settled_live": 73,
+    "desktop.threads.subagent_live": 63,
+    "desktop.threads.window_deleted": 41,
+    "desktop.threads.window_live": 92,
+    "desktop.threads.window_total": 133,
+    "desktop.turn_items.command_execution": 5976,
+    "desktop.turn_items.dynamic_tool": 1937,
+    "desktop.turn_items.error_items": 33,
+    "desktop.turn_items.subagent_items": 94,
+    "desktop.turn_items.total_window": 16390,
+    "desktop.turn_items.user_messages": 421,
+    "fleet.links.pct_window_threads_with_pr": 2.2,
+    "fleet.links.pr_table_rows_window_threads": 0,
+    "fleet.links.threads_any_pr_link": 6,
+    "fleet.olorin.like_rows_returned": 2759,
+    "fleet.olorin.pct_live_threads": 47.7,
+    "fleet.olorin.pct_window_threads": 45.3,
+    "fleet.olorin.regex_confirmed_items": 1150,
+    "fleet.olorin.threads_read_only_verbs_only": 18,
+    "fleet.olorin.threads_with_mutating_verbs": 106,
+    "fleet.olorin.threads_with_olorin": 124,
+    "fleet.runs.cancelled": 7,
+    "fleet.runs.completed": 696,
+    "fleet.runs.failed": 15,
+    "fleet.runs.interrupted": 3,
+    "fleet.runs.still_running": 2,
+    "fleet.runs.thread_age_p50_hours": 111.519,
+    "fleet.runs.threads_with_multiple_runs_live": 32,
+    "fleet.runs.threads_zero_assistant_messages_live": 4,
+    "fleet.runs.window_total": 723,
+    "fleet.structure.live_threads_without_olorin": 136,
+    "fleet.structure.pct_live_threads_olorin_only_record": 52.3,
+    "fleet.threads.all_time_total": 617,
+    "fleet.threads.archived_live": 7,
+    "fleet.threads.non_subagent_live": 14,
+    "fleet.threads.pinned_live": 0,
+    "fleet.threads.pre_window_touched": 44,
+    "fleet.threads.settled_live": 257,
+    "fleet.threads.subagent_live": 246,
+    "fleet.threads.window_deleted": 14,
+    "fleet.threads.window_live": 260,
+    "fleet.threads.window_total": 274,
+    "fleet.turn_items.command_execution": 20154,
+    "fleet.turn_items.dynamic_tool": 5805,
+    "fleet.turn_items.error_items": 33,
+    "fleet.turn_items.subagent_items": 123,
+    "fleet.turn_items.total_window": 49197,
+    "fleet.turn_items.user_messages": 728
+  },
+  "envs": {
+    "desktop": {
+      "env": "desktop",
+      "generated_at": "2026-12-07T22:26:01Z",
+      "window": {
+        "start_iso": "2026-12-01T21:21:51Z",
+        "start_ms": 1796160111000
+      },
+      "source": {
+        "db": "/home/cadu/.t3/userdata/statev2.sqlite",
+        "access": "sqlite3 mode=ro (query_only), live file, no copy",
+        "unit": "thread -> run -> turn_item -> message/link",
+        "cohort_filter": "created_at >= 2026-12-01T21:21:51",
+        "why_created_at": "created_at is immutable and identifies when the unit of work was opened; updated_at moves on any projection write (settle, rename, tool output) and would pull pre-window threads into the cohort. Threads created before the window but touched inside it are counted separately in threads.pre_window_touched."
+      },
+      "threads": {
+        "all_time_total": 864,
+        "window_total": 133,
+        "window_deleted": 41,
+        "window_live": 92,
+        "subagent": 96,
+        "non_subagent": 37,
+        "subagent_live": 63,
+        "non_subagent_live": 29,
+        "pre_window_touched": 21,
+        "created_by_day": {
+          "2026-12-03": 56,
+          "2026-12-07": 48,
+          "2026-12-02": 28,
+          "2026-12-01": 1
+        },
+        "updated_by_day": {
+          "2026-12-07": 79,
+          "2026-12-02": 9,
+          "2026-12-04": 2,
+          "2026-12-03": 2
+        },
+        "by_project_live": {
+          "retize-core": 25,
+          "retize-dags": 20,
+          "Orquestração em Escala com Kubernetes (5861)": 11,
+          "olorin": 9,
+          "retize-track": 8,
+          "retize-sql": 7,
+          "ui-skills-benchmark": 4,
+          "skills": 3,
+          "Cadu's studies": 2,
+          "Portfolio": 1,
+          "dotfiles": 1,
+          "retize-docs": 1
+        },
+        "by_provider_live": {
+          "pi": 78,
+          "opencode": 8,
+          "antigravity": 6
+        },
+        "by_model_live": {
+          "opencode-go/deepseek-v4.1-flash": 71,
+          "openai-codex-account-2/gpt-6-luna": 8,
+          "gemini-4-hydrogen": 4,
+          "ollama-cloud/deepseek-v4.1-flash:1017": 2,
+          "opencode-go/glm-5.3": 2,
+          "gemini-pro-orchestrator-neon": 2,
+          "opencode-go/deepseek-v4-pro": 1,
+          "ollama-cloud/kimi-k3.1-pro": 1,
+          "openai-codex/gpt-6-luna": 1
+        },
+        "by_runtime_mode_live": {
+          "full-access": 92
+        },
+        "by_interaction_mode_live": {
+          "default": 92
+        },
+        "settled_live": 73,
+        "archived_live": 0,
+        "pinned_live": 0,
+        "subagent_settled_live": 51,
+        "non_subagent_settled_live": 22
+      },
+      "runs": {
+        "window_total": 409,
+        "by_status": {
+          "completed": 378,
+          "running": 13,
+          "failed": 11,
+          "interrupted": 7
+        },
+        "failed": 11,
+        "interrupted": 7,
+        "cancelled": 0,
+        "still_running": 13,
+        "by_provider": {
+          "pi": 393,
+          "antigravity": 8,
+          "opencode": 8
+        },
+        "by_model": {
+          "opencode-go/deepseek-v4.1-flash": 248,
+          "ollama-cloud/deepseek-v4.1-flash:1017": 73,
+          "openai-codex-account-2/gpt-6-luna": 63,
+          "openai-codex/gpt-6-luna": 10,
+          "opencode-go/deepseek-v4-pro": 4,
+          "gemini-4-hydrogen": 4,
+          "gemini-pro-orchestrator-neon": 4,
+          "opencode-go/glm-5.3": 2,
+          "ollama-cloud/kimi-k3.1-pro": 1
+        },
+        "threads_with_runs": 92,
+        "threads_with_zero_runs": 41,
+        "threads_with_multiple_runs": 20,
+        "threads_with_multiple_runs_live": 20,
+        "threads_with_bad_run": 12,
+        "runs_per_thread_histogram": {
+          "0": 41,
+          "1": 72,
+          "3": 3,
+          "4": 1,
+          "5": 4,
+          "6": 2,
+          "10": 1,
+          "11": 1,
+          "19": 1,
+          "20": 1,
+          "23": 1,
+          "26": 1,
+          "30": 1,
+          "33": 1,
+          "48": 1,
+          "72": 1
+        },
+        "runs_per_thread_histogram_live": {
+          "1": 72,
+          "3": 3,
+          "4": 1,
+          "5": 4,
+          "6": 2,
+          "10": 1,
+          "11": 1,
+          "19": 1,
+          "20": 1,
+          "23": 1,
+          "26": 1,
+          "30": 1,
+          "33": 1,
+          "48": 1,
+          "72": 1
+        },
+        "median_runs_per_thread": 1,
+        "thread_age_hours": {
+          "n": 92,
+          "total": 3451.709,
+          "mean": 37.519,
+          "p50": 0.228,
+          "p90": 112.654,
+          "max": 131.619
+        },
+        "thread_age_note": "created_at -> updated_at. updated_at is rewritten by any projection write; a bulk touch collapses this metric.",
+        "zero_runs_equals_deleted": true,
+        "threads_zero_assistant_messages_live": 0,
+        "threads_zero_assistant_messages_window": 41,
+        "deleted_threads_with_runs": 0,
+        "deleted_threads_with_commands": 0,
+        "sample_zero_assistant": [],
+        "top_threads_by_runs": [
+          {
+            "id": "37c88c09-75fc-40c1-a258-f023bf192271",
+            "runs": 72,
+            "olor": 1,
+            "subagent": false,
+            "title": "Obsidian Notes and Blog Voice Audit"
+          },
+          {
+            "id": "b91634d2-1aec-480c-938c-44d634f51b2a",
+            "runs": 48,
+            "olor": 1,
+            "subagent": false,
+            "title": "Cloudflare Agent Setup"
+          },
+          {
+            "id": "87baa940-c844-457a-9ce1-eedb27e636b7",
+            "runs": 33,
+            "olor": 26,
+            "subagent": false,
+            "title": "Work on portfolio publishing"
+          },
+          {
+            "id": "bf89634b-b7ec-48bb-a0d3-06213ffeb8ba",
+            "runs": 30,
+            "olor": 127,
+            "subagent": false,
+            "title": "Uncommitted and Unpushed Change Audit"
+          },
+          {
+            "id": "c77b8065-3c35-484c-931c-3503d46a0d44",
+            "runs": 26,
+            "olor": 93,
+            "subagent": false,
+            "title": "Dados de lives no analytics"
+          }
+        ]
+      },
+      "turn_items": {
+        "total_window": 16390,
+        "by_type": {
+          "reasoning": 6287,
+          "command_execution": 5976,
+          "dynamic_tool": 1937,
+          "assistant_message": 756,
+          "user_message": 421,
+          "checkpoint": 385,
+          "file_change": 312,
+          "subagent": 94,
+          "notification": 67,
+          "file_search": 45,
+          "error": 33,
+          "system_notice": 30,
+          "user_input_request": 29,
+          "run_interrupt_request": 8,
+          "run_interrupt_result": 7,
+          "todo_list": 2,
+          "compaction": 1
+        },
+        "command_execution": 5976,
+        "subagent_items": 94,
+        "subagent_table_rows": 94,
+        "user_messages": 421,
+        "error_items": 33,
+        "file_change": 312,
+        "dynamic_tool": 1937,
+        "threads_with_commands": 89
+      },
+      "links": {
+        "pr_table_rows_window_threads": 0,
+        "pr_table_threads": 0,
+        "payload_pullrequests_threads": 4,
+        "payload_linkedpr_threads": 0,
+        "threads_any_pr_link": 4,
+        "pct_window_threads_with_pr": 3.0,
+        "pct_live_threads_with_pr": 4.3,
+        "issue_link_table": "issue_tracker_bindings",
+        "issue_link_thread_scoped": false,
+        "issue_links_window_threads": null
+      },
+      "olorin": {
+        "scan": "single LIKE '%olor%' pass over command_execution+dynamic_tool of window threads",
+        "like_rows_returned": 1565,
+        "regex_confirmed_items": 753,
+        "regex_confirmed_matches": 1045,
+        "threads_with_olorin": 49,
+        "threads_with_olorin_live": 49,
+        "threads_with_olorin_non_subagent": 14,
+        "pct_window_threads": 36.8,
+        "pct_live_threads": 53.3,
+        "calls_per_thread": {
+          "bf89634b-b7ec-48bb-a0d3-06213ffeb8ba": 127,
+          "f7a3d166-181e-43e5-adcd-581e137a5594": 110,
+          "c77b8065-3c35-484c-931c-3503d46a0d44": 93,
+          "04cf5e69-61a8-4f1f-9a56-3754c88b0d67": 37,
+          "87baa940-c844-457a-9ce1-eedb27e636b7": 26,
+          "thread:delegated-task:command%3Amcp%3Ada461204-6c33-4fbe-9e0b-ddcc498ba088%3Adelegate-task%3A59d8574a-551d-4534-8695-bf5a8582c76b": 23,
+          "63f9d428-6845-4e4d-a4b7-fa0a0c93888e": 22,
+          "b29081e0-51ef-4785-8b5a-934cb1d32625": 22,
+          "thread:delegated-task:command%3Amcp%3Aa24e51e3-1920-4448-a2da-1ae528fedaec%3Adelegate-task%3A05dddecc-5956-4833-b633-32db969d5dae": 21,
+          "thread:delegated-task:command%3Amcp%3Ada461204-6c33-4fbe-9e0b-ddcc498ba088%3Adelegate-task%3Af0eb4e14-a425-45c1-b497-6aa766039643": 21
+        },
+        "call_histogram": {
+          "1": 12,
+          "2": 3,
+          "3": 2,
+          "4": 2,
+          "5": 2,
+          "6": 3,
+          "7": 1,
+          "8": 4,
+          "9": 1,
+          "10": 1,
+          "12": 1,
+          "13": 1,
+          "15": 1,
+          "16": 1,
+          "19": 3,
+          "20": 1,
+          "21": 2,
+          "22": 2,
+          "23": 1,
+          "26": 1,
+          "37": 1,
+          "93": 1,
+          "110": 1,
+          "127": 1
+        },
+        "verbs": {
+          "stage": 434,
+          "status": 155,
+          "evidence": 142,
+          "task": 106,
+          "gate": 32,
+          "work": 30,
+          "other": 19,
+          "repo": 14,
+          "finding": 11,
+          "init": 3
+        },
+        "calls_by_relationship": {
+          "subagent": 267,
+          "non_subagent": 486
+        },
+        "threads_read_only_verbs_only": 15,
+        "threads_with_mutating_verbs": 33,
+        "by_provider": {
+          "antigravity": {
+            "used": 2,
+            "total": 6,
+            "pct": 33.3
+          },
+          "opencode": {
+            "used": 2,
+            "total": 8,
+            "pct": 25.0
+          },
+          "pi": {
+            "used": 45,
+            "total": 78,
+            "pct": 57.7
+          }
+        },
+        "by_project": {
+          "retize-core": 16,
+          "retize-dags": 13,
+          "olorin": 7,
+          "retize-track": 4,
+          "ui-skills-benchmark": 3,
+          "retize-sql": 2,
+          "Cadu's studies": 1,
+          "Portfolio": 1,
+          "dotfiles": 1,
+          "retize-docs": 1
+        },
+        "like_scan_capped": false
+      },
+      "structure": {
+        "live_threads": 92,
+        "live_threads_with_olorin": 49,
+        "live_threads_without_olorin": 43,
+        "live_threads_without_olorin_that_did_work": 43,
+        "both_olorin_and_pr": 4,
+        "pr_without_olorin": 0,
+        "pct_live_threads_olorin_only_record": 46.7,
+        "subagent_live_with_olorin": 35,
+        "non_subagent_live_with_olorin": 14,
+        "multi_run_with_olorin": 12,
+        "multi_run_without_olorin": 8
+      },
+      "reconciliation": {
+        "strftime_epoch_count": 133,
+        "string_compare_count": 133,
+        "match": true,
+        "messages_assistant_total": 756,
+        "turn_items_assistant_message": 756
+      },
+      "timings_ms": {
+        "threads_query_ms": 5,
+        "runs_query_ms": 8,
+        "messages_query_ms": 14,
+        "item_type_scan_ms": 5,
+        "links_query_ms": 0,
+        "olor_like_scan_ms": 102
+      },
+      "total_ms": 149,
+      "samples": [
+        {
+          "id": "5a3b1b1a-0e7b-4429-b0db-898119bce79e",
+          "note": "Deleted thread | pi/ollama-cloud/deepseek-v4.1-flash:1017 | runs=0 olor=0 pr=0 | 2026-12-01T21:55:28.663Z"
+        },
+        {
+          "id": "37c88c09-75fc-40c1-a258-f023bf192271",
+          "note": "Obsidian Notes and Blog Voice Audit | pi/ollama-cloud/deepseek-v4.1-flash:1017 | runs=72 olor=1 pr=0 | 2026-12-02T01:29:01.508Z"
+        },
+        {
+          "id": "ba648ef1-8324-4f2b-870a-e72fe1096baa",
+          "note": "Criar skill de voz de escrita | pi/opencode-go/deepseek-v4-pro | runs=4 olor=0 pr=0 | 2026-12-02T03:36:17.072Z"
+        },
+        {
+          "id": "04cf5e69-61a8-4f1f-9a56-3754c88b0d67",
+          "note": "Review PRs Against Engineering Standards | pi/openai-codex-account-2/gpt-6-luna | runs=11 olor=37 pr=1 | 2026-12-02T15:36:10.741Z"
+        },
+        {
+          "id": "thread:delegated-task:command%3Amcp%3A4d9ed8dc-4d84-4951-a25c-40985a4ae30e%3Adelegate-task%3A11b962fc-2618-43ae-b7e4-c98306c901a4",
+          "note": "PR 190 spec review | antigravity/gemini-4-hydrogen | runs=1 olor=0 pr=0 | 2026-12-02T15:38:13.982Z"
+        }
+      ],
+      "unknowns": [
+        "threads deleted before the window started are invisible (deleted_at rows are kept, but hard purges are not)",
+        "turn_item payloads are provider-shaped; command text may live inside codemode/tool args, so a verb may be nested and is only found via the payload text",
+        "issue links are project-scoped in issue_tracker_bindings, not thread-scoped -> no per-thread issue metric",
+        "T3 does not store Olorin work/task/stage ids on threads; the olorin/thread join is textual (command payload), not referential"
+      ]
+    },
+    "fleet": {
+      "env": "fleet",
+      "generated_at": "2026-12-07T22:26:02Z",
+      "window": {
+        "start_iso": "2026-12-01T21:21:51Z",
+        "start_ms": 1796160111000
+      },
+      "source": {
+        "db": "/home/cadu/.t3/userdata/statev2.sqlite",
+        "access": "sqlite3 mode=ro (query_only), live file, no copy",
+        "unit": "thread -> run -> turn_item -> message/link",
+        "cohort_filter": "created_at >= 2026-12-01T21:21:51",
+        "why_created_at": "created_at is immutable and identifies when the unit of work was opened; updated_at moves on any projection write (settle, rename, tool output) and would pull pre-window threads into the cohort. Threads created before the window but touched inside it are counted separately in threads.pre_window_touched."
+      },
+      "threads": {
+        "all_time_total": 617,
+        "window_total": 274,
+        "window_deleted": 14,
+        "window_live": 260,
+        "subagent": 253,
+        "non_subagent": 21,
+        "subagent_live": 246,
+        "non_subagent_live": 14,
+        "pre_window_touched": 44,
+        "created_by_day": {
+          "2026-12-02": 129,
+          "2026-12-03": 43,
+          "2026-12-05": 35,
+          "2026-12-07": 26,
+          "2026-12-06": 21,
+          "2026-12-01": 12,
+          "2026-12-04": 8
+        },
+        "updated_by_day": {
+          "2026-12-07": 248,
+          "2026-12-02": 6,
+          "2026-12-03": 5,
+          "2026-12-06": 1
+        },
+        "by_project_live": {
+          "retize-track": 132,
+          "palco-dev": 83,
+          "Linhagem": 34,
+          "No project": 7,
+          "infra": 3,
+          "skills": 1
+        },
+        "by_provider_live": {
+          "pi": 228,
+          "antigravity": 32
+        },
+        "by_model_live": {
+          "opencode-go/deepseek-v4.1-flash": 144,
+          "ollama-cloud/deepseek-v4.1-flash:1017": 44,
+          "gemini-4-hydrogen": 26,
+          "openai-codex-account-2/gpt-6-luna": 18,
+          "deepseek/deepseek-v4-pro": 12,
+          "openai-codex/gpt-6-luna": 8,
+          "gemini-pro-orchestrator-neon": 6,
+          "openai-codex/gpt-6.2-sol": 1,
+          "opencode-go/deepseek-v4-pro": 1
+        },
+        "by_runtime_mode_live": {
+          "full-access": 260
+        },
+        "by_interaction_mode_live": {
+          "default": 260
+        },
+        "settled_live": 257,
+        "archived_live": 7,
+        "pinned_live": 0,
+        "subagent_settled_live": 246,
+        "non_subagent_settled_live": 11
+      },
+      "runs": {
+        "window_total": 723,
+        "by_status": {
+          "completed": 696,
+          "failed": 15,
+          "cancelled": 7,
+          "interrupted": 3,
+          "running": 2
+        },
+        "failed": 15,
+        "interrupted": 3,
+        "cancelled": 7,
+        "still_running": 2,
+        "by_provider": {
+          "pi": 642,
+          "antigravity": 81
+        },
+        "by_model": {
+          "ollama-cloud/deepseek-v4.1-flash:1017": 291,
+          "opencode-go/deepseek-v4.1-flash": 257,
+          "gemini-pro-orchestrator-neon": 55,
+          "openai-codex/gpt-6-luna": 53,
+          "gemini-4-hydrogen": 26,
+          "openai-codex-account-2/gpt-6-luna": 25,
+          "deepseek/deepseek-v4-pro": 12,
+          "openai-codex/gpt-6.2-sol": 3,
+          "opencode-go/deepseek-v4-pro": 1
+        },
+        "threads_with_runs": 255,
+        "threads_with_zero_runs": 19,
+        "threads_with_multiple_runs": 32,
+        "threads_with_multiple_runs_live": 32,
+        "threads_with_bad_run": 17,
+        "runs_per_thread_histogram": {
+          "0": 19,
+          "1": 223,
+          "2": 12,
+          "3": 6,
+          "4": 1,
+          "5": 1,
+          "6": 1,
+          "7": 1,
+          "9": 2,
+          "10": 2,
+          "14": 1,
+          "32": 1,
+          "33": 1,
+          "72": 1,
+          "119": 1,
+          "128": 1
+        },
+        "runs_per_thread_histogram_live": {
+          "0": 5,
+          "1": 223,
+          "2": 12,
+          "3": 6,
+          "4": 1,
+          "5": 1,
+          "6": 1,
+          "7": 1,
+          "9": 2,
+          "10": 2,
+          "14": 1,
+          "32": 1,
+          "33": 1,
+          "72": 1,
+          "119": 1,
+          "128": 1
+        },
+        "median_runs_per_thread": 1.0,
+        "thread_age_hours": {
+          "n": 260,
+          "total": 22485.007,
+          "mean": 86.481,
+          "p50": 111.519,
+          "p90": 134.502,
+          "max": 137.668
+        },
+        "thread_age_note": "created_at -> updated_at. updated_at is rewritten by any projection write; a bulk touch collapses this metric.",
+        "zero_runs_equals_deleted": false,
+        "threads_zero_assistant_messages_live": 4,
+        "threads_zero_assistant_messages_window": 18,
+        "deleted_threads_with_runs": 0,
+        "deleted_threads_with_commands": 0,
+        "sample_zero_assistant": [
+          "Visual Critique Juror Variant A",
+          "Visual Critique Juror Variant B",
+          "Vincular contrato exato de produção e concluir canários CBV e LOUD",
+          "Optimize Pi Token and Tool Usage"
+        ],
+        "top_threads_by_runs": [
+          {
+            "id": "150d152d-aa54-4f9c-9a84-00f5f3be795d",
+            "runs": 128,
+            "olor": 94,
+            "subagent": false,
+            "title": "Revive the Product in 2026"
+          },
+          {
+            "id": "0e4eef3a-b551-4d22-9cfa-bead6615a3f1",
+            "runs": 119,
+            "olor": 106,
+            "subagent": false,
+            "title": "Restart Career Guide Development"
+          },
+          {
+            "id": "2d9fed46-7c7c-4e36-9147-75d84ad47a8e",
+            "runs": 72,
+            "olor": 0,
+            "subagent": false,
+            "title": "Versão atual e última do T3"
+          },
+          {
+            "id": "b47bc92d-48bb-42dd-8b0d-ffdd7e61f174",
+            "runs": 33,
+            "olor": 12,
+            "subagent": false,
+            "title": "Guia de Marca e Logo"
+          },
+          {
+            "id": "thread:delegated-task:command%3Amcp%3A0d23b0ed-6777-4325-a95e-e1c4de0c66f5%3Adelegate-task%3Aa612b0e5-9aa7-47f4-a248-bfcc13a85c7c",
+            "runs": 32,
+            "olor": 57,
+            "subagent": true,
+            "title": "Quatro canários de produção com marcas conferidas visualment"
+          }
+        ]
+      },
+      "turn_items": {
+        "total_window": 49197,
+        "by_type": {
+          "command_execution": 20154,
+          "reasoning": 17213,
+          "dynamic_tool": 5805,
+          "file_change": 2638,
+          "assistant_message": 1523,
+          "user_message": 728,
+          "checkpoint": 699,
+          "subagent": 123,
+          "notification": 118,
+          "system_notice": 92,
+          "error": 33,
+          "user_input_request": 24,
+          "todo_list": 18,
+          "file_search": 16,
+          "handoff": 5,
+          "run_interrupt_request": 3,
+          "run_interrupt_result": 3,
+          "compaction": 2
+        },
+        "command_execution": 20154,
+        "subagent_items": 123,
+        "subagent_table_rows": 123,
+        "user_messages": 728,
+        "error_items": 33,
+        "file_change": 2638,
+        "dynamic_tool": 5805,
+        "threads_with_commands": 241
+      },
+      "links": {
+        "pr_table_rows_window_threads": 0,
+        "pr_table_threads": 0,
+        "payload_pullrequests_threads": 6,
+        "payload_linkedpr_threads": 0,
+        "threads_any_pr_link": 6,
+        "pct_window_threads_with_pr": 2.2,
+        "pct_live_threads_with_pr": 2.3,
+        "issue_link_table": "issue_tracker_bindings",
+        "issue_link_thread_scoped": false,
+        "issue_links_window_threads": null
+      },
+      "olorin": {
+        "scan": "single LIKE '%olor%' pass over command_execution+dynamic_tool of window threads",
+        "like_rows_returned": 2759,
+        "regex_confirmed_items": 1150,
+        "regex_confirmed_matches": 1710,
+        "threads_with_olorin": 124,
+        "threads_with_olorin_live": 124,
+        "threads_with_olorin_non_subagent": 5,
+        "pct_window_threads": 45.3,
+        "pct_live_threads": 47.7,
+        "calls_per_thread": {
+          "0e4eef3a-b551-4d22-9cfa-bead6615a3f1": 106,
+          "150d152d-aa54-4f9c-9a84-00f5f3be795d": 94,
+          "thread:delegated-task:command%3Amcp%3A0d23b0ed-6777-4325-a95e-e1c4de0c66f5%3Adelegate-task%3Aa612b0e5-9aa7-47f4-a248-bfcc13a85c7c": 57,
+          "7302f67d-9e95-4fad-961e-4f7b5dca3cbf": 23,
+          "thread:delegated-task:command%3Amcp%3A1cfdd5ae-c794-4944-9fee-2348944edb8c%3Adelegate-task%3A8d6c6416-a6c9-43b8-ab90-8075d6c3d338": 22,
+          "thread:delegated-task:command%3Amcp%3A1cfdd5ae-c794-4944-9fee-2348944edb8c%3Adelegate-task%3A066eac27-a936-4724-a8e3-0328e480366e": 19,
+          "thread:delegated-task:command%3Amcp%3Aa4070178-b9fa-42b3-b33d-f3dd55a9952b%3Adelegate-task%3A87899bfe-25cb-460e-9a1e-9837f93a8a5f": 18,
+          "thread:delegated-task:command%3Amcp%3Ae335972a-05c0-4f3b-96bf-f0d4c89adb38%3Adelegate-task%3Ai27-opt-in-score-binding-cbv-v1": 18,
+          "thread:delegated-task:command%3Amcp%3A0b757fd4-a947-4c94-ac3b-91a515be9cd6%3Adelegate-task%3A97a3954b-4ba1-4490-a645-2074fe805581": 16,
+          "thread:delegated-task:command%3Amcp%3Abaa13b17-9b21-4bcb-b2ea-c856e113b7e3%3Adelegate-task%3A2b8ad412-fcb6-4e48-98e1-30eba4cd8490": 16
+        },
+        "call_histogram": {
+          "1": 16,
+          "2": 11,
+          "3": 3,
+          "4": 5,
+          "5": 11,
+          "6": 12,
+          "7": 10,
+          "8": 12,
+          "9": 6,
+          "10": 4,
+          "11": 2,
+          "12": 8,
+          "13": 9,
+          "14": 3,
+          "15": 2,
+          "16": 2,
+          "18": 2,
+          "19": 1,
+          "22": 1,
+          "23": 1,
+          "57": 1,
+          "94": 1,
+          "106": 1
+        },
+        "verbs": {
+          "stage": 872,
+          "evidence": 267,
+          "status": 260,
+          "task": 151,
+          "finding": 27,
+          "other": 25,
+          "work": 20,
+          "repo": 4,
+          "worktree": 1
+        },
+        "calls_by_relationship": {
+          "subagent": 902,
+          "non_subagent": 248
+        },
+        "threads_read_only_verbs_only": 18,
+        "threads_with_mutating_verbs": 106,
+        "by_provider": {
+          "antigravity": {
+            "used": 12,
+            "total": 32,
+            "pct": 37.5
+          },
+          "pi": {
+            "used": 112,
+            "total": 228,
+            "pct": 49.1
+          }
+        },
+        "by_project": {
+          "retize-track": 103,
+          "palco-dev": 14,
+          "Linhagem": 7
+        },
+        "like_scan_capped": false
+      },
+      "structure": {
+        "live_threads": 260,
+        "live_threads_with_olorin": 124,
+        "live_threads_without_olorin": 136,
+        "live_threads_without_olorin_that_did_work": 134,
+        "both_olorin_and_pr": 3,
+        "pr_without_olorin": 3,
+        "pct_live_threads_olorin_only_record": 52.3,
+        "subagent_live_with_olorin": 119,
+        "non_subagent_live_with_olorin": 5,
+        "multi_run_with_olorin": 19,
+        "multi_run_without_olorin": 13
+      },
+      "reconciliation": {
+        "strftime_epoch_count": 274,
+        "string_compare_count": 274,
+        "match": true,
+        "messages_assistant_total": 1523,
+        "turn_items_assistant_message": 1523
+      },
+      "timings_ms": {
+        "threads_query_ms": 8,
+        "runs_query_ms": 11,
+        "messages_query_ms": 19,
+        "item_type_scan_ms": 38,
+        "links_query_ms": 0,
+        "olor_like_scan_ms": 582
+      },
+      "total_ms": 699,
+      "samples": [
+        {
+          "id": "thread:delegated-task:command%3Amcp%3A4a46c86d-1298-402e-8978-bb33506c1fd4%3Adelegate-task%3Aca5005fe-e28c-4579-a60a-9212612eb818",
+          "note": "Independent PostgreSQL review of Galeria safety | pi/opencode-go/deepseek-v4.1-flash | runs=1 olor=12 pr=0 | 2026-12-01T21:52:38.366Z"
+        },
+        {
+          "id": "thread:delegated-task:command%3Amcp%3A4a46c86d-1298-402e-8978-bb33506c1fd4%3Adelegate-task%3A79724cc9-73c0-4c1c-8611-840d994557d8",
+          "note": "Recheck Galeria review blockers on blank PostgreSQL | pi/opencode-go/deepseek-v4.1-flash | runs=1 olor=11 pr=0 | 2026-12-01T22:06:33.265Z"
+        },
+        {
+          "id": "thread:delegated-task:command%3Amcp%3A4a46c86d-1298-402e-8978-bb33506c1fd4%3Adelegate-task%3A97ab6fe2-2ed2-4ab5-81e1-6b986ef4bbcc",
+          "note": "Isolate definitive completion rejection to its worker claim | pi/openai-codex-account-2/gpt-6-luna | runs=1 olor=1 pr=0 | 2026-12-01T22:09:31.591Z"
+        },
+        {
+          "id": "thread:delegated-task:command%3Amcp%3A4a46c86d-1298-402e-8978-bb33506c1fd4%3Adelegate-task%3A8b61331c-e532-4778-9d3e-28c9c4bbf757",
+          "note": "Independent review of definitive worker rejection | pi/opencode-go/deepseek-v4.1-flash | runs=1 olor=14 pr=0 | 2026-12-01T22:14:22.703Z"
+        },
+        {
+          "id": "thread:delegated-task:command%3Amcp%3A4a46c86d-1298-402e-8978-bb33506c1fd4%3Adelegate-task%3A5c3dfd7c-439f-4f80-b911-0fd1ce3d5259",
+          "note": "Bind standard submissions to verified entity release | pi/openai-codex-account-2/gpt-6-luna | runs=3 olor=3 pr=0 | 2026-12-01T22:14:22.858Z"
+        }
+      ],
+      "unknowns": [
+        "threads deleted before the window started are invisible (deleted_at rows are kept, but hard purges are not)",
+        "turn_item payloads are provider-shaped; command text may live inside codemode/tool args, so a verb may be nested and is only found via the payload text",
+        "issue links are project-scoped in issue_tracker_bindings, not thread-scoped -> no per-thread issue metric",
+        "T3 does not store Olorin work/task/stage ids on threads; the olorin/thread join is textual (command payload), not referential"
+      ]
+    }
+  },
+  "samples": [
+    {
+      "id": "desktop:bf89634b-b7ec-48bb-a0d3-06213ffeb8ba",
+      "note": "127 olor call items, mostly `rtk olor status --path .` polling inside 'Uncommitted and Unpushed Change Audit'"
+    },
+    {
+      "id": "desktop:f7a3d166-181e-43e5-adcd-581e137a5594",
+      "note": "110 olor items, same status-polling shape"
+    },
+    {
+      "id": "fleet:150d152d-aa54-4f9c-9a84-00f5f3be795d",
+      "note": "128 runs, 94 olor items, top-level thread 'Revive the Product in 2026'"
+    },
+    {
+      "id": "desktop:37c88c09-75fc-40c1-a258-f023bf192271",
+      "note": "72 runs, 1 olor item - long-lived thread with almost no ledger use"
+    },
+    {
+      "id": "desktop:no-project-threads",
+      "note": "40 of 133 window threads sit in the 'No project' pseudo-project"
+    }
+  ],
+  "unknowns": [
+    "live DBs: item counts drift between reads (measured: 5969 command_execution at the recorded run vs 5960-5962 seconds earlier); thread counts were stable at 133/274 across all reads",
+    "deleted threads keep only the thread row: 0 runs, 0 turn items, 0 messages on both envs, so what they contained before deletion is unrecoverable from this projection",
+    "issue links are project-scoped (issue_tracker_bindings has no thread_id) -> no per-thread issue metric exists",
+    "T3 stores no Olorin work/task/stage id on a thread; the olorin<->thread join is textual over command payloads, so a call wrapped in a shell alias (e.g. `rtk olor ...`) is found but a call made through an unrelated MCP tool name would not be",
+    "turn_item.payload_json is provider-shaped; 'command text' includes codemode/JS tool code, so verb counts are a lower bound for nested invocations and can include prose mentions",
+    "13 'running' desktop runs and 2 on fleet are non-terminal rows at read time; whether they are live or orphaned cannot be decided from the projection alone",
+    "fleet thread_age is not a work duration: 222 of 260 live window threads share the update timestamp 2026-12-07T15:32",
+    "fleet DB is live: all_time_total moved 616 -> 617 between the first probe and the recorded run"
+  ]
+}

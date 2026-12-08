@@ -424,13 +424,17 @@ fn a_v1_database_migrates_to_v2_and_still_replays_its_receipt_byte_for_byte() {
             "task_closures".to_owned(),
             "task_deferrals".to_owned(),
             "task_editors".to_owned(),
+            "task_policy_snapshots".to_owned(),
             "tasks".to_owned(),
+            "verification_baselines".to_owned(),
+            "verification_runs".to_owned(),
+            "verification_waivers".to_owned(),
             "work_item_repositories".to_owned(),
             "work_items".to_owned(),
             "worktree_work_item_bindings".to_owned(),
             "worktrees".to_owned(),
         ],
-        "the migration adds all tables through schema v5"
+        "the migration adds all tables through schema v7"
     );
     for table in [
         "work_items",

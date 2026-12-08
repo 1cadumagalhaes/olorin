@@ -47,6 +47,7 @@ use crate::models::{
     TaskRecord, TaskStatus, validate_optional_reason, validate_reason,
 };
 use crate::time::Timestamp;
+use crate::verify::policy::PreparedPolicy;
 
 /// Frozen operation id stored with every `stage submit` receipt.
 pub(crate) const SUBMIT_ATTEMPT_OPERATION: &str = "stage.submit";
@@ -242,6 +243,125 @@ fn canonical_close_bytes(
 // Verbs
 // ---------------------------------------------------------------------------
 
+/// Validated `stage submit` fields shared by replay preflight and the mutation.
+struct PreparedSubmitRequest {
+    actor: ActorMetadata,
+    key: IdempotencyKey,
+    request_bytes: Vec<u8>,
+    reason: Option<String>,
+    waiver_reason: Option<String>,
+}
+
+/// Read-only receipt lookup used before any fingerprint work.
+fn replay_receipt<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    db_path: &Path,
+    operation: &str,
+    key: &str,
+    request_bytes: &[u8],
+) -> Result<Option<T>, OlorError> {
+    let Some(stored) = super::receipt(conn, db_path, key)? else {
+        return Ok(None);
+    };
+    if stored.operation != operation || stored.request_bytes != request_bytes {
+        return Err(OlorError::idempotency_conflict(
+            key,
+            &stored.operation,
+            operation,
+        ));
+    }
+    super::decode_receipt(&stored).map(Some)
+}
+
+fn prepare_submit_request(
+    request: &SubmitAttemptRequest,
+) -> Result<PreparedSubmitRequest, OlorError> {
+    let actor = ActorMetadata::parse(
+        request.actor.actor.clone(),
+        request.actor.session.clone(),
+        request.actor.harness.clone(),
+    )?;
+    let key = IdempotencyKey::parse(request.idempotency_key.as_str())
+        .map_err(|error| OlorError::usage(error.message().to_owned()))?;
+    if request.no_evidence && request.outcome != SubmitOutcomeKind::Succeeded {
+        return Err(
+            OlorError::usage("--no-evidence is only valid with succeeded")
+                .with_detail("field", json!("no_evidence")),
+        );
+    }
+    let waiver_reason = if request.no_evidence {
+        Some(validate_reason(request.reason.as_deref().ok_or_else(
+            || {
+                OlorError::usage("--no-evidence requires --reason")
+                    .with_detail("field", json!("reason"))
+            },
+        )?)?)
+    } else {
+        None
+    };
+    let reason = match request.outcome {
+        SubmitOutcomeKind::Failed | SubmitOutcomeKind::Blocked => Some(validate_reason(
+            request.reason.as_deref().ok_or_else(|| {
+                OlorError::usage("reason is required for failed or blocked submissions")
+                    .with_detail("field", json!("reason"))
+            })?,
+        )?),
+        SubmitOutcomeKind::Succeeded => validate_optional_reason(request.reason.as_deref())?,
+    };
+    match request.outcome {
+        SubmitOutcomeKind::Blocked => {
+            if request.blocker_class != Some(crate::models::BlockerClass::External) {
+                return Err(OlorError::usage(
+                    "blocked submissions require an external blocker class",
+                )
+                .with_detail("field", json!("blocker_class")));
+            }
+            let action = crate::models::validate_unblock_action(
+                request.unblock_action.as_deref().ok_or_else(|| {
+                    OlorError::usage("unblock action is required for blocked submissions")
+                        .with_detail("field", json!("unblock_action"))
+                })?,
+            )?;
+            if Some(action.as_str()) == reason.as_deref() {
+                return Err(OlorError::usage("unblock action must differ from reason")
+                    .with_detail("field", json!("unblock_action")));
+            }
+        }
+        SubmitOutcomeKind::Succeeded | SubmitOutcomeKind::Failed => {
+            if request.unblock_action.is_some() {
+                return Err(OlorError::usage(
+                    "--unblock-action is only valid for blocked submissions",
+                )
+                .with_detail("field", json!("unblock_action")));
+            }
+            if request.blocker_class.is_some() {
+                return Err(OlorError::usage(
+                    "--blocker-class is only valid for blocked submissions",
+                )
+                .with_detail("field", json!("blocker_class")));
+            }
+        }
+    }
+    if request.complete_task && !request.self_accept {
+        return Err(OlorError::usage("--complete-task requires --self-accept")
+            .with_detail("field", json!("complete_task")));
+    }
+    if request.self_accept && request.outcome != SubmitOutcomeKind::Succeeded {
+        return Err(
+            OlorError::usage("--self-accept requires --outcome succeeded")
+                .with_detail("field", json!("self_accept")),
+        );
+    }
+    let request_bytes = canonical_submit_bytes(&actor, request, reason.as_deref())?;
+    Ok(PreparedSubmitRequest {
+        actor,
+        key,
+        request_bytes,
+        reason,
+        waiver_reason,
+    })
+}
+
 impl Database {
     /// Submit the caller's fenced claim with an execution outcome.
     ///
@@ -251,92 +371,47 @@ impl Database {
         &mut self,
         request: &SubmitAttemptRequest,
     ) -> Result<SubmitAttemptOutcome, OlorError> {
-        // Revalidate the public DTO at the storage boundary.
-        let actor = ActorMetadata::parse(
-            request.actor.actor.clone(),
-            request.actor.session.clone(),
-            request.actor.harness.clone(),
-        )?;
-        let key = IdempotencyKey::parse(request.idempotency_key.as_str())
-            .map_err(|error| OlorError::usage(error.message().to_owned()))?;
+        self.submit_attempt_inner(request, None)
+    }
 
-        if request.no_evidence && request.outcome != SubmitOutcomeKind::Succeeded {
-            return Err(
-                OlorError::usage("--no-evidence is only valid with succeeded")
-                    .with_detail("field", json!("no_evidence")),
-            );
-        }
-        let waiver_reason = if request.no_evidence {
-            Some(validate_reason(request.reason.as_deref().ok_or_else(
-                || {
-                    OlorError::usage("--no-evidence requires --reason")
-                        .with_detail("field", json!("reason"))
-                },
-            )?)?)
-        } else {
-            None
-        };
-        // `failed`/`blocked` explain themselves; `succeeded` may speak.
-        let reason = match request.outcome {
-            SubmitOutcomeKind::Failed | SubmitOutcomeKind::Blocked => Some(validate_reason(
-                request.reason.as_deref().ok_or_else(|| {
-                    OlorError::usage("reason is required for failed or blocked submissions")
-                        .with_detail("field", json!("reason"))
-                })?,
-            )?),
-            SubmitOutcomeKind::Succeeded => validate_optional_reason(request.reason.as_deref())?,
-        };
-        let blocker_class = request.blocker_class;
-        let unblock_action = request.unblock_action.as_deref();
-        match request.outcome {
-            SubmitOutcomeKind::Blocked => {
-                if blocker_class != Some(crate::models::BlockerClass::External) {
-                    return Err(OlorError::usage(
-                        "blocked submissions require an external blocker class",
-                    )
-                    .with_detail("field", json!("blocker_class")));
-                }
-                let action =
-                    crate::models::validate_unblock_action(unblock_action.ok_or_else(|| {
-                        OlorError::usage("unblock action is required for blocked submissions")
-                            .with_detail("field", json!("unblock_action"))
-                    })?)?;
-                if Some(action.as_str()) == reason.as_deref() {
-                    return Err(OlorError::usage("unblock action must differ from reason")
-                        .with_detail("field", json!("unblock_action")));
-                }
-            }
-            SubmitOutcomeKind::Succeeded | SubmitOutcomeKind::Failed => {
-                if unblock_action.is_some() {
-                    return Err(OlorError::usage(
-                        "--unblock-action is only valid for blocked submissions",
-                    )
-                    .with_detail("field", json!("unblock_action")));
-                }
-                if blocker_class.is_some() {
-                    return Err(OlorError::usage(
-                        "--blocker-class is only valid for blocked submissions",
-                    )
-                    .with_detail("field", json!("blocker_class")));
-                }
-            }
-        }
-        // A task is completed by accepting the stage that finished it, so
-        // `--complete-task` without `--self-accept` has nothing to complete.
-        if request.complete_task && !request.self_accept {
-            return Err(OlorError::usage("--complete-task requires --self-accept")
-                .with_detail("field", json!("complete_task")));
-        }
-        // Only an accepted attempt can complete a task, and only `succeeded`
-        // carries a review state at all.
-        if request.self_accept && request.outcome != SubmitOutcomeKind::Succeeded {
-            return Err(
-                OlorError::usage("--self-accept requires --outcome succeeded")
-                    .with_detail("field", json!("self_accept")),
-            );
-        }
+    /// Submit with the stage-verification preflight already evaluated outside
+    /// the transaction. The closure only reads precomputed inputs.
+    pub fn submit_attempt_with_verification(
+        &mut self,
+        request: &SubmitAttemptRequest,
+        verification: PreparedPolicy,
+    ) -> Result<SubmitAttemptOutcome, OlorError> {
+        self.submit_attempt_inner(request, Some(&verification))
+    }
 
-        let request_bytes = canonical_submit_bytes(&actor, request, reason.as_deref())?;
+    /// Read-only replay check that performs no fingerprint, parser or artifact
+    /// work on a hit. The mutation repeats the check inside its transaction.
+    pub fn submit_attempt_replay(
+        &self,
+        request: &SubmitAttemptRequest,
+    ) -> Result<Option<SubmitAttemptOutcome>, OlorError> {
+        let prepared = prepare_submit_request(request)?;
+        replay_receipt(
+            &self.conn,
+            &self.db_path,
+            SUBMIT_ATTEMPT_OPERATION,
+            prepared.key.as_str(),
+            &prepared.request_bytes,
+        )
+    }
+
+    fn submit_attempt_inner(
+        &mut self,
+        request: &SubmitAttemptRequest,
+        verification: Option<&PreparedPolicy>,
+    ) -> Result<SubmitAttemptOutcome, OlorError> {
+        let PreparedSubmitRequest {
+            actor,
+            key,
+            request_bytes,
+            reason,
+            waiver_reason,
+        } = prepare_submit_request(request)?;
         let outcome = self.mutate_idempotent(
             SUBMIT_ATTEMPT_OPERATION,
             key.as_str(),
@@ -387,6 +462,16 @@ impl Database {
                     }
                 }
 
+                if let Some(verification) = verification
+                    && let Err(refusal) =
+                        crate::verify::policy::evaluate_prepared(verification, now)
+                {
+                    return Err(crate::verify::policy::refusal_error(
+                        verification,
+                        refusal.reason,
+                    ));
+                }
+
                 if let Some(reason) = waiver_reason.as_deref() {
                     conn.execute("INSERT INTO attempt_evidence_waivers(attempt_id,reason,waived_at_ms,waived_by_actor,waived_by_session,waived_by_harness) VALUES(?1,?2,?3,?4,?5,?6)", params![claim.attempt_id.to_blob().to_vec(), reason, now.unix_millis(), actor.actor, actor.session, actor.harness])
                         .map_err(|e| super::conn::sql_failure(db_path, "record evidence waiver", e))?;
@@ -411,7 +496,7 @@ impl Database {
                         if request.outcome == SubmitOutcomeKind::Blocked {
                             conn.execute(
                                 "INSERT INTO attempt_blockers (attempt_id, class, unblock_action, recorded_at_ms, recorded_by_actor, recorded_by_session, recorded_by_harness) VALUES (?1, 'external', ?2, ?3, ?4, ?5, ?6)",
-                                params![claim.attempt_id.to_blob().to_vec(), unblock_action, now.unix_millis(), actor.actor, actor.session, actor.harness],
+                                params![claim.attempt_id.to_blob().to_vec(), request.unblock_action.as_deref(), now.unix_millis(), actor.actor, actor.session, actor.harness],
                             ).map_err(|error| super::conn::sql_failure(db_path, "record attempt blocker", error))?;
                         }
                     }
@@ -530,6 +615,54 @@ impl Database {
         &mut self,
         request: &AcceptAttemptRequest,
     ) -> Result<ReviewAttemptOutcome, OlorError> {
+        self.accept_attempt_inner(request, Ok(None))
+    }
+
+    /// Accept with a precomputed stage-verification preflight. Any preflight
+    /// error (fingerprint/path/artifact) is withheld until the approver check
+    /// and attempt validation have passed inside the transaction.
+    pub fn accept_attempt_with_verification(
+        &mut self,
+        request: &AcceptAttemptRequest,
+        verification: Result<Option<PreparedPolicy>, OlorError>,
+    ) -> Result<ReviewAttemptOutcome, OlorError> {
+        self.accept_attempt_inner(request, verification)
+    }
+
+    /// Read-only receipt replay check for `stage accept` (no fingerprint work).
+    pub fn accept_attempt_replay(
+        &self,
+        request: &AcceptAttemptRequest,
+    ) -> Result<Option<ReviewAttemptOutcome>, OlorError> {
+        let actor = ActorMetadata::parse(
+            request.actor.actor.clone(),
+            request.actor.session.clone(),
+            request.actor.harness.clone(),
+        )?;
+        let key = IdempotencyKey::parse(request.idempotency_key.as_str())
+            .map_err(|error| OlorError::usage(error.message().to_owned()))?;
+        let reason = validate_optional_reason(request.reason.as_deref())?;
+        let request_bytes = canonical_review_bytes(
+            ACCEPT_ATTEMPT_OPERATION,
+            &actor,
+            request.stage_id,
+            request.attempt_id,
+            reason.as_deref(),
+        )?;
+        replay_receipt(
+            &self.conn,
+            &self.db_path,
+            ACCEPT_ATTEMPT_OPERATION,
+            key.as_str(),
+            &request_bytes,
+        )
+    }
+
+    fn accept_attempt_inner(
+        &mut self,
+        request: &AcceptAttemptRequest,
+        verification: Result<Option<PreparedPolicy>, OlorError>,
+    ) -> Result<ReviewAttemptOutcome, OlorError> {
         let actor = ActorMetadata::parse(
             request.actor.actor.clone(),
             request.actor.session.clone(),
@@ -551,6 +684,10 @@ impl Database {
             key.as_str(),
             &request_bytes,
             |conn, db_path, now| {
+                let (verification, preflight_error) = match verification {
+                    Ok(verification) => (verification, None),
+                    Err(error) => (None, Some(error)),
+                };
                 review_attempt(
                     conn,
                     db_path,
@@ -558,6 +695,8 @@ impl Database {
                     request.stage_id,
                     request.attempt_id,
                     ReviewDecision::Accept(reason.as_deref()),
+                    verification.as_ref(),
+                    preflight_error,
                     now,
                 )
             },
@@ -607,6 +746,8 @@ impl Database {
                     request.stage_id,
                     request.attempt_id,
                     ReviewDecision::Reject(&reason),
+                    None,
+                    None,
                     now,
                 )
             },
@@ -793,6 +934,7 @@ impl<'a> ReviewDecision<'a> {
 ///
 /// Rejections are additionally guaranteed a non-empty reason by the caller, and
 /// the v3 `CHECK` constraint refuses a rejected attempt without one.
+#[allow(clippy::too_many_arguments)]
 fn review_attempt(
     conn: &Connection,
     db_path: &Path,
@@ -800,6 +942,8 @@ fn review_attempt(
     stage_id: StageId,
     attempt_id: AttemptId,
     decision: ReviewDecision<'_>,
+    verification: Option<&PreparedPolicy>,
+    preflight_error: Option<OlorError>,
     now: Timestamp,
 ) -> Result<ReviewAttemptOutcome, OlorError> {
     let stage = stages::load_stage(conn, db_path, stage_id)?
@@ -827,6 +971,19 @@ fn review_attempt(
                 .with_detail("reason", json!("attempt_not_pending_review"))
                 .with_detail("attempt_id", json!(attempt.id.to_string())),
         );
+    }
+    // Only after approver authorization and attempt validation does an accept
+    // expose a preflight path/fingerprint/artifact failure.
+    if let Some(error) = preflight_error {
+        return Err(error);
+    }
+    if let Some(verification) = verification
+        && let Err(refusal) = crate::verify::policy::evaluate_prepared(verification, now)
+    {
+        return Err(crate::verify::policy::refusal_error(
+            verification,
+            refusal.reason,
+        ));
     }
 
     let reviewed = conn

@@ -183,6 +183,7 @@ fn task_request(
         description: description.map(str::to_owned),
         default_approver: None,
         simple: false,
+        policy_snapshot: None,
     }
 }
 

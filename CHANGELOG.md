@@ -2,6 +2,54 @@
 
 Release history for Olorin, with the storage schema version and the upgrade path for each release.
 
+## v0.4.0 (2026-12-08)
+
+Schema: v7, envelope v1
+
+### Verification contract
+
+- Adds the four v7 tables `task_policy_snapshots`, `verification_runs`,
+  `verification_waivers` and `verification_baselines` through one additive
+  migration. Existing v1–v6 state files migrate in place; `olor migrate` is the
+  explicit upgrade and every write verb migrates atomically. Reads never migrate.
+- Adds 14 verification leaves (65 total): `verify run`, `verify import`,
+  `verify assert`, `verify list`, `verify show`, `verify baseline set|show`,
+  `verify waiver add|revoke|list`, plus the slice-1 policy leaves. New typed-id
+  prefixes: `psnap_`, `vrun_`, `vwaiv_`, `vbase_`.
+- `verify run` is the only verb that launches a configured command. It is an
+  observer/stamper, **not** a sandbox: commands run with caller privileges. The
+  runner uses argv-only declarations (shell forms require `allow_shell=true`),
+  `env_clear()` plus `env_allowlist`, a canonicalized executable, a wall clock
+  capped at one hour, per-stream output caps, and process-tree cleanup (POSIX
+  process group; Windows Job Object). Completion means leader exit and both pipe
+  EOFs.
+- Runs are `running` → `finished` with a provisional receipt finalized in the
+  same transaction as the terminal facts. Same-key retries report the existing
+  run and never respawn; `running` rows whose recorded pid is provably absent
+  are reported as derived `orphaned` without read-side mutation.
+- Freshness is honest: equal pre/post fingerprints for `valid`, `stale` for a
+  changed tree, `stale_fence` for a changed/expired/transferred claim,
+  `ineligible` for caps or incomplete/unparseable reports. Imports are
+  point-in-time observations with no snapshot-isolation claim.
+- `stage submit`, `stage accept` and `gate` read persisted snapshots, runs,
+  baselines and waivers only; they never fingerprint or spawn. The Pi gate now
+  surfaces exit-6 `migration_required` / `schema_too_new` remediation once,
+  visibly, without consuming a continuation.
+
+### Limitations
+
+- The runner observes; it does not contain. A declared command has the caller's
+  privileges, filesystem and network access.
+- Baseline and waiver matching is only as strong as the verifier's declared
+  identity and the caller's Git context; `identity_insufficient` fails closed.
+- Schema v7 is forward-only: after migration an older binary reports
+  `schema_too_new` (exit 6) and must be upgraded.
+
+### Targets
+
+`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (static),
+`x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`.
+
 ## v0.3.0 (2026-11-30)
 
 Schema: v6, envelope v1

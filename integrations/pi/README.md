@@ -44,7 +44,12 @@ On every `agent_before_settle`:
    the verbs that make stopping legal;
 3. sets `continue: true` for up to **2** forced continuations per operator
    instruction; on the 3rd settle attempt it still runs `olor gate` and
-   appends the `custom_message` summary, returning `continue: false`.
+   appends the `custom_message` summary, returning `continue: false`;
+4. on exit **6** with `error.code: "migration_required"` or `"schema_too_new"`,
+   appends a **visible** `custom_message` (`display: true`) naming the one
+   remediation — ``run `olor migrate` `` for the first, upgrade the binary for
+   the second — and returns `continue: false` without consuming a continuation.
+   Those two schema codes are the only exit-6 payloads ever shown.
 
 At most **2** forced continuations per operator instruction. The counter resets
 on the next user input (`input` from `interactive` or `rpc`, never from an
@@ -56,10 +61,12 @@ why it cannot.
 ## It fails open
 
 The extension never breaks a session. All of these are silent: `olor` missing
-from `PATH`, a timeout or killed process, any exit code other than 10 (including
-0, 6 for a stale database, and 2 for usage), invalid JSON, a repository that is
-not registered, and any exception inside the handler. No message, no
-continuation, nothing on stderr.
+from `PATH`, a timeout or killed process, exit 0 or 10 without a usable gate
+payload, exit 2 for usage, exit 6 with a malformed envelope, a missing
+`error.code`, `storage`, or any other schema code, invalid JSON, a repository
+that is not registered, and any exception inside the handler. No message, no
+continuation, nothing on stderr. Only `migration_required` and `schema_too_new`
+on exit 6 are visible, and neither increments the continuation counter.
 
 Exit 0 from `olor gate` is the ordinary quiet path: every open stage is
 deferred with a deadline, externally blocked with an unblock action, or
@@ -78,8 +85,10 @@ make gate-check          # builds the binary, then runs the fixture
 It asserts all five CLI cases (exit 0 with no state and nothing created, exit 10
 on an eligible required stage, exit 0 once deferred with a deadline, exit 10 for
 `pi-adapter`'s own live claim, and exit 0 when held by another actor) plus
-direct verification of `decide()`, `summarize()`, `resolveGateActor()`, and the
-3rd-settle cap in `olorin-gate/index.ts`.
+direct verification of `decide()`, `classifyGateRun()`, `summarize()`,
+`resolveGateActor()`, both visible exit-6 envelopes, the silent exit-6 cases,
+the no-counter-increment assertion, and the 3rd-settle cap in
+`olorin-gate/index.ts`.
 
 ## Why the cap exists
 

@@ -818,6 +818,7 @@ impl Database {
                     }),
                     dependencies: Vec::new(),
                     key_to_stage_id: std::collections::BTreeMap::new(),
+                    policy_snapshot: None,
                     replayed: false,
                 })
             },

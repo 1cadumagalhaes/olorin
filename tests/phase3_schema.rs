@@ -37,7 +37,7 @@ use rusqlite::Connection;
 use serde_json::json;
 
 /// Every table this binary owns, in creation order.
-const OWNED_TABLES: [&str; 24] = [
+const OWNED_TABLES: [&str; 28] = [
     "repositories",
     "repository_remotes",
     "worktrees",
@@ -62,6 +62,10 @@ const OWNED_TABLES: [&str; 24] = [
     "attempt_blockers",
     "attempt_evidence_waivers",
     "evidence_artifacts",
+    "task_policy_snapshots",
+    "verification_runs",
+    "verification_waivers",
+    "verification_baselines",
 ];
 
 /// The five tables v3 adds.
@@ -644,11 +648,11 @@ fn reasons(error: &olorin::error::OlorError) -> &serde_json::Value {
 }
 
 // ---------------------------------------------------------------------------
-// Fresh database: 0 → 3 in one transaction
+// Fresh database: 0 → 7 in one transaction
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_fresh_database_initialises_directly_to_v6_with_all_twenty_four_tables() {
+fn a_fresh_database_initialises_directly_to_v7_with_all_twenty_eight_tables() {
     let scratch = Scratch::new("fresh");
     let db_path = scratch.db_path();
     assert_eq!(
@@ -662,7 +666,7 @@ fn a_fresh_database_initialises_directly_to_v6_with_all_twenty_four_tables() {
     }
 
     assert_eq!(user_version(&db_path), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 6, "v0.2 writes schema v6");
+    assert_eq!(SCHEMA_VERSION, 7, "v0.4 writes schema v7");
     assert_eq!(journal_mode(&db_path).to_lowercase(), "wal");
 
     let mut expected: Vec<String> = OWNED_TABLES.iter().map(|name| (*name).to_owned()).collect();

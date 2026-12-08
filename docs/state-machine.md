@@ -569,3 +569,65 @@ schema migration is an explicit infrastructure write (additive DDL +
 `PRAGMA user_version`), not a domain ledger mutation, and must work even when no
 database or `idempotency_keys` table exists yet (or when no database exists at
 all, reporting `storage_not_initialized` without creating one).
+
+---
+
+## 10. Verification lifecycles (schema v7)
+
+Verification does not change task, stage, claim or attempt transitions: a run is
+evidence that `stage submit`, `stage accept` and `gate` consult, never a state
+the execution graph enters.
+
+### 10.1 Policy snapshots
+
+* `task create --template` captures immutable revision 1. `task policy refresh`
+  appends revision `N+1` with `previous_config_digest`; it never rewrites old
+  rows and is refused while any stage of the task has an open claim
+  (`task_has_open_claims`). Graph edits advance the task version; definition
+  edits advance the stage version. A run binds `policy_snapshot_revision`, so it
+  is evaluated under the policy that existed when it started.
+
+### 10.2 Runs
+
+* `running` → `finished` is the only lifecycle transition. A `running` row has
+  complete=0, no outcome/eligibility, a pre-fingerprint and a provisional
+  receipt; the runner pid/token are stamped immediately after spawn.
+* A finished run is `valid`, `stale`, `stale_fence` or `ineligible`. `valid`
+  requires complete=1, scope_complete=1, outcome in (`passed`, `failed`), a
+  non-null scope digest and **equal** pre/post fingerprints. A complete fresh
+  failing run is `failed` + `valid`; policy decides whether it blocks.
+  A changed tree is `stale`; a changed, expired or transferred claim fence is
+  `stale_fence`; a cap, unparseable report, missing artifact or incomplete scope
+  is `ineligible`.
+* Imports are `point_in_time_import` and equalise pre/post at import time; they
+  claim no snapshot isolation. `pre_post_hash` is the only local-run mode.
+* `orphaned` is a derived read-side view for `running` rows whose recorded pid
+  is provably absent (`ESRCH`). Unknown liveness fails closed. No read mutates,
+  reaps or cleans the row.
+* A same-key retry reports the current row (`replayed=true`) and never spawns or
+  inserts a second run. After `stale`/`stale_fence`/`orphaned`, a new
+  observation requires a new idempotency key.
+
+### 10.3 Waivers and baselines
+
+* Baselines are append-only dense revisions `1..=N` per
+  `(repository, verifier, definition_sha256, input_scope_digest)`. A new
+  revision requires a finished, complete, `valid`, `passed` run with verified
+  artifacts. Snapshots pin the latest revision at capture time; a legacy
+  unpinned snapshot falls back to the latest revision at preflight.
+* Waivers are grants, not state transitions: `active` → `revoked`, with
+  `permanent` or a future `expires_at_ms`; the grant row is preserved. A waiver
+  matches exactly repository + task + verifier + config rule digest + scope
+  (plus optional stage/diagnostic) and can only narrow a refusal, never turn a
+  missing or invalid run into evidence.
+
+### 10.4 Gate and Pi
+
+* `gate` reads persisted snapshots, latest runs and active waivers only. It does
+  no hashing, TOML load, artifact read, spawn or migration, and zero-policy gate
+  JSON is byte-identical to the pre-v0.4 output.
+* The Pi attachment treats exit 10 as runnable work and keeps the two-continuation
+  cap. Exit 6 is visible **only** for `migration_required` (run `olor migrate`)
+  and `schema_too_new` (upgrade the binary); those messages do not consume a
+  continuation counter, and every other exit-6 payload, timeout or missing
+  binary stays silent fail-open.

@@ -1,0 +1,340 @@
+{
+  "generated_at": "2026-12-07T22:30:38Z",
+  "window": {
+    "start_ms": 1796160111000,
+    "end": "2026-12-07T22:17:41Z"
+  },
+  "sources": [
+    "~/olorin-review-data/desktop/telemetry-events.jsonl",
+    "~/olorin-review-data/desktop/olorin.sqlite3 (schema v6, mode=ro)",
+    "~/olorin-review-data/fleet/telemetry-events.jsonl",
+    "~/olorin-review-data/fleet/olorin.sqlite3 (schema v5, mode=ro)",
+    "~/.pi/agent/sessions/**/session.jsonl (date-bounded, 2026-12-01T21:21:51Z+)",
+    "git show v0.2.0:src/cli/mod.rs, git show v0.3.0:src/cli/mod.rs",
+    "src/error.rs, src/execution.rs, src/cli/mod.rs, integrations/skills/olorin/SKILL.md"
+  ],
+  "metrics": {
+    "env.desktop.olor_version_in_window": "0.3.0",
+    "env.fleet.olor_version_in_window": "0.2.0",
+    "env.desktop.events.all_time": 4643,
+    "env.desktop.events.window": 1953,
+    "env.fleet.events.all_time": 3874,
+    "env.fleet.events.window": 2353,
+    "errors.desktop.all_time.total": 478,
+    "errors.desktop.all_time.usage": 231,
+    "errors.desktop.all_time.storage": 201,
+    "errors.desktop.all_time.invalid_transition": 29,
+    "errors.desktop.all_time.conflict": 10,
+    "errors.desktop.all_time.migration_required": 4,
+    "errors.desktop.all_time.schema_too_new": 2,
+    "errors.desktop.all_time.not_found": 1,
+    "errors.desktop.window.total": 125,
+    "errors.desktop.window.usage": 100,
+    "errors.desktop.window.usage_parse_error": 82,
+    "errors.desktop.window.usage_runtime": 18,
+    "errors.desktop.window.invalid_transition": 19,
+    "errors.desktop.window.conflict": 5,
+    "errors.desktop.window.not_found": 1,
+    "errors.desktop.window.storage": 0,
+    "errors.desktop.window.migration_required": 0,
+    "errors.desktop.window.schema_too_new": 0,
+    "errors.desktop.window.rate_pct": 6.4,
+    "errors.fleet.all_time.total": 224,
+    "errors.fleet.all_time.usage": 163,
+    "errors.fleet.all_time.invalid_transition": 38,
+    "errors.fleet.all_time.conflict": 15,
+    "errors.fleet.all_time.not_found": 7,
+    "errors.fleet.all_time.storage": 1,
+    "errors.fleet.window.total": 169,
+    "errors.fleet.window.usage": 115,
+    "errors.fleet.window.usage_parse_error": 96,
+    "errors.fleet.window.usage_runtime": 19,
+    "errors.fleet.window.invalid_transition": 35,
+    "errors.fleet.window.conflict": 14,
+    "errors.fleet.window.not_found": 5,
+    "errors.fleet.window.storage": 0,
+    "errors.fleet.window.rate_pct": 7.2,
+    "errors.both.window.parse_errors": 178,
+    "noise.worktree_inspect.calls": 372,
+    "noise.worktree_inspect.storage_failures": 186,
+    "noise.worktree_inspect.fail_then_ok_under_2s": 185,
+    "noise.worktree_inspect.median_gap_ms": 22,
+    "noise.worktree_inspect.failures_in_window": 0,
+    "noise.fixture_actor_events": 612,
+    "noise.fixture_actor_events_in_window": 0,
+    "cost.desktop.runtime_errors_window": 43,
+    "cost.desktop.recovered_within_15min": 35,
+    "cost.desktop.median_seconds_to_success": 10.3,
+    "cost.desktop.p90_seconds_to_success": 98.7,
+    "cost.fleet.runtime_errors_window": 73,
+    "cost.fleet.recovered_within_15min": 63,
+    "cost.fleet.median_seconds_to_success": 14.6,
+    "cost.fleet.p90_seconds_to_success": 44.0,
+    "state.desktop.required_stages_zero_attempts": 13,
+    "state.desktop.required_stages_zero_attempts_older_than_1d": 0,
+    "state.desktop.pending_reviews": 0,
+    "state.desktop.pending_reviews_older_than_1h": 0,
+    "state.desktop.lapsed_open_claims": 1,
+    "state.desktop.findings_open": 5,
+    "state.desktop.findings_open_older_than_3d": 3,
+    "state.desktop.completed_tasks": 24,
+    "state.desktop.completed_tasks_missing_required_attempt": 0,
+    "state.desktop.accepted_attempts": 86,
+    "state.desktop.accepted_attempts_without_evidence": 2,
+    "state.desktop.accepted_attempts_without_evidence_waived": 2,
+    "state.desktop.attempts_interrupted_claim_recovered_window": 2,
+    "state.desktop.attempts_interrupted_claim_released_window": 8,
+    "state.fleet.required_stages_zero_attempts_all_time": 55,
+    "state.fleet.required_stages_zero_attempts_older_than_3d": 52,
+    "state.fleet.required_stages_zero_attempts_in_completed_tasks": 3,
+    "state.fleet.pending_reviews": 8,
+    "state.fleet.pending_reviews_older_than_1h": 8,
+    "state.fleet.pending_review_oldest_age_s": 612426,
+    "state.fleet.lapsed_open_claims": 6,
+    "state.fleet.findings_open": 44,
+    "state.fleet.findings_open_older_than_3d": 41,
+    "state.fleet.completed_tasks": 60,
+    "state.fleet.completed_tasks_missing_required_attempt": 2,
+    "state.fleet.accepted_attempts": 183,
+    "state.fleet.accepted_attempts_without_evidence": 67,
+    "state.fleet.accepted_attempts_without_evidence_window": 45,
+    "state.fleet.attempts_interrupted_claim_recovered_window": 8,
+    "state.fleet.attempts_interrupted_claim_released_window": 13,
+    "state.both.orphan_active_attempts": 7,
+    "state.both.submits_after_lease_expiry": 0,
+    "state.desktop.stage_assignments": 14,
+    "state.desktop.stage_assignments_to_actors_never_observed": 7,
+    "state.fleet.stage_assignments": 28,
+    "state.fleet.stage_assignments_to_actors_never_observed": 0,
+    "version_skew.v0_2_0.clap_env_fallback_args": 0,
+    "version_skew.v0_3_0.clap_env_fallback_args": 106,
+    "product.next_action_construction_sites": 3,
+    "product.global_clap_flags": 1,
+    "product.command_identifiers": 51,
+    "product.clap_flag_args": 320,
+    "transcripts.olor_shell_invocations_in_window": 17,
+    "transcripts.coverage_pct_of_window_events": 0.39,
+    "episode.ep5.invocations": 61,
+    "episode.ep5.errors": 28,
+    "episode.ep5.span_seconds": 29.4,
+    "episode.ep3.recovery_loops": 6,
+    "episode.ep3.loops_where_stage_release_worked": 6
+  },
+  "samples": [
+    {
+      "id": "desktop:parse:stage",
+      "note": "30 in-window, sample ts_ms 1796236758712 (2026-12-02T18:39:18Z)"
+    },
+    {
+      "id": "desktop:parse:stage-show",
+      "note": "21 in-window, sample ts_ms 1796227524638 (2026-12-02T16:05:24Z)"
+    },
+    {
+      "id": "desktop:parse:evidence-list",
+      "note": "14 in-window, sample ts_ms 1796259641273 (2026-12-03T01:00:41Z)"
+    },
+    {
+      "id": "desktop:unknown-verb",
+      "note": "5 in-window (argv_hint null), sample ts_ms 1796227524641; 1 confirmed `olor attempt show`"
+    },
+    {
+      "id": "desktop:stage.claim/actor_not_assignee",
+      "note": "5 in-window, sample ts_ms 1796259624219 (2026-12-03T01:00:24Z)"
+    },
+    {
+      "id": "desktop:stage.defer/actor_not_owner_or_editor",
+      "note": "3 in-window, sample ts_ms 1796664215149 (2026-12-07T17:23:35Z)"
+    },
+    {
+      "id": "desktop:worktree.inspect/storage",
+      "note": "186 all-time, 0 in-window, sample ts_ms 1795366924040; paired-harness noise"
+    },
+    {
+      "id": "fleet:parse:stage-show",
+      "note": "17 in-window, sample ts_ms 1796162616752 (2026-12-01T22:03:36Z)"
+    },
+    {
+      "id": "fleet:parse:stage-claim",
+      "note": "13 in-window, sample ts_ms 1796186031555 (2026-12-02T04:33:51Z)"
+    },
+    {
+      "id": "fleet:stage.submit/claim_stale",
+      "note": "9 in-window, sample ts_ms 1796181368766 (2026-12-02T03:16:08Z)"
+    },
+    {
+      "id": "fleet:stage.recover/actor_not_owner_or_editor",
+      "note": "6 in-window, sample ts_ms 1796424760826 (2026-12-04T22:52:40Z)"
+    },
+    {
+      "id": "episode:ep1",
+      "note": "desktop 2026-12-07T17:23:09Z ts_ms 1796664189966: `olor attempt show` -> unrecognized subcommand, tip suggests 'gate'"
+    },
+    {
+      "id": "episode:ep2",
+      "note": "desktop 2026-12-07T17:23:35Z ts_ms 1796664215149: reviewer `stage defer` refused, falls back to sleep-polling loops"
+    },
+    {
+      "id": "episode:ep3",
+      "note": "fleet 2026-12-04T22:52:25Z ts_ms 1796424745152: claim(stale) -> renew -> recover(refused) -> release(ok) -> claim -> submit; 6/6 identical"
+    },
+    {
+      "id": "episode:ep4",
+      "note": "desktop 2026-12-07T19:09:24Z ts_ms 1796670564587: actor_not_assignee x2 -> stage.assign -> claim -> submit in 21 s"
+    },
+    {
+      "id": "episode:ep5",
+      "note": "fleet 2026-12-02T04:33:51Z ts_ms 1796186031555: identical 5-command template fanned out 3x, 12 parse + 7 domain errors in 90 s"
+    }
+  ],
+  "hypotheses": [
+    {
+      "id": "H1",
+      "claim": "storage/worktree.inspect burst is test noise",
+      "verdict": "supported",
+      "window_impact": "0 errors"
+    },
+    {
+      "id": "H2",
+      "claim": "missing actor/session drives usage errors",
+      "verdict": "supported_for_0.2.0_unmeasurable_for_0.3.0",
+      "evidence": "0 env fallbacks in v0.2.0 vs 106 in v0.3.0; parse errors record actor=null"
+    },
+    {
+      "id": "H3",
+      "claim": "wrong flag order/form",
+      "verdict": "partially_confirmed_unquantified",
+      "evidence": "1 transcript case; 37/82 desktop parse errors on 3 read verbs; argv_hint drops the offending token"
+    },
+    {
+      "id": "H4",
+      "claim": "stale file version / wrong id form",
+      "verdict": "refuted_in_window",
+      "evidence": "migration_required 4 + schema_too_new 2 all pre-window 0.2.0; 1 not_found in window"
+    },
+    {
+      "id": "H5",
+      "claim": "missing migration",
+      "verdict": "refuted_in_window",
+      "evidence": "0 migration_required in window"
+    },
+    {
+      "id": "H6",
+      "claim": "duplicate idempotency key",
+      "verdict": "marginal",
+      "evidence": "2 fleet conflicts with reason null (0.9% of fleet errors); all 1980 receipts have unique keys"
+    },
+    {
+      "id": "H7",
+      "claim": "evidence after closure",
+      "verdict": "refuted_in_window",
+      "evidence": "3 events, all 2026-11-25/11-29"
+    },
+    {
+      "id": "H8",
+      "claim": "stage.recover misuse",
+      "verdict": "split",
+      "evidence": "6 usage errors are one 12 s pre-window burst at 2026-11-28T03:44:51Z; in-window 6 refusals resolved by stage release 6/6"
+    },
+    {
+      "id": "H9",
+      "claim": "required stages never attempted",
+      "verdict": "supported_age_split",
+      "evidence": "desktop 13 all <3.4 h old; fleet 52 all >3 d plus 3 in completed tasks"
+    }
+  ],
+  "fixes": [
+    {
+      "class": "error_hint",
+      "id": "A1",
+      "errors": 28,
+      "change": "populate next_actions on claim_stale/stage_claim_stale (stage release), actor_not_owner_or_editor (name the owner), actor_not_assignee (stage assign self)",
+      "failing_test": "tests/phase3_cli.rs: stale submit -> next_actions[0].code == stage-release"
+    },
+    {
+      "class": "error_hint",
+      "id": "A2",
+      "errors": 22,
+      "change": "replace clap edit-distance tip with a semantic table (attempt -> `stage show`), record unknown_token_class in details",
+      "failing_test": "tests/telemetry_cli.rs: `olor attempt show att_x` mentions stage show, not gate"
+    },
+    {
+      "class": "cli_flag",
+      "id": "B1",
+      "errors": 178,
+      "change": "derive --idempotency-key when omitted (sha256 of operation/entity/actor/generation/request)",
+      "failing_test": "tests/phase3_cli.rs: stage claim without --idempotency-key exits 0 and replays"
+    },
+    {
+      "class": "cli_flag",
+      "id": "B2",
+      "errors": 14,
+      "change": "evidence list --stage/--task, matching finding list",
+      "failing_test": "evidence list --stage <id> exits 0 and equals --attempt rows"
+    },
+    {
+      "class": "cli_flag",
+      "id": "B3",
+      "errors": 5,
+      "change": "stage claim --take (assign+claim atomically, owner/editor only)",
+      "failing_test": "owner `stage claim --take` succeeds; non-owner gets actor_not_owner_or_editor"
+    },
+    {
+      "class": "skill",
+      "id": "C1",
+      "errors": 15,
+      "change": "SKILL.md error table: claim_stale -> stage release first, recover only if not the holder",
+      "failing_test": "grep assertion on SKILL.md error-recovery rows"
+    },
+    {
+      "class": "skill",
+      "id": "C2",
+      "errors": 5,
+      "change": "ban role names in assignee; canonical example uses $OLOR_ACTOR",
+      "failing_test": "grep 'assignee.*OLOR_ACTOR' integrations/skills/olorin/SKILL.md"
+    },
+    {
+      "class": "skill",
+      "id": "C3",
+      "errors": 1,
+      "change": "reviewer playbook: stage show embeds attempts; no attempt show; never stage defer",
+      "failing_test": "grep 'there is no .attempt show' SKILL.md"
+    },
+    {
+      "class": "state_machine",
+      "id": "D1",
+      "errors": 6,
+      "change": "let the holder recover its own stale claim",
+      "failing_test": "tests/phase3_claims.rs: holder recover after expiry exits 0"
+    },
+    {
+      "class": "state_machine",
+      "id": "D2",
+      "errors": 3,
+      "change": "let the effective approver defer an un-attempted stage",
+      "failing_test": "approver defer exits 0 (today 5)"
+    },
+    {
+      "class": "state_machine",
+      "id": "D3",
+      "errors": 15,
+      "change": "status reports pending_reviews and stale_claims",
+      "failing_test": "tests/foundation_cli.rs: status JSON carries both keys"
+    },
+    {
+      "class": "state_machine",
+      "id": "D4",
+      "errors": 67,
+      "change": "task/stage show reports evidence_coverage {accepted, with_evidence, waived}",
+      "failing_test": "fixture yields {2,1,1}"
+    }
+  ],
+  "unknowns": [
+    "split of the 178 in-window parse errors by cause: telemetry drops the offending flag, the actor and the session on parse_error",
+    "payloads of the 116 in-window runtime usage errors: error_reason is null for usage",
+    "replay volume for reused idempotency keys: only conflicting keys leave a trace",
+    "whether the 186 worktree.inspect failures came from the crate's tests or an external harness: inferred from 22 ms pairing, not from a marker",
+    "fleet transcripts: not present on this host (antigravity harness); fleet episodes rest on telemetry + ledger only",
+    "causal split between lease expiry and interrupted work for the 9 stage.submit claim_stale errors: the refused submits never reach the ledger"
+  ],
+  "queries_file": "docs/research/usage-review/queries/05-friction.sh"
+}

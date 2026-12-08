@@ -2,14 +2,14 @@
 
 > `olor` records durable execution state for coding agents: work items, task and stage DAGs, claims, attempts, reviews and findings. It validates every transition and reports state as one JSON document on stdout.
 
-Version 0.3.0 | storage schema v6 | JSON envelope `schema_version` 1 | Rust 1.100+ | AGPL-3.0-or-later. This file is an index for machine readers: it decides whether Olorin fits the job, and points at the authoritative details. If you are an agent in a tracked repository, the first command is always the read-only `olor status --path .`.
+Version 0.4.0 (development) | storage schema v7 | JSON envelope `schema_version` 1 | Rust 1.100+ | AGPL-3.0-or-later. This file is an index for machine readers: it decides whether Olorin fits the job, and points at the authoritative details. If you are an agent in a tracked repository, the first command is always the read-only `olor status --path .`.
 
 ## What Olorin is and is not
 
 - **It records facts.** Work items, tasks, stage DAGs with explicit dependency edges, claims with leases and fencing generations, attempts with outcomes, reviews, findings, evidence and external references, all in one local SQLite file.
 - **It validates transitions.** Every write is checked against entity versions, roles, the graph and the current state in one transaction. A refused transition is an `invalid_transition`/`conflict` error with a `details.reason`; it is never a silent no-op and never leaves a partial write.
 - **It reports state.** One JSON document per invocation on stdout, plus an exit code carrying the error class. `stderr` is always empty.
-- **It never runs agents.** No subprocess execution, no model calls. It does not choose the next step, decompose work, schedule, dispatch, retry or orchestrate anything: the caller reads state, picks one allowed transition, and writes it.
+- **It never runs agents or models.** Only the explicit `olor verify run` launches configured commands; it is an observer/stamper, not a sandbox, and those commands run with caller privileges. No other verb spawns a process. Olorin does not choose the next step, decompose work, schedule, dispatch, retry or orchestrate anything: the caller reads state, picks one allowed transition, and writes it.
 - **It is not a service.** No server, no daemon, no background process, no network. Two processes sharing one state file are serialized by SQLite transactions.
 - **It is not access control.** Owner, editor and approver names are responsibilities the caller asserts; there is no authentication, no owner transfer, and being the approver grants no edit right.
 
@@ -20,7 +20,7 @@ Version 0.3.0 | storage schema v6 | JSON envelope `schema_version` 1 | Rust 1.10
 - Published targets: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static), `x86_64-apple-darwin` and `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, plus `SHA256SUMS.txt`. Archives are `olor-<tag>-<target>.tar.gz` on Linux/macOS and `.zip` on Windows; download them directly from GitHub Releases when a script is not wanted, then run `olor migrate`.
 - `git` on `PATH` is required at runtime for every install method; SQLite is vendored through `rusqlite`, so there is no system SQLite dependency. Rust stable 1.100+ (edition 2024) is needed only to build from source.
 - Building from source: `cargo install --git https://github.com/1cadumagalhaes/olorin.git --locked` installs `olor` without a manual clone (`cargo install --path . --locked` installs from a local checkout), then run `olor migrate`.
-- After the install script, or after `cargo install` plus `olor migrate`, an existing state file is upgraded to schema v6 in place (`make install` from a checkout runs both steps). On a machine with no database, `olor migrate` exits 0 without creating one.
+- After the install script, or after `cargo install` plus `olor migrate`, an existing state file is upgraded to schema v7 in place (`make install` from a checkout runs both steps). On a machine with no database, `olor migrate` exits 0 without creating one.
 - Reads never migrate. A read against an older file fails with `migration_required` (exit 6); `olor migrate` or any write verb migrates atomically. A file written by a newer schema fails with `schema_too_new` (exit 6).
 - `make check` runs formatting, clippy with `-D warnings`, the test suite, `make llms-check`, `make install-check`, and `make gate-check`.
 
@@ -28,25 +28,29 @@ Version 0.3.0 | storage schema v6 | JSON envelope `schema_version` 1 | Rust 1.10
 
 - **Work item -> Task -> Stage (DAG) -> Attempt.** A work item is an objective over zero or more registered repositories. A task belongs to exactly one work item and owns a graph of stages. One execution of a stage is an attempt.
 - **Claim with lease and fencing.** `stage claim` takes a stage's exclusive claim with a lease and a `(claim_id, generation)` fence. Renew, release, recover, transfer and submit are fenced by that pair: a superseded generation fails with `claim_fenced` (exit 4). An expired lease is reported `stale` and is never auto-released.
+- **Verification is opt-in and persisted.** A local verification run records a pre-run and post-run working-tree fingerprint (`pre_post_hash`); equal fingerprints plus a complete report make the observation `valid`, a changed tree makes it `stale`, and a transferred or expired claim makes it `stale_fence`. Imports are `point_in_time_import` and claim no snapshot isolation. Baseline revisions are append-only; waivers are explicit grants. `verify run` executes a declared verifier with an argv-only command, `env_clear()` plus the declared `env_allowlist`, a canonicalized executable and a bounded wall clock/output cap; a `running` row whose recorded pid is provably absent is reported as derived `orphaned` (never mutated or cleaned up). The gate only reads persisted runs: it never fingerprints, parses TOML, reads artifacts or spawns.
 - **Submit, then accept or reject.** `stage submit` records the attempt outcome under the fence (`succeeded`, `failed`, `blocked`); blocked submissions require `--blocker-class external` and a distinct `--unblock-action`. A `succeeded` attempt awaits review until the approver runs `stage accept` or `stage reject`.
 - **Deferral is explicit.** `task defer` / `stage defer` record a reason and a deadline (`--snooze-ms` or `--until`); `stage defer` requires one. `stage claim --resume-deferred` lifts an active *stage* deferral only; an active *task* deferral still refuses the claim with `task_deferred` (exit 5).
 - **Closure is explicit.** Stages never close a task. `task complete`, `task fail` and `task cancel` are separate owner-only verbs, refused while required stages are outstanding.
 - **The pre-stop gate is a decision, not a report.** `olor gate --path .` exits **10** while any open stage is `eligible`, `submitted` or `stale`, and exits 0 only when every open stage is `deferred` with a deadline, `externally_blocked` with an unblock action, or already `accepted`. With `--actor`, a live claim held by that actor also refuses, while a peer's is reported and does not. It never writes, never creates state, and answers 0 for an unregistered repository.
 - **Only eligible stages are claimable.** `task show` and `status` publish `eligible_stage_ids`; anything else is `dependencies_unmet` or already claimed.
 - [docs/state-machine.md](docs/state-machine.md): derived stage states and their precedence, version boundaries, lease and fencing semantics, roles, and the full `details.reason` table.
-- [docs/phase-6-contract.md](docs/phase-6-contract.md): additive schema-v6 DDL for wired blocker, evidence-waiver, and artifact metadata tables. Read it before writing a transition you are not sure about.
+- [docs/phase-6-contract.md](docs/phase-6-contract.md): additive schema-v6 DDL for wired blocker, evidence-waiver, and artifact metadata tables.
+- [docs/phase-7-contract.md](docs/phase-7-contract.md): schema-v7 migration, strict repository configuration, immutable task policy snapshots, verification import/baseline/waiver hooks, and the explicit `verify run` runner (trust model, lifecycle, process-tree cleanup). Read it before configuring a task policy or wiring verification evidence.
 
 ## Command surface
 
 Grouped by family; run `olor <family> --help` for flags, and [docs/cli-examples.md](docs/cli-examples.md) for copy-pasteable workflows. Every write verb requires `--idempotency-key` plus `--actor`, `--session`, and `--harness` (from flags or `OLOR_ACTOR`, `OLOR_SESSION`, `OLOR_HARNESS`; missing or blank values fail with `usage` / exit 2 before opening storage).
 
 - **inspect (read-only)**: `olor status`, `olor gate`, `olor repo list`, `olor repo show`, `olor repo inspect`, `olor worktree inspect`, `olor work list`, `olor work show`, `olor task list`, `olor task show`, `olor stage show`, `olor finding list`, `olor finding show`, `olor evidence list`, `olor ref list`. Start here: Git context, registry resolution and storage state.
-- **author the graph**: `olor repo register`, `olor work create`, `olor task create`, `olor task editors set`, `olor task approver set`, `olor stage add`, `olor stage graph apply`, `olor stage edit`, `olor stage approver set`, `olor stage depends add`, `olor stage depends remove`, `olor stage remove`, `olor stage assign`, `olor stage supersede`, `olor worktree bind`, `olor worktree unbind`. Graph edits advance the task version; definition edits advance the stage version.
+- **author the graph**: `olor repo register`, `olor work create`, `olor task create`, `olor task editors set`, `olor task approver set`, `olor stage add`, `olor stage graph apply`, `olor stage edit`, `olor stage approver set`, `olor stage depends add`, `olor stage depends remove`, `olor stage remove`, `olor stage assign`, `olor stage supersede`, `olor worktree bind`, `olor worktree unbind`. `task create --template <NAME>` selects a declared workflow and captures its graph and policy as immutable revision 1; graph edits advance the task version and definition edits advance the stage version.
 - **defer**: `olor task defer`, `olor task resume`, `olor stage defer`, `olor stage resume`.
 - **claim and submit**: `olor stage claim`, `olor stage renew`, `olor stage release`, `olor stage recover`, `olor stage transfer`, `olor stage submit`.
 - **review**: `olor stage accept`, `olor stage reject`. Approver only, against a `succeeded` attempt awaiting review.
 - **close**: `olor task complete`, `olor task fail`, `olor task cancel`. Owner only; `fail` and `cancel` require `--reason`.
 - **findings, evidence and refs**: `olor finding add`, `olor finding update`, `olor evidence add`, `olor ref add`. Never inferred; findings and refs never block, while `stage submit --outcome succeeded` requires evidence on the attempt (or an explicit `--no-evidence --reason` waiver).
+- **verification**: `olor verify run`, `olor verify import`, `olor verify assert`, `olor verify list`, `olor verify show`, `olor verify baseline set`, `olor verify baseline show`, `olor verify waiver add`, `olor verify waiver revoke`, `olor verify waiver list`.
+- **configuration**: `olor config validate`, `olor config effective`, `olor init` (`--plan` or confirmed `--apply`), `olor task policy refresh`. These commands load strict `.olorin/config.toml` without opening SQLite; `init --apply` writes only that file, and refresh adds an immutable policy revision while refusing an open task claim.
 - **schema**: `olor migrate`.
 
 ## Machine contract
@@ -55,8 +59,8 @@ Grouped by family; run `olor <family> --help` for flags, and [docs/cli-examples.
 - Failure: `{"schema_version":1,"ok":false,"command":"<id>","error":{"code":...,"message":...,"details":{...},"next_actions":[...]}}`. `next_actions` is a list of `{code,hint}` objects: read it before retrying, and use `details.reason` for the machine-readable cause.
 - Exit codes: `0` success, `2` usage, `3` not found, `4` conflict or ambiguous, `5` invalid transition, `6` storage, migration, schema or persisted-data failure, `7` not implemented, `8` internal, `10` runnable work remains (`olor gate` only: a decision inside a successful envelope, not an error). Retry `4` only after re-reading state; never retry `claim_fenced` blindly.
 - Idempotency: retrying the same `--idempotency-key` with the same request replays the stored result byte for byte; different request bytes under the same key is `conflict` (exit 4).
-- Ids are positional and typed (`work_`, `task_`, `stage_`, `claim_`, `att_`, `find_`, `ev_`, `ref_` prefixes over UUIDv7); everything else is a flag.
-- [integrations/skills/olorin/references/commands.md](integrations/skills/olorin/references/commands.md): exact flag parity, payload fields and exit codes for all 51 leaf subcommands.
+- Ids are positional and typed (`work_`, `task_`, `stage_`, `claim_`, `att_`, `find_`, `ev_`, `ref_`, `psnap_`, `vrun_`, `vwaiv_`, `vbase_` prefixes over UUIDv7); everything else is a flag.
+- [integrations/skills/olorin/references/commands.md](integrations/skills/olorin/references/commands.md): exact flag parity, payload fields and exit codes for all shipped leaf subcommands (65).
 - [docs/state-machine.md](docs/state-machine.md): the state machine itself, error codes -> exit codes, and the `details.reason` reference.
 
 ## Read scope and pagination
@@ -73,7 +77,7 @@ Grouped by family; run `olor <family> --help` for flags, and [docs/cli-examples.
 - [integrations/skills/olorin/SKILL.md](integrations/skills/olorin/SKILL.md): role playbooks: coordinator and worker loops, DAG shapes, evidence-backed review, deferral and blocker discipline.
 - [integrations/skills/olorin/references/commands.md](integrations/skills/olorin/references/commands.md): the per-verb reference the skill points into.
 - [integrations/README.md](integrations/README.md): how to install the snippet, skill and harness attachments, first run in a repository, and local telemetry inspection.
-- [integrations/pi/README.md](integrations/pi/README.md): the Pi 1.7 extension that runs `olor gate` on `agent_before_settle`, its two-continuation cap, and its fail-open rules.
+- [integrations/pi/README.md](integrations/pi/README.md): the Pi 1.7 extension that runs `olor gate` on `agent_before_settle`, its two-continuation cap, its fail-open rules, and the exit-6 `migration_required` / `schema_too_new` messages (visible, never a continuation).
 
 ## Optional
 
@@ -84,4 +88,4 @@ Grouped by family; run `olor <family> --help` for flags, and [docs/cli-examples.
 - [docs/research/reference-review.md](docs/research/reference-review.md), [docs/research/architecture-discussion.md](docs/research/architecture-discussion.md), [docs/research/reference-assessment.md](docs/research/reference-assessment.md): research and prior-art review behind the design.
 - [.agents/plans/2026-11-23T04-42-00Z-olorin-v0.2-backlog.md](.agents/plans/2026-11-23T04-42-00Z-olorin-v0.2-backlog.md): the v0.2 backlog and plan history.
 - [LICENSE](LICENSE): GNU Affero General Public License v3.0 or later. `Cargo.toml` keeps `publish = false`; install a prebuilt binary with `curl -fsSL https://cadumagalhaes.dev/olorin/install.sh | sh` (Windows: `irm https://cadumagalhaes.dev/olorin/install.ps1 | iex`), or use `cargo install --git` / build from a checkout.
-- [CHANGELOG.md](CHANGELOG.md): release history, schema versions and upgrade notes.
+- [CHANGELOG.md](CHANGELOG.md): release history, schema versions and upgrade notes; v0.4.0 documents schema v7, the additive migration, `olor migrate`, limitations and release targets.

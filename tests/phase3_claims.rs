@@ -454,6 +454,7 @@ fn create_task(db: &mut Database, idempotency_key: &str, work_item: WorkItemId) 
         description: Some("Task description".to_owned()),
         default_approver: None,
         simple: false,
+        policy_snapshot: None,
     })
     .expect("task is created")
     .task
@@ -2629,6 +2630,7 @@ fn a_key_shared_with_another_task_create_flavour_conflicts() {
         description: None,
         default_approver: None,
         simple: true,
+        policy_snapshot: None,
     })
     .expect("plain simple task is created");
 
@@ -2662,6 +2664,7 @@ fn a_key_shared_with_another_task_create_flavour_conflicts() {
             description: Some("Simple task description".to_owned()),
             default_approver: None,
             simple: true,
+            policy_snapshot: None,
         }),
         "task.create",
     );

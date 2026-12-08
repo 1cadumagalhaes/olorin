@@ -213,6 +213,11 @@ entity_id!(
     "external ref"
 );
 
+entity_id!(PolicySnapshotId, "psnap_", "policy snapshot");
+entity_id!(VerificationRunId, "vrun_", "verification run");
+entity_id!(VerificationWaiverId, "vwaiv_", "verification waiver");
+entity_id!(VerificationBaselineId, "vbase_", "verification baseline");
+
 #[cfg(test)]
 mod tests {
     use super::*;

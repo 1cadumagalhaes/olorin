@@ -18,6 +18,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod cli;
+pub mod config;
 pub mod dag;
 pub mod discovery;
 pub mod error;
@@ -32,6 +33,7 @@ pub mod status;
 pub mod storage;
 pub mod telemetry;
 pub mod time;
+pub mod verify;
 pub mod version;
 
 use std::ffi::OsString;
