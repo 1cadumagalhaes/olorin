@@ -793,14 +793,14 @@ mod windows {
     pub(super) fn pipe(inherit_read: bool, inherit_write: bool) -> Result<Pipe, OlorError> {
         let mut read = std::ptr::null_mut();
         let mut write = std::ptr::null_mut();
-        let mut attributes = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        let attributes = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
                 as u32,
             lpSecurityDescriptor: std::ptr::null_mut(),
             bInheritHandle: 1,
         };
         unsafe {
-            if CreatePipe(&mut read, &mut write, &mut attributes, 0) == 0 {
+            if CreatePipe(&mut read, &mut write, &attributes, 0) == 0 {
                 return Err(fail("CreatePipe"));
             }
             if !inherit_read && SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0) == 0 {
